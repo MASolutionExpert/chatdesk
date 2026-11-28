@@ -2,6 +2,30 @@
 
 All notable changes to ChatDesk are documented in this file.
 
+## 1.8.0-dev.9
+
+### Fixed
+
+- 🎯 **The dev.8 orphan auto-heal could never fire for the real ChatDesk server — ownership detection now works against the process.title rewrite.** Found live on a deployment box: `server/index.js` sets `process.title = "chatdesk-server"`, and Node writes that title OVER the argv memory, so `/proc/PID/cmdline` becomes `chatdesk-server` + NUL padding with NO trace of `node /opt/chatdesk/server/index.js`. The dev.8 check (cmdline must reference the install dir) therefore classified our own orphaned server as foreign and still aborted. The new `chatdesk_pid_is_ours` recognizes OUR processes by three install-anchored signals (any one suffices):
+  1. cmdline references the install directory directly (node/npm chains);
+  2. cmdline begins with the `chatdesk-server` process title;
+  3. process cwd lives under the install directory AND the process is a node/npm/chatdesk process (an unrelated program that merely cd'd into the install tree is still not ours).
+  Holder diagnostics now also print the process working directory: `Port 5174 is held by PID 12476: chatdesk-server (cwd: /opt/chatdesk/server)`.
+
+**Verification:** installer bats 183 ok / 187 total (+3 new tests: title-rewritten orphan auto-stopped, npm-start orphan recognized via cwd, foreign python3 process with foreign cwd provably never killed); the 3 pre-existing environment-dependent failures are unchanged on the clean-HEAD baseline; `bash -n` clean.
+
+**خلاصهٔ فارسی:**
+
+### رفع اشکال
+
+- 🎯 **auto-heal نسخهٔ dev.8 برای سرور واقعی ChatDesk هرگز فعال نمی‌شد — تشخیص مالکیت حالا با بازنویسی process.title کار می‌کند.** روی سرور واقعی پیدا شد: `server/index.js` مقدار `process.title = "chatdesk-server"` را ست می‌کند و Node این عنوان را روی حافظهٔ argv می‌نویسد؛ در نتیجه `/proc/PID/cmdline` فقط `chatdesk-server` می‌شود و هیچ اثری از `node /opt/chatdesk/server/index.js` نمی‌ماند. چکِ dev.8 (وجود مسیر نصب در cmdline) سرور جاماندهٔ خودمان را «بیگانه» می‌پنداشت و باز هم متوقف می‌شد. `chatdesk_pid_is_ours` جدید فرایندهای خودمان را با سه نشانهٔ متصل به همین نصب می‌شناسد (هر یکی کافی است):
+  ۱. مسیر مستقیم پوشهٔ نصب در cmdline؛
+  ۲. شروع cmdline با عنوان فرایند `chatdesk-server`؛
+  ۳. cwd فرایند زیر پوشهٔ نصب + بودن فرایند از جنس node/npm/chatdesk.
+  تشخیص نگه‌دارندهٔ پورت حالا مسیر کاری فرایند را هم چاپ می‌کند: `Port 5174 is held by PID 12476: chatdesk-server (cwd: /opt/chatdesk/server)`.
+
+**راستی‌آزمایی:** bats نصب‌کننده ۱۸۳ سبز از ۱۸۷ (۳ تست جدید: اورفان با cmdline بازنویسی‌شده، اورفان npm-start با تشخیص از طریق cwd، و اثبات اینکه فرایند بیگانهٔ python3 هرگز kill نمی‌شود)؛ ۳ شکست محیطیِ از قبل موجود بدون تغییر؛ `bash -n` پاک.
+
 ## 1.8.0-dev.8
 
 ### Fixed

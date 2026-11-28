@@ -2338,6 +2338,117 @@ stub_chatdesk_systemd_units() {
   [[ "$output" == *"Orphaned ChatDesk process stopped; port 59234 is free."* ]]
 }
 
+@test "stop_chatdesk_services_for_data_commands: recognizes a chatdesk-server orphan whose process.title rewrote the cmdline" {
+  # Regression for a real-world find: server/index.js sets
+  # process.title = "chatdesk-server", Node writes the title OVER argv, so
+  # /proc/PID/cmdline no longer contains the install path — the ownership
+  # check must still recognize our own server via the title.
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  touch "$TEST_DIR/services-stopped"
+
+  ss() {
+    printf '%s\n' 'LISTEN 0 511 127.0.0.1:59234 *:* users:(("chatdesk-server",pid=12476,fd=24))'
+    return 0
+  }
+  export -f ss
+  # Node argv rewrite: title + NUL padding, no install path anywhere.
+  chatdesk_pid_cmdline() { printf "chatdesk-server                "; }
+  export -f chatdesk_pid_cmdline
+  export CHATDESK_PORT_FREE_WAIT_SECONDS=0
+  curl() {
+    if [[ -f "$TEST_DIR/orphan-stopped" ]]; then return 1; fi
+    return 0
+  }
+  export -f curl
+  run_as_root() {
+    if [[ "$1" == "kill" ]]; then touch "$TEST_DIR/orphan-stopped"; return 0; fi
+    "$@"
+  }
+  export -f run_as_root
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Orphaned ChatDesk process stopped; port 59234 is free."* ]]
+}
+
+@test "stop_chatdesk_services_for_data_commands: recognizes a npm-start orphan via cwd under the install dir" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  touch "$TEST_DIR/services-stopped"
+
+  ss() {
+    printf '%s\n' 'LISTEN 0 511 *:59234 *:* users:(("node",pid=4242,fd=18))'
+    return 0
+  }
+  export -f ss
+  # `npm start` cmdline does NOT reference the install dir; the cwd does.
+  chatdesk_pid_cmdline() { printf "npm start "; }
+  export -f chatdesk_pid_cmdline
+  chatdesk_pid_cwd() { printf "%s" "$INSTALL_DIR/server"; }
+  export -f chatdesk_pid_cwd
+  export CHATDESK_PORT_FREE_WAIT_SECONDS=0
+  curl() {
+    if [[ -f "$TEST_DIR/orphan-stopped" ]]; then return 1; fi
+    return 0
+  }
+  export -f curl
+  run_as_root() {
+    if [[ "$1" == "kill" ]]; then touch "$TEST_DIR/orphan-stopped"; return 0; fi
+    "$@"
+  }
+  export -f run_as_root
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Orphaned ChatDesk process stopped; port 59234 is free."* ]]
+}
+
+@test "stop_chatdesk_services_for_data_commands: a foreign process with a foreign cwd is never killed" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  touch "$TEST_DIR/services-stopped"
+
+  ss() {
+    printf '%s\n' 'LISTEN 0 511 *:59234 *:* users:(("python3",pid=4242,fd=9))'
+    return 0
+  }
+  export -f ss
+  chatdesk_pid_cmdline() { printf "python3 app.py"; }
+  export -f chatdesk_pid_cmdline
+  chatdesk_pid_cwd() { printf "%s" "/srv/other-app"; }
+  export -f chatdesk_pid_cwd
+  export CHATDESK_PORT_FREE_WAIT_SECONDS=0
+  curl() { return 0; }
+  export -f curl
+  kill_calls="$TEST_DIR/kill-calls.log"
+  : > "$kill_calls"
+  export kill_calls
+  run_as_root() {
+    if [[ "$1" == "kill" ]]; then printf "%s\n" "$*" >> "$kill_calls"; return 0; fi
+    "$@"
+  }
+  export -f run_as_root
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"ChatDesk is still running on port 59234"* ]]
+  [[ "$output" == *"Port 59234 is held by PID 4242: python3 app.py (cwd: /srv/other-app)"* ]]
+  [ ! -s "$kill_calls" ]
+}
+
 @test "stop_chatdesk_services_for_data_commands: aborts with holder diagnostics for a foreign process" {
   INSTALL_DIR="$TEST_DIR/install"
   mkdir -p "$INSTALL_DIR"

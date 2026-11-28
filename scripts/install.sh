@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# chatdesk-deploy-version: 1.8.0-dev.8
+# chatdesk-deploy-version: 1.8.0-dev.9
 
 set -uo pipefail
 
@@ -3976,22 +3976,48 @@ chatdesk_pid_cmdline() {
   tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
 }
 
+# Working directory of a PID (empty when unreadable, e.g. foreign user).
+chatdesk_pid_cwd() {
+  run_as_root readlink "/proc/$1/cwd" 2>/dev/null || true
+}
+
+# Ownership test for a port holder: may we stop this process automatically?
+# /proc/PID/cmdline is NOT reliable for our server — server/index.js sets
+# process.title = "chatdesk-server", and Node writes that title OVER the
+# argv memory, so the original "node /opt/chatdesk/server/index.js" command
+# line is gone and the cmdline is just "chatdesk-server" + NUL padding.
+# Three signals, any ONE is enough; all are anchored to THIS install:
+#   1. cmdline references the install directory directly (node/npm chains).
+#   2. cmdline begins with the "chatdesk-server" process title.
+#   3. process cwd lives under the install directory AND the process is a
+#      node/npm/chatdesk process (an unrelated program that merely cd'd into
+#      the install tree is still not ours).
+chatdesk_pid_is_ours() {
+  local pid="$1" cmdline="" cwd=""
+  cmdline="$(chatdesk_pid_cmdline "$pid")"
+  [[ "$cmdline" == *"$INSTALL_DIR"* ]] && return 0
+  [[ "$cmdline" == "chatdesk-server"* ]] && return 0
+  cwd="$(chatdesk_pid_cwd "$pid")"
+  [[ "$cwd" == "$INSTALL_DIR" || "$cwd" == "$INSTALL_DIR"/* ]] || return 1
+  [[ "$cmdline" == *node* || "$cmdline" == *npm* || "$cmdline" == *chatdesk* ]] && return 0
+  return 1
+}
+
 # Last-resort auto-heal: when everything listening on the API port is one of
-# OUR OWN orphaned ChatDesk processes (command line lives under INSTALL_DIR
-# but the process is not managed by systemd — typical after a hand-started
-# server or a crashed unit), stop it instead of failing the whole pipeline.
-# SIGTERM first with a short wait, then SIGKILL. Foreign processes are never
-# touched; unknown holders bail out. Returns 0 only when the port is free.
+# OUR OWN orphaned ChatDesk processes (started outside systemd — typical
+# after a hand-started server or a crashed unit), stop it instead of failing
+# the whole pipeline. SIGTERM first with a short wait, then SIGKILL. Foreign
+# processes are never touched; unknown holders bail out. Returns 0 only when
+# the port is free.
 chatdesk_stop_orphan_port_holder() {
-  local port="$1" pids="" pid="" cmdline="" any_holder="no" all_ours="yes"
+  local port="$1" pids="" pid="" any_holder="no" all_ours="yes"
   local wait_budget="${CHATDESK_PORT_FREE_WAIT_SECONDS:-15}"
 
   pids="$(chatdesk_port_listener_pids "$port" || true)"
   for pid in $pids; do
     [[ "$pid" =~ ^[0-9]+$ ]] || { any_holder="no"; break; }
     any_holder="yes"
-    cmdline="$(chatdesk_pid_cmdline "$pid")"
-    [[ "$cmdline" == *"$INSTALL_DIR"* ]] || all_ours="no"
+    chatdesk_pid_is_ours "$pid" || all_ours="no"
   done
   [[ "$any_holder" == "yes" && "$all_ours" == "yes" ]] || return 1
 
@@ -4025,7 +4051,7 @@ chatdesk_stop_orphan_port_holder() {
 # Show WHICH process holds the API port so the operator can decide what to
 # stop instead of guessing from a bare "still running" warning.
 chatdesk_report_port_holders() {
-  local port="$1" pids="" pid="" cmdline=""
+  local port="$1" pids="" pid="" cmdline="" cwd=""
   pids="$(chatdesk_port_listener_pids "$port" || true)"
   if [[ -z "${pids//[[:space:]]/}" ]]; then
     warn "The listener on port ${port} could not be identified (ss unavailable or missing permissions)."
@@ -4034,7 +4060,8 @@ chatdesk_report_port_holders() {
   for pid in $pids; do
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
     cmdline="$(chatdesk_pid_cmdline "$pid")"
-    warn "Port ${port} is held by PID ${pid}: ${cmdline:-<unknown command line>}"
+    cwd="$(chatdesk_pid_cwd "$pid")"
+    warn "Port ${port} is held by PID ${pid}: ${cmdline:-<unknown command line>} (cwd: ${cwd:-unknown})"
   done
   return 0
 }
