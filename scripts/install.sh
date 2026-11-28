@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# chatdesk-deploy-version: 1.8.0-dev.7
+# chatdesk-deploy-version: 1.8.0-dev.8
 
 set -uo pipefail
 
@@ -3960,6 +3960,120 @@ chatdesk_configured_port() {
   printf "%s" "$port"
 }
 
+# PIDs listening on <port>, one per line (empty when unknown). Uses ss with
+# an exact sport filter so substring collisions (5174 vs 51740) are impossible.
+chatdesk_port_listener_pids() {
+  local port="$1" listeners=""
+  have_cmd ss || return 1
+  listeners="$(run_as_root ss -H -tulpn "sport = :${port}" 2>/dev/null || true)"
+  [[ -z "$listeners" ]] && return 1
+  printf "%s\n" "$listeners" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u
+  return 0
+}
+
+# Full command line of a PID (may be empty for zombies/kernel threads).
+chatdesk_pid_cmdline() {
+  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
+}
+
+# Last-resort auto-heal: when everything listening on the API port is one of
+# OUR OWN orphaned ChatDesk processes (command line lives under INSTALL_DIR
+# but the process is not managed by systemd — typical after a hand-started
+# server or a crashed unit), stop it instead of failing the whole pipeline.
+# SIGTERM first with a short wait, then SIGKILL. Foreign processes are never
+# touched; unknown holders bail out. Returns 0 only when the port is free.
+chatdesk_stop_orphan_port_holder() {
+  local port="$1" pids="" pid="" cmdline="" any_holder="no" all_ours="yes"
+  local wait_budget="${CHATDESK_PORT_FREE_WAIT_SECONDS:-15}"
+
+  pids="$(chatdesk_port_listener_pids "$port" || true)"
+  for pid in $pids; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || { any_holder="no"; break; }
+    any_holder="yes"
+    cmdline="$(chatdesk_pid_cmdline "$pid")"
+    [[ "$cmdline" == *"$INSTALL_DIR"* ]] || all_ours="no"
+  done
+  [[ "$any_holder" == "yes" && "$all_ours" == "yes" ]] || return 1
+
+  warn "Port ${port} is held by an orphaned ChatDesk process outside systemd. Stopping it..."
+  for pid in $pids; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    run_as_root kill "$pid" 2>/dev/null || true
+  done
+
+  local waited=0
+  while chatdesk_healthcheck_responds "$port" && [[ "$waited" -lt "$wait_budget" ]]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if chatdesk_healthcheck_responds "$port"; then
+    warn "Orphaned ChatDesk process ignored SIGTERM; sending SIGKILL..."
+    for pid in $pids; do
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+      run_as_root kill -9 "$pid" 2>/dev/null || true
+    done
+    sleep 1
+  fi
+
+  if chatdesk_healthcheck_responds "$port"; then
+    return 1
+  fi
+  log "Orphaned ChatDesk process stopped; port ${port} is free."
+  return 0
+}
+
+# Show WHICH process holds the API port so the operator can decide what to
+# stop instead of guessing from a bare "still running" warning.
+chatdesk_report_port_holders() {
+  local port="$1" pids="" pid="" cmdline=""
+  pids="$(chatdesk_port_listener_pids "$port" || true)"
+  if [[ -z "${pids//[[:space:]]/}" ]]; then
+    warn "The listener on port ${port} could not be identified (ss unavailable or missing permissions)."
+    return 0
+  fi
+  for pid in $pids; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    cmdline="$(chatdesk_pid_cmdline "$pid")"
+    warn "Port ${port} is held by PID ${pid}: ${cmdline:-<unknown command line>}"
+  done
+  return 0
+}
+
+# Shared port-release core for every flow that must not race a live API
+# server (update, rebuild, db:migrate, db:backup, db:restore). Returns 0 only
+# when nothing answers on the API port anymore:
+#   1. A just-stopped systemd service gets a grace period to release the
+#      port (systemctl stop is synchronous, but the kernel can take a beat
+#      to drop the listener after graceful shutdown).
+#   2. If something still answers, it is an orphaned process outside systemd;
+#      our own leftovers are stopped automatically (see
+#      chatdesk_stop_orphan_port_holder), foreign processes never touched.
+#   3. When the holder is foreign or cannot be identified, print the exact
+#      PID + command line and fail so the caller aborts instead of racing
+#      the migration writer.
+chatdesk_release_api_port() {
+  local port="$1"
+  local service_was_stopped="${2:-no}"
+  local wait_budget="${CHATDESK_PORT_FREE_WAIT_SECONDS:-15}"
+
+  if [[ "$service_was_stopped" == "yes" ]]; then
+    local waited=0
+    while chatdesk_healthcheck_responds "$port" && [[ "$waited" -lt "$wait_budget" ]]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+  fi
+
+  if chatdesk_healthcheck_responds "$port"; then
+    chatdesk_stop_orphan_port_holder "$port" || true
+  fi
+
+  if chatdesk_healthcheck_responds "$port"; then
+    return 1
+  fi
+  return 0
+}
+
 # Non-interactive, idempotent stop of the ChatDesk services before any
 # command that must not race them (db:migrate, db:backup, db:restore):
 # stops chatdesk.service and chatdesk-worker.service when active, then
@@ -3967,6 +4081,7 @@ chatdesk_configured_port() {
 # systemd still answers on the port — that needs manual intervention and the
 # caller must abort instead of racing the migration writer.
 stop_chatdesk_services_for_data_commands() {
+  local stopped_service="no"
   if have_cmd systemctl && systemctl list-unit-files 2>/dev/null | grep -q "^chatdesk.service"; then
     if chatdesk_service_is_running; then
       log "Stopping ChatDesk service before database operations..."
@@ -3974,6 +4089,7 @@ stop_chatdesk_services_for_data_commands() {
         warn "Failed to stop ChatDesk service."
         return 1
       fi
+      stopped_service="yes"
     fi
     if systemctl is-active --quiet chatdesk-worker.service 2>/dev/null; then
       run_as_root systemctl stop chatdesk-worker.service || true
@@ -3984,9 +4100,10 @@ stop_chatdesk_services_for_data_commands() {
   local port=""
   port="$(chatdesk_configured_port)"
 
-  if chatdesk_healthcheck_responds "$port"; then
+  if ! chatdesk_release_api_port "$port" "$stopped_service"; then
     warn "ChatDesk is still running on port ${port} (a non-systemd process may hold it)."
     warn "Stop it manually (ss -tulpn | grep ${port}) and retry."
+    chatdesk_report_port_holders "$port"
     return 1
   fi
 
@@ -3996,6 +4113,7 @@ stop_chatdesk_services_for_data_commands() {
 ensure_chatdesk_stopped_for_update() {
   local port=""
   port="$(chatdesk_configured_port)"
+  local stopped_service="no"
 
   log "Checking whether ChatDesk is running before update..."
 
@@ -4006,14 +4124,16 @@ ensure_chatdesk_stopped_for_update() {
       press_enter_to_continue
       return 1
     fi
+    stopped_service="yes"
     if have_cmd systemctl && systemctl is-active --quiet chatdesk-worker.service 2>/dev/null; then
       run_as_root systemctl stop chatdesk-worker.service || true
     fi
     log "ChatDesk service stopped."
   fi
 
-  if chatdesk_healthcheck_responds "$port"; then
+  if ! chatdesk_release_api_port "$port" "$stopped_service"; then
     warn "ChatDesk is still running on port ${port}. Stop it before updating."
+    chatdesk_report_port_holders "$port"
     press_enter_to_continue
     return 1
   fi

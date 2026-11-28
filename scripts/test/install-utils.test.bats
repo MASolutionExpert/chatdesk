@@ -2299,6 +2299,84 @@ stub_chatdesk_systemd_units() {
   [[ "$output" == *"Stop it manually"* ]]
 }
 
+@test "stop_chatdesk_services_for_data_commands: auto-stops an orphaned ChatDesk process holding the port" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  touch "$TEST_DIR/services-stopped"
+
+  # The rogue listener is one of OUR OWN processes: ss reports a pid and the
+  # command line lives under INSTALL_DIR (an orphaned chatdesk server).
+  ss() {
+    printf '%s\n' 'LISTEN 0 511 *:59234 *:* users:(("node",pid=4242,fd=18))'
+    return 0
+  }
+  export -f ss
+  chatdesk_pid_cmdline() { printf "%s" "$INSTALL_DIR/server/index.js"; }
+  export -f chatdesk_pid_cmdline
+  export CHATDESK_PORT_FREE_WAIT_SECONDS=0
+
+  # curl answers (the orphan holds the port) until the kill is recorded,
+  # then the port is free.
+  curl() {
+    if [[ -f "$TEST_DIR/orphan-stopped" ]]; then return 1; fi
+    return 0
+  }
+  export -f curl
+  run_as_root() {
+    if [[ "$1" == "kill" ]]; then touch "$TEST_DIR/orphan-stopped"; return 0; fi
+    "$@"
+  }
+  export -f run_as_root
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"orphaned ChatDesk process outside systemd"* ]]
+  [[ "$output" == *"Orphaned ChatDesk process stopped; port 59234 is free."* ]]
+}
+
+@test "stop_chatdesk_services_for_data_commands: aborts with holder diagnostics for a foreign process" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  touch "$TEST_DIR/services-stopped"
+
+  ss() {
+    printf '%s\n' 'LISTEN 0 511 *:59234 *:* users:(("other-app",pid=4242,fd=9))'
+    return 0
+  }
+  export -f ss
+  chatdesk_pid_cmdline() { printf "%s" "/usr/sbin/other-app --port 59234"; }
+  export -f chatdesk_pid_cmdline
+  export CHATDESK_PORT_FREE_WAIT_SECONDS=0
+  curl() { return 0; }
+  export -f curl
+  # Record any kill attempt: a foreign process must NEVER be killed.
+  kill_calls="$TEST_DIR/kill-calls.log"
+  : > "$kill_calls"
+  export kill_calls
+  run_as_root() {
+    if [[ "$1" == "kill" ]]; then printf "%s\n" "$*" >> "$kill_calls"; return 0; fi
+    "$@"
+  }
+  export -f run_as_root
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"ChatDesk is still running on port 59234"* ]]
+  [[ "$output" == *"Stop it manually"* ]]
+  [[ "$output" == *"Port 59234 is held by PID 4242"* ]]
+  [[ "$output" == *"/usr/sbin/other-app"* ]]
+  # Foreign processes must not be touched.
+  [ ! -s "$kill_calls" ]
+}
+
 @test "finalize_chatdesk_source_change: stops the service BEFORE migrations and restarts AFTER (rebuild regression)" {
   INSTALL_DIR="$TEST_DIR/install"
   mkdir -p "$INSTALL_DIR"

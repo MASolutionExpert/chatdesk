@@ -2,6 +2,30 @@
 
 All notable changes to ChatDesk are documented in this file.
 
+## 1.8.0-dev.8
+
+### Fixed
+
+- 🔧 **Rebuild/Update no longer dead-ends when a process outside systemd holds the API port.** The port-release guard added in dev.6 aborted with only a bare "still running on port 5174" hint — no diagnostics, no wait, no way to recover without hand-hunting the process. The new shared `chatdesk_release_api_port` core (used by Rebuild, Update, Channel-Switch and the db:* data commands) now:
+  - **grace-waits** up to 15 s after a successful `systemctl stop` for the kernel to actually drop the listener (graceful shutdown can lag the unit deactivation);
+  - **auto-heals our own orphans**: if every listener's command line lives under the install directory (`/opt/chatdesk/...`) it is our own leftover ChatDesk server outside systemd — it is stopped automatically (SIGTERM, 15 s, then SIGKILL) instead of failing the pipeline;
+  - **never touches foreign processes**: if the holder's command line is not ours, the guard aborts and now PRINTS the exact `PID` + command line of the holder, so the operator sees precisely what to stop instead of guessing;
+  - wait budget tunable via `CHATDESK_PORT_FREE_WAIT_SECONDS` (tests set it to 0).
+
+**Verification:** installer bats 180 ok / 183 total (2 new tests: orphan auto-stop heals the pipeline; foreign holder aborts with diagnostics and is provably never killed) — the 3 pre-existing environment-dependent failures are byte-identical on a clean-HEAD stash baseline; `bash -n` clean.
+
+**خلاصهٔ فارسی:**
+
+### رفع اشکال
+
+- 🔧 **ریبیلد/آپدیت دیگر هنگام اشغال بودن پورت API توسط فرایندی خارج از systemd بن‌بست نمی‌شود.** گارد آزادسازی پورتِ dev.6 فقط با یک هشدار خشک‌وخالی «still running on port 5174» متوقف می‌شد — بدون تشخیص، بدون انتظار و بدون راه بازیابی. هستهٔ جدید `chatdesk_release_api_port` (مشترک بین ریبیلد، آپدیت، تغییر کانال و دستورات db:*) حالا:
+  - پس از `systemctl stop` تا ۱۵ ثانیه با حوصله منتظر می‌ماند تا کرنل واقعاً لیسنر را رها کند (خاموشی تدریجی می‌تواند از deactivate واحد عقب بماند)؛
+  - **اورفان‌های خودمان را خودکار متوقف می‌کند**: اگر خط فرمانِ همهٔ لیسنرها زیر پوشهٔ نصب باشد (`/opt/chatdesk/...`) یعنی سرور جاماندهٔ خودمان خارج از systemd است — خودکار متوقف می‌شود (SIGTERM، ۱۵ ثانیه، سپس SIGKILL) و پایپ‌لاین شکست نمی‌خورد؛
+  - **هرگز فرایندهای بیگانه را لمس نمی‌کند**: اگر خط فرمانِ نگه‌دارندهٔ پورت متعلق به ما نباشد، گارد متوقف می‌شود و حالا دقیقاً `PID` و خط فرمانِ آن فرایند را چاپ می‌کند تا اپراتور ببیند دقیقاً چه چیزی را باید متوقف کند؛
+  - سقف انتظار با `CHATDESK_PORT_FREE_WAIT_SECONDS` قابل تنظیم است.
+
+**راستی‌آزمایی:** bats نصب‌کننده ۱۸۰ سبز از ۱۸۳ (۲ تست جدید: توقف خودکار اورفان و توقفِ بیگانه با تشخیص کامل و اثباتِ لمس‌نشدن فرایند بیگانه) — ۳ شکست محیطیِ از قبل موجود، روی stash با HEAD تمیز دقیقاً یکسان است؛ `bash -n` پاک.
+
 ## 1.8.0-dev.7
 
 ### Changed
