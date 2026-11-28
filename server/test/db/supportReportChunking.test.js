@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,9 +19,11 @@ import path from "node:path";
 //     authors classify as customers either way).
 // ─────────────────────────────────────────────────────────────────────────────
 
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("supportRptChunk");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-support-chunk-"));
 
 const {
@@ -42,8 +44,8 @@ const open = (v) => (v && typeof v.then === "function" ? Promise.resolve(v) : v)
 describe("getSupportReport — bounded scans, unchanged numbers", () => {
   test("a department with > 500 support chats reports correctly (chunked IN lists)", async () => {
     const dept = await open(createDepartment({ name: "Mega" }));
-    const opId = createUser("chunk-op", "hash", "Op", null, null, { role: "operator" });
-    const custId = createUser("chunk-cust", "hash", "Cust", null, null, { role: "user" });
+    const opId = await open(createUser("chunk-op", "hash", "Op", null, null, { role: "operator" }));
+    const custId = await open(createUser("chunk-cust", "hash", "Cust", null, null, { role: "user" }));
     await open(setUserDepartment(opId, dept.id));
 
     const CHAT_COUNT = 600; // > SUPPORT_REPORT_IN_CHUNK (500)
@@ -86,8 +88,8 @@ describe("getSupportReport — bounded scans, unchanged numbers", () => {
 
   test("non-staff authors still classify as customers after the roleRows restriction", async () => {
     const dept = await open(createDepartment({ name: "Roles" }));
-    const opId = createUser("roles-op", "hash", "Op", null, null, { role: "operator" });
-    const custId = createUser("roles-cust", "hash", "Cust", null, null, { role: "user" });
+    const opId = await open(createUser("roles-op", "hash", "Op", null, null, { role: "operator" }));
+    const custId = await open(createUser("roles-cust", "hash", "Cust", null, null, { role: "user" }));
     await open(setUserDepartment(opId, dept.id));
     const chatId = await open(createChat(null, "dm", { channel: "support" }));
     await open(addChatMember(chatId, custId, "owner"));
@@ -109,6 +111,7 @@ describe("getSupportReport — bounded scans, unchanged numbers", () => {
     // And the ticket rows are still found (tickets loaded separately).
     expect(card.totals.openTickets).toBe(1);
     // Sanity: the fixtures really exist in the db.
-    expect(Number(getAll("SELECT COUNT(*) AS n FROM tickets")[0].n)).toBeGreaterThan(0);
+    const ticketRows = await open(getAll("SELECT COUNT(*) AS n FROM tickets"));
+    expect(Number(ticketRows[0].n)).toBeGreaterThan(0);
   });
 });

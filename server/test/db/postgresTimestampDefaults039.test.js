@@ -43,15 +43,6 @@ const ALL_TABLES = {
 };
 
 describe("migration 039 postgres timestamp defaults", () => {
-  test("is a no-op on SQLite", async () => {
-    const { ctx, statements } = makeCapturingCtx({
-      isPostgres: false,
-      tables: ALL_TABLES,
-    });
-    await migration039PostgresTimestampDefaults.up(ctx);
-    expect(statements).toHaveLength(0);
-  });
-
   test("repairs defaults and backfills the literal on Postgres", async () => {
     const { ctx, statements } = makeCapturingCtx({
       isPostgres: true,
@@ -89,14 +80,14 @@ describe("migration 039 postgres timestamp defaults", () => {
     expect(statements[1].sql).toContain("UPDATE chat_messages");
   });
 
-  test("runs cleanly and idempotently on a real SQLite database", async () => {
+  test("runs cleanly and idempotently on a real Postgres database", async () => {
     const activeDb = await createTestDb();
     try {
       await migration039PostgresTimestampDefaults.up(activeDb.migrationContext);
       await migration039PostgresTimestampDefaults.up(activeDb.migrationContext);
     } finally {
       try {
-        activeDb.close();
+        await activeDb.close();
       } catch {}
     }
   });

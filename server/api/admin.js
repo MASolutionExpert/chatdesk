@@ -545,7 +545,7 @@ function registerAdminRoutes(app, deps) {
         const newUserId = generateUuid();
         await adminRun(
           `INSERT INTO users (id, username, nickname, avatar_url, color, status, password_hash, created_at, last_seen, verified)
-           VALUES (?, ?, ?, NULL, ?, ?, ?, datetime('now'), datetime('now'), ?)`,
+           VALUES (?, ?, ?, NULL, ?, ?, ?, CURRENT_TIMESTAMP::text, CURRENT_TIMESTAMP::text, ?)`,
           [newUserId, rawUsername, nickname, assignedColor, "online", passwordHash, verified],
         );
 
@@ -656,12 +656,12 @@ function registerAdminRoutes(app, deps) {
           );
           await transactionRun(insertChat.sql, insertChat.params);
           await transactionRun(
-            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)",
+            "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             [newChatId, owner.id, "owner"],
           );
           for (const member of members) {
             await transactionRun(
-              "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)",
+              "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
               [newChatId, member.id, "member"],
             );
           }
@@ -716,7 +716,7 @@ function registerAdminRoutes(app, deps) {
                chat_id, provider, source_raw, source_chat_id, source_username,
                source_version, sync_metadata, stream_media, enabled, last_error, updated_at
              )
-             VALUES (?, 'telegram', ?, ?, ?, ?, ?, ?, ?, NULL, datetime('now'))`,
+             VALUES (?, 'telegram', ?, ?, ?, ?, ?, ?, ?, NULL, CURRENT_TIMESTAMP::text)`,
             [
               row.id,
               remoteChannelValue,
@@ -813,7 +813,7 @@ function registerAdminRoutes(app, deps) {
               }
             }
             await transactionRun(
-              "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)",
+              "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
               [chat.id, user.id, "member"],
             );
             if (chat.type === "group") {
@@ -976,7 +976,7 @@ function registerAdminRoutes(app, deps) {
               [chat.id],
             );
             await transactionRun(
-              "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, 'owner')",
+              "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, 'owner') ON CONFLICT DO NOTHING",
               [chat.id, nextOwner.id],
             );
             await transactionRun(
@@ -1322,7 +1322,7 @@ function registerAdminRoutes(app, deps) {
                 : rawNickname;
             const assignedColor = setUserColor ? setUserColor() : null;
             await transactionRun(
-              "INSERT INTO users (id, username, nickname, avatar_url, color, status, password_hash, created_at, last_seen) VALUES (?, ?, ?, NULL, ?, ?, ?, datetime('now'), datetime('now'))",
+              "INSERT INTO users (id, username, nickname, avatar_url, color, status, password_hash, created_at, last_seen) VALUES (?, ?, ?, NULL, ?, ?, ?, CURRENT_TIMESTAMP::text, CURRENT_TIMESTAMP::text)",
               [generateUuid(), username, nickname, assignedColor, "online", passwordHash],
             );
             created += 1;
@@ -1448,11 +1448,11 @@ function registerAdminRoutes(app, deps) {
 
         await runTransaction(async (transactionRun) => {
           await transactionRun(
-            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)",
+            "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             [chatId, userAId, "member"],
           );
           await transactionRun(
-            "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)",
+            "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             [chatId, userBId, "member"],
           );
 
@@ -1497,7 +1497,7 @@ function registerAdminRoutes(app, deps) {
           const newUserId = generateUuid();
           adminRun(
             `INSERT INTO users (id, username, password_hash, nickname, status, color, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`,
+             VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP::text)`,
             [newUserId, "demo", "demo", "Demo User", "online", "#10b981"],
           );
           userId = adminGetRow("SELECT id FROM users WHERE username = ?", ["demo"])
@@ -1517,7 +1517,7 @@ function registerAdminRoutes(app, deps) {
           const newChatId = generateUuid();
           adminRun(
             `INSERT INTO chats (id, name, type, created_at)
-             VALUES (?, ?, ?, datetime('now'))`,
+             VALUES (?, ?, ?, CURRENT_TIMESTAMP::text)`,
             [newChatId, "ChatDesk Demo", "group"],
           );
 
@@ -1854,7 +1854,7 @@ function registerAdminRoutes(app, deps) {
 
         if (pauseQueue) {
           adminRun(
-            "UPDATE remote_channel_sources SET paused = 1, updated_at = datetime('now') WHERE chat_id = ?",
+            "UPDATE remote_channel_sources SET paused = 1, updated_at = CURRENT_TIMESTAMP::text WHERE chat_id = ?",
             [chat.id],
           );
           adminSave();
@@ -1863,7 +1863,7 @@ function registerAdminRoutes(app, deps) {
 
         if (resumeQueue) {
           adminRun(
-            "UPDATE remote_channel_sources SET paused = 0, updated_at = datetime('now') WHERE chat_id = ?",
+            "UPDATE remote_channel_sources SET paused = 0, updated_at = CURRENT_TIMESTAMP::text WHERE chat_id = ?",
             [chat.id],
           );
           adminSave();
@@ -1877,7 +1877,7 @@ function registerAdminRoutes(app, deps) {
                  locked_at = NULL,
                  lock_owner = NULL,
                  last_error = 'Manually skipped via CLI.',
-                 processed_at = datetime('now')
+                 processed_at = CURRENT_TIMESTAMP::text
              WHERE id = (
                SELECT id FROM remote_channel_queue
                WHERE source_id = ?
@@ -1898,7 +1898,7 @@ function registerAdminRoutes(app, deps) {
                  locked_at = NULL,
                  lock_owner = NULL,
                  last_error = 'Manually skipped via CLI.',
-                 processed_at = datetime('now')
+                 processed_at = CURRENT_TIMESTAMP::text
              WHERE source_id = ?
                AND status IN ('pending', 'retry')`,
             [existing.id],
@@ -1910,7 +1910,7 @@ function registerAdminRoutes(app, deps) {
         if (disableRemote) {
           if (existing?.id) {
             adminRun(
-              "UPDATE remote_channel_sources SET enabled = 0, updated_at = datetime('now') WHERE chat_id = ?",
+              "UPDATE remote_channel_sources SET enabled = 0, updated_at = CURRENT_TIMESTAMP::text WHERE chat_id = ?",
               [chat.id],
             );
             adminSave();
@@ -1925,7 +1925,7 @@ function registerAdminRoutes(app, deps) {
             });
           }
           adminRun(
-            "UPDATE remote_channel_sources SET enabled = 1, updated_at = datetime('now') WHERE chat_id = ?",
+            "UPDATE remote_channel_sources SET enabled = 1, updated_at = CURRENT_TIMESTAMP::text WHERE chat_id = ?",
             [chat.id],
           );
           adminSave();
@@ -1974,7 +1974,7 @@ function registerAdminRoutes(app, deps) {
                chat_id, provider, source_raw, source_chat_id, source_username,
                source_version, sync_metadata, stream_media, enabled, last_error, updated_at
              )
-             VALUES (?, 'telegram', ?, ?, ?, ?, ?, ?, ?, NULL, datetime('now'))
+             VALUES (?, 'telegram', ?, ?, ?, ?, ?, ?, ?, NULL, CURRENT_TIMESTAMP::text)
              ON CONFLICT(chat_id) DO UPDATE SET
                provider = excluded.provider,
                source_title = CASE
@@ -2006,7 +2006,7 @@ function registerAdminRoutes(app, deps) {
                stream_media = excluded.stream_media,
                enabled = excluded.enabled,
                last_error = NULL,
-               updated_at = datetime('now')`,
+               updated_at = CURRENT_TIMESTAMP::text`,
             [
               chat.id,
               remoteChannelValue,
@@ -2026,7 +2026,7 @@ function registerAdminRoutes(app, deps) {
                    locked_at = NULL,
                    lock_owner = NULL,
                    last_error = 'Remote source changed before this item was mirrored.',
-                   processed_at = datetime('now')
+                   processed_at = CURRENT_TIMESTAMP::text
                WHERE source_id = ?
                  AND status IN ('pending', 'retry', 'processing')`,
               [existing.id],
@@ -2065,7 +2065,7 @@ function registerAdminRoutes(app, deps) {
                 ? 0
                 : Number(existing.stream_media || 0);
           adminRun(
-            "UPDATE remote_channel_sources SET sync_metadata = ?, stream_media = ?, updated_at = datetime('now') WHERE chat_id = ?",
+            "UPDATE remote_channel_sources SET sync_metadata = ?, stream_media = ?, updated_at = CURRENT_TIMESTAMP::text WHERE chat_id = ?",
             [nextSyncMetadata, nextStreamMedia, chat.id],
           );
           adminSave();
@@ -2083,9 +2083,8 @@ function registerAdminRoutes(app, deps) {
       }
 
       if (action === "reset_db") {
-        // This is the online reset path used by db:reset. In PostgreSQL it
-        // delegates to the same schema-preserving TRUNCATE as the Admin Panel;
-        // in SQLite it performs the equivalent transactional row cleanup.
+        // This is the online reset path used by db:reset. It delegates to the
+        // same schema-preserving TRUNCATE as the Admin Panel.
         const resetResult = await adminResetDatabase();
         removeAllMessageUploads();
         adminSave();

@@ -1,15 +1,10 @@
-import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { dbKnex } from "../../db/knex.js";
+import { describe, test, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Postgres dialect branches for the remote-channel queue (Stage 2 HIGH data
 // review #2 + #6) and the admin natural-sort helpers (HIGH data review #4+#5).
 //
-// These behaviours cannot be integration-tested here (SQLite-only sandbox),
-// so the SQL generation is pinned instead, using the established pattern of
+// These tests pin the exact SQL generation, using the established pattern of
 // DB_CLIENT=postgres + a mocked dbKnex.raw:
 //  - claim/release/purge must NOT contain julianday() (the sqlNormalizer
 //    would strip it and leave a broken session-TZ TEXT compare); both sides
@@ -21,15 +16,18 @@ import { dbKnex } from "../../db/knex.js";
 //    tiebreaker argument.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Load db.js in SQLite mode FIRST (isolated DATA_DIR) so its import-time
-// migrations run against SQLite; the tests then flip isPostgresMode() via
-// DB_CLIENT at runtime — the same approach as remoteChannelPostgresFixes.
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
-process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-queue-pg-"));
+// Real Postgres test database so db.js's import-time migrations run exactly
+// as in production; the tests themselves pin the generated SQL via mocks.
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("queuePgDialect");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 
 const db = await import("../../db.js");
+// knex.js must be imported AFTER the harness has set POSTGRES_URL — the
+// dbKnex singleton captures the connection settings at module load.
+const { dbKnex } = await import("../../db/knex.js");
 
 let originalDbClient;
 

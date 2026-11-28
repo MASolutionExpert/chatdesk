@@ -3,7 +3,6 @@ import request from "supertest";
 import bcrypt from "bcryptjs";
 import path from "path";
 import { makeApp, makeUserStore } from "../helpers/makeApp.js";
-import { normalizeSqlForPostgres } from "../../lib/sqlNormalizer.js";
 
 const ALICE_ID = "a0a0a0a0-b1b1-4c2c-8d3d-e4e4e4e4e4e4";
 const CHAT_ID = "c0c0c0c0-d1d1-4e2e-af3f-060606060606";
@@ -126,12 +125,7 @@ describe("Issue 1: File Retention Expiry Payload in /api/messages/upload and SSE
   });
 });
 
-describe("Issue 3: PostgreSQL query normalization for SQLite datetime(...)", () => {
-  test("normalizeSqlForPostgres handles UPDATE SET expires_at = datetime(created_at, '+' || ? || ' days')", () => {
-    const sql = `UPDATE chat_message_files SET expires_at = datetime(created_at, '+' || ? || ' days') WHERE (expires_at IS NULL OR expires_at = '')`;
-    const normalized = normalizeSqlForPostgres(sql, [7]);
-    expect(normalized.sql).not.toContain("datetime(");
-    expect(normalized.sql).toMatch(/created_at/i);
-    expect(normalized.sql).toMatch(/interval/i);
-  });
-});
+// Issue 3 (the sqlNormalizer translation of sqlite-flavored datetime(...)
+// UPDATEs) was removed together with the sqlNormalizer module: ChatDesk is
+// Postgres-only and the retention UPDATE now compiles for PG directly
+// (created_at::timestamptz + interval), see server/index.js.

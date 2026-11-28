@@ -118,6 +118,14 @@
           -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
         creates: "{{ chatdesk_src }}/certs/cert.pem"
 
+    - name: Generate PostgreSQL password for fresh installs
+      # Only consumed when the .env task actually writes a new file (force: no);
+      # existing deployments keep their own POSTGRES_PASSWORD.
+      ansible.builtin.command:
+        cmd: openssl rand -hex 16
+      register: chatdesk_pg_password
+      changed_when: false
+
     - name: Write minimal .env
       ansible.builtin.copy:
         dest: "{{ chatdesk_src }}/.env"
@@ -127,8 +135,40 @@
           APP_ENV=production
           SERVER_PORT=5174
           BIND_ADDRESS=0.0.0.0
-          DB_CLIENT=sqlite3
+          # ChatDesk runs on PostgreSQL only.
+          DB_CLIENT=postgres
+          POSTGRES_HOST=postgres
+          POSTGRES_PORT=5432
+          POSTGRES_DB=chatdesk
+          POSTGRES_USER=chatdesk
+          POSTGRES_PASSWORD={{ chatdesk_pg_password.stdout }}
           APP_PUBLIC_URL={{ 'https://' + chatdesk_domain if (chatdesk_domain | length > 0) else '' }}
+
+    - name: Write compose override that enables the bundled PostgreSQL service
+      # docker-compose.yaml keeps PostgreSQL commented so operators can point
+      # POSTGRES_* at an external server instead; the app-market deployment
+      # always wants the self-contained bundled database. Variables are
+      # interpolated from the .env written above.
+      ansible.builtin.copy:
+        dest: "{{ chatdesk_src }}/docker-compose.override.yaml"
+        force: yes
+        mode: "0600"
+        content: |
+          services:
+            postgres:
+              image: postgres:16-alpine
+              container_name: chatdesk-postgres
+              restart: unless-stopped
+              environment:
+                POSTGRES_DB: ${POSTGRES_DB:-chatdesk}
+                POSTGRES_USER: ${POSTGRES_USER:-chatdesk}
+                POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+              volumes:
+                - postgres-data:/var/lib/postgresql/data
+              ports:
+                - "127.0.0.1:5432:5432"
+          volumes:
+            postgres-data:
 
     - name: Pull images and start the stack
       ansible.builtin.shell:
@@ -168,4 +208,4 @@
           - "ChatDesk {{ chatdesk_resolved_version }} deployment {{ 'succeeded' if chatdesk_success else ('may be incomplete — check logs in ' + chatdesk_src) }}."
           - "Access URL: {{ chatdesk_access_url }} (self-signed cert until you replace certs/cert.pem + certs/key.pem)."
           - "First steps: create the owner account, then set SIGN_UP=false in {{ chatdesk_src }}/.env if the instance is public."
-          - "Notes: SQLite persists in the chatdesk-data volume; the app container runs as an unprivileged user. The Docker socket is not mounted by default — the admin panel's service control needs it (see the override example in docker-compose.yaml)."
+          - "Notes: PostgreSQL data persists in the postgres-data volume (chatdesk-postgres container); the app container runs as an unprivileged user. The Docker socket is not mounted by default — the admin panel's service control needs it (see the override example in docker-compose.yaml)."

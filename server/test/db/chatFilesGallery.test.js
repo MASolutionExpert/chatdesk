@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeAll } from "vitest";
+import { describe, expect, test, beforeAll, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +6,7 @@ import path from "node:path";
 // ─────────────────────────────────────────────────────────────────────────────
 // Chat files gallery db layer — listChatFilesForUser / countChatFilesForUser.
 //
-// Guarantees under test (SQLite driver):
+// Guarantees under test (Postgres driver):
 //   * every file sent in the thread by ANY member is listed (both sides),
 //     newest first, with sender identity + original message timestamp
 //   * messages hidden for everyone never leak their files
@@ -15,10 +15,11 @@ import path from "node:path";
 //   * offset/limit pagination matches countChatFilesForUser
 // ─────────────────────────────────────────────────────────────────────────────
 
-// The sandbox/host may leak Postgres env vars; this suite is SQLite-only.
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("chatFilesGallery");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-chatfiles-"));
 
 const {
@@ -44,14 +45,16 @@ const FILE = (name, mime = "application/pdf") => ({
   sizeBytes: 1234,
 });
 
-describe("chat files gallery (db layer)", () => {
-  const aliceId = createUser("files-alice", "hash", "Alice", null, null, {
-    role: "user",
-  });
-  const bobId = createUser("files-bob", "hash", "Bob", null, null, {
-    role: "user",
-  });
+// Postgres mode: every db.js call returns a Promise — user creation is
+// hoisted to top-level await so the describe scope has real ids.
+const aliceId = await createUser("files-alice", "hash", "Alice", null, null, {
+  role: "user",
+});
+const bobId = await createUser("files-bob", "hash", "Bob", null, null, {
+  role: "user",
+});
 
+describe("chat files gallery (db layer)", () => {
   let chatId;
   beforeAll(async () => {
     chatId = await sync(createChat(null, "dm"));

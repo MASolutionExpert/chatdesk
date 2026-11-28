@@ -274,16 +274,13 @@ Perform system administration tasks:
 ### Database Operations
 
 **Backup**
-- Download a timestamped engine-native database backup
-- SQLite downloads a `.db` file; PostgreSQL downloads a native `.dump` archive created with `pg_dump`
+- Download a timestamped PostgreSQL backup archive (`.dump`, created with `pg_dump`)
 
 **Restore**
-- SQLite backups can be uploaded and restored while the service is running
 - PostgreSQL restore is deliberately offline-only: stop ChatDesk, then use `npm run db:restore -- -y --file <backup.dump>`
 
 **Vacuum**
-- SQLite compacts the database file with `VACUUM`
-- PostgreSQL runs native `VACUUM ANALYZE`
+- Runs native PostgreSQL `VACUUM ANALYZE`
 - Reclaims unused space and is recommended periodically for large databases
 
 ### System Control

@@ -1,9 +1,20 @@
-import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
-import { dbKnex } from "../../db/knex.js";
-import {
+import { describe, test, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
+
+// Real Postgres test database so db.js's import-time migrations run exactly
+// as in production; the enqueue/done tests pin the generated SQL via mocks.
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("rcPostgresFixes");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
+
+const {
   enqueueRemoteChannelQueueItem,
   markRemoteChannelQueueItemDone,
-} from "../../db.js";
+} = await import("../../db.js");
+// knex.js must be imported AFTER the harness has set POSTGRES_URL — the
+// dbKnex singleton captures the connection settings at module load.
+const { dbKnex } = await import("../../db/knex.js");
 import { migration040QueueMessageIdText } from "../../migrations/040-queue-message-id-text.js";
 import { migrations } from "../../migrations/index.js";
 
@@ -125,15 +136,6 @@ describe("migration 040 queue created_message_id widening", () => {
       statements,
     };
   }
-
-  test("is a no-op on SQLite", async () => {
-    const { ctx, statements } = makeCtx({
-      isPostgres: false,
-      tables: { remote_channel_queue: ["created_message_id"] },
-    });
-    await migration040QueueMessageIdText.up(ctx);
-    expect(statements).toHaveLength(0);
-  });
 
   test("widens the column to TEXT on Postgres", async () => {
     const { ctx, statements } = makeCtx({

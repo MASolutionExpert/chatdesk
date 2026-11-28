@@ -1,6 +1,6 @@
 # دستورات پایگاه داده
 
-ChatDesk از هر دو موتور پایگاه داده SQLite (پیشفرض) و PostgreSQL پشتیبانی می کند و مجموعه ای از اسکریپته ای `npm` را برای مدیریت پایگاه داده، کاربران، چت ها، فایل ها و پشتیبان ها از خط فرمان ارائه می دهد. آنها را از پوشه `server/` اجرا کنید:
+ChatDesk بر پایه **PostgreSQL** اجرا می‌شود (تنها موتور پایگاه داده پشتیبانی‌شده) و مجموعه ای از اسکریپت های `npm` را برای مدیریت پایگاه داده، کاربران، چت ها، فایل ها و پشتیبان ها از خط فرمان ارائه می دهد. آنها را از پوشه `server/` اجرا کنید:
 
 ```bash
 cd /opt/chatdesk/server
@@ -34,7 +34,7 @@ cd /opt/chatdesk/server
 
 اگر `User=` وجود نداشته باشد یا `User=root` باشد، دستور systemd با root باقی میماند: نه `chown` اجرا میکند و نه کاربر را تغییر میدهد. با این حال، `Group=` صریح حفظ میشود؛ برای نمونه، `User=root` و `Group=appgroup` دستور را با `root:appgroup` اجرا میکند. برای امنیت، مسیر اصلاح root/non-root-systemd فقط پوشه `data/` همان نصب را که کنار اجراکننده است میپذیرد (در نصب استاندارد: `/opt/chatdesk/data`)؛ به جای تغییر بازگشتی مالکیت یک مسیر دلخواه، `DATA_DIR` بازنویسی شده را رد میکند.
 
-`DATA_DIR` شامل داده های SQLite مدیریت شده توسط برنامه، upload ها و backup ها است. داده های server ‏PostgreSQL به صورت خارجی توسط PostgreSQL مدیریت میشوند و در این پوشه قرار ندارند یا توسط آن تغییر نمیکنند.
+`DATA_DIR` شامل upload ها و backup های مدیریت‌شده توسط ChatDesk است. داده های server ‏PostgreSQL به صورت خارجی توسط PostgreSQL مدیریت میشوند و در این پوشه قرار ندارند یا توسط آن تغییر نمیکنند.
 
 :::warning
 
@@ -49,10 +49,10 @@ cd /opt/chatdesk/server
 | `npm run db:help` | چاپ راهنمای داخلی دستورها. |
 | [`npm run db:backup`](#db-backup) | ایجاد پشتیبان سازگار با موتور پایگاه داده. |
 | [`npm run db:restore`](#db-restore) | بازیابی پشتیبان سازگار با موتور پایگاه داده. |
-| [`npm run db:vacuum`](#db-vacuum) | فشرده سازی SQLite یا اجرای `VACUUM ANALYZE` در PostgreSQL. |
+| [`npm run db:vacuum`](#db-vacuum) | اجرای `VACUUM ANALYZE` روی PostgreSQL. |
 | [`npm run db:migrate`](#db-migrate) | اعمال migrationهای در انتظار پایگاه داده. |
 | [`npm run db:reset`](#db-reset) | پاک کردن محتوای پایگاه داده و فایل های پیام آپلودشده. |
-| [`npm run db:delete`](#db-delete) | حذف فایل پایگاه داده. |
+| [`npm run db:delete`](#db-delete) | حذف (drop) پایگاه داده PostgreSQL. |
 | [`npm run db:inspect`](#db-inspect-و-دستورهای-مرتبط) | چاپ یک خلاصه کامل (کاربران، چت ها، پیام ها، فایل ها، دیسک). |
 | [`npm run db:chat:inspect`](#db-inspect-و-دستورهای-مرتبط) | بازرسی فقط چت ها. |
 | [`npm run db:user:inspect`](#db-inspect-و-دستورهای-مرتبط) | بازرسی فقط کاربران. |
@@ -79,11 +79,9 @@ cd /opt/chatdesk/server
 
 یک پشتیبان زمان‌دار و سازگار با موتور را در `data/backups/` ایجاد می‌کند:
 
-- **SQLite:** از `chatdesk.db` در `chatdesk-backup-<timestamp>.db` کپی می‌گیرد.
 - **PostgreSQL:** با `pg_dump --format=custom` یک آرشیو `chatdesk-backup-<timestamp>.dump` ایجاد می‌کند.
 
 ```bash
-# SQLite یا PostgreSQL؛ پسوند از DB_CLIENT انتخاب می‌شود
 npm run db:backup
 ```
 
@@ -97,15 +95,14 @@ npm run db:backup
 
 ### `db:restore`
 
-جدیدترین پشتیبان سازگار یا فایل انتخاب‌شده را بازیابی می‌کند. SQLite فایل‌های `.db` و PostgreSQL آرشیوهای بومی `.dump` را می‌پذیرند؛ PostgreSQL پیش از بازیابی فایل را با `pg_restore --list` اعتبارسنجی می‌کند.
+جدیدترین پشتیبان سازگار یا فایل انتخاب‌شده را بازیابی می‌کند. PostgreSQL آرشیوهای بومی `.dump` را می‌پذیرد و پیش از بازیابی فایل را با `pg_restore --list` اعتبارسنجی می‌کند.
 
 | آرگومان / پرچم | موردنیاز | توضیح |
 |---|---|---|
-| `--file <path>` | خیر | مسیر پشتیبان `.db` در حالت SQLite یا آرشیو `.dump` در حالت PostgreSQL. |
+| `--file <path>` | خیر | مسیر آرشیو پشتیبان `.dump`. |
 | `-y`، `--yes` | خیر | رد شدن از پرسش تأیید. |
 
 ```bash
-npm run db:restore -- -y --file /path/to/chatdesk-backup.db
 npm run db:restore -- -y --file /path/to/chatdesk-backup.dump
 ```
 
@@ -120,7 +117,7 @@ npm run db:restore -- -y --file /path/to/chatdesk-backup.dump
 
 ### `db:vacuum`
 
-SQLite را با `VACUUM` فشرده می‌کند؛ در حالت PostgreSQL ابزار بومی `vacuumdb --analyze` (`VACUUM ANALYZE`) را اجرا می‌کند.
+ابزار بومی `vacuumdb --analyze` (`VACUUM ANALYZE`) را روی پایگاه داده PostgreSQL پیکربندی‌شده اجرا می‌کند.
 
 | پرچم | موردنیاز | توضیح |
 |---|---|---|
@@ -128,48 +125,6 @@ SQLite را با `VACUUM` فشرده می‌کند؛ در حالت PostgreSQL ا
 
 ```bash
 npm run db:vacuum -- -y
-```
-
-### مهاجرت از SQLite به PostgreSQL
-
-برای تبدیل دیتابیس SQLite به PostgreSQL، استفاده از ابزارهای استاندارد صنعتی مانند [**pgloader**](https://pgloader.readthedocs.io/) توصیه میشود که انتقال مطمئن داده ها، تبدیل خودکار انواع فیلدها و حفظ سازگاری sequenceها را به صورت امن فراهم میکنند.
-
-#### ۱. آماده سازی پایگاه داده PostgreSQL مقصد
-
-اطلاعات اتصال PostgreSQL را در فایل `.env` تنظیم کرده (`DB_CLIENT=postgres` و متغیرهای `POSTGRES_*`) و migrationها را اجرا کنید تا اسکیما ایجاد شود:
-
-```bash
-# اعمال migrationها برای ایجاد جداول در PostgreSQL
-npm run db:migrate
-```
-
-#### ۲. نصب pgloader
-
-```bash
-# دبیان / اوبونتو
-sudo apt-get install -y pgloader
-```
-
-#### ۳. اجرای انتقال با pgloader
-
-```bash
-pgloader ./data/chatdesk.db postgresql://chatdesk:password@localhost:5432/chatdesk
-```
-
-یا با استفاده از یک فایل پیکربندی `chatdesk.load`:
-
-```lisp
-LOAD DATABASE
-     FROM sqlite://./data/chatdesk.db
-     INTO postgresql://chatdesk:password@localhost:5432/chatdesk
-
- WITH include drop, create tables, create indexes, reset sequences
-
-  SET work_mem to '16MB', maintenance_work_mem to '512MB';
-```
-
-```bash
-pgloader chatdesk.load
 ```
 
 ### `db:migrate`
@@ -197,14 +152,14 @@ npm run db:reset -- -y --no-recreate
 
 :::info رفتار آنلاین دربرابر آفلاین
 
-وقتی ChatDesk در حال اجرا است، دستور به سرور محلی احرازشده واگذار می‌شود و بازنشانی حفظ‌کننده schema را انجام می‌دهد. وقتی ChatDesk متوقف است، SQLite فایل پایگاه داده را حذف می‌کند و PostgreSQL پایگاه داده را drop می‌کند؛ سپس هر موتور را می‌توان دوباره ایجاد و migrate کرد.
+وقتی ChatDesk در حال اجرا است، دستور به سرور محلی احرازشده واگذار می‌شود و بازنشانی حفظ‌کننده schema را انجام می‌دهد. وقتی ChatDesk متوقف است، پایگاه داده PostgreSQL حذف (drop) می‌شود؛ سپس می‌توان آن را دوباره ایجاد و migrate کرد.
 
 
 :::
 
 ### `db:delete`
 
-فایل پایگاه داده SQLite را حذف می‌کند یا در حالت PostgreSQL با ابزار بومی `dropdb` پایگاه داده PostgreSQL را حذف می‌کند.
+پایگاه داده PostgreSQL را با ابزار بومی `dropdb` حذف می‌کند.
 
 | پرچم | موردنیاز | توضیح |
 |---|---|---|

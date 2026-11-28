@@ -31,23 +31,14 @@ function section(title) {
   line(`── ${title} ${"─".repeat(Math.max(1, 62 - title.length))}`);
 }
 
-function isPostgresMode() {
-  const client = (
-    process.env.DB_CLIENT ||
-    (process.env.POSTGRES_URL || process.env.DATABASE_URL ? "postgres" : "sqlite3")
-  ).toLowerCase();
-  return client === "postgres" || client === "postgresql" || client === "pg";
-}
-
 async function main() {
   const probes = process.argv.slice(2).filter(Boolean);
 
   const knexMod = await import("../db/knex.js");
   const { dbKnex, describePgTarget, getPostgresTimeouts } = knexMod;
-  const postgres = isPostgresMode();
 
   section("Engine & Target");
-  if (postgres) {
+  {
     const t = describePgTarget();
     line(
       `  PostgreSQL: ${t.host}:${t.port}, database '${t.database}', user '${t.user}'` +
@@ -67,9 +58,6 @@ async function main() {
     } catch (e) {
       line(`  (encoding/collation probe failed: ${String(e?.message || e).split("\n")[0]})`);
     }
-  } else {
-    line("  SQLite (better-sqlite3, WAL mode)");
-    line(`  DATA_DIR: ${process.env.DATA_DIR || "(default)"}`);
   }
 
   section("Users table");
@@ -136,9 +124,7 @@ async function main() {
     line(`  probe: "${term}"`);
     try {
       const oldRes = await dbKnex.raw(
-        postgres
-          ? "select username from users where (username like ? or nickname like ?) order by username asc"
-          : "select username from users where (username like ? or nickname like ?) order by username asc",
+        "select username from users where (username like ? or nickname like ?) order by username asc",
         [likeOld, likeOld],
       );
       const oldRows = Array.isArray(oldRes) ? oldRes : oldRes?.rows || [];

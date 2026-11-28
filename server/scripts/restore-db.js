@@ -21,7 +21,6 @@ const projectRootDir = path.resolve(serverDir, "..");
 dotenv.config({ path: path.join(projectRootDir, ".env"), quiet: true });
 dotenv.config({ path: path.join(serverDir, ".env"), override: true, quiet: true });
 
-const dbPath = path.join(dataDir, "chatdesk.db");
 const backupDir = path.join(dataDir, "backups");
 const serviceName = process.env.CHATDESK_SERVICE_NAME || "chatdesk.service";
 const serviceUser = process.env.CHATDESK_SERVICE_USER || "chatdesk";
@@ -130,15 +129,6 @@ async function resolveBackupPath(args, extension) {
   }
 }
 
-function applyOwnership() {
-  if (typeof process.getuid !== "function" || process.getuid() !== 0) return;
-  try {
-    execFileSync("chown", [`${serviceUser}:${serviceGroup}`, dbPath], { stdio: "pipe" });
-  } catch (error) {
-    console.warn(`Unable to apply ownership: ${error?.stderr?.toString?.() || error?.message || error}`);
-  }
-}
-
 function restartService() {
   if (typeof process.getuid !== "function" || process.getuid() !== 0) {
     console.warn(`Skipping ${serviceName} restart because db:restore is not running as root.`);
@@ -156,7 +146,9 @@ async function main() {
   const args = getCliArgs();
   const force = hasForceYes(args);
   const dbConfig = readDbConfig();
-  const extension = dbConfig.client === "postgres" ? ".dump" : ".db";
+  // PostgreSQL-only: native custom-format archives (.dump) produced by
+  // pg_dump. File-level replacement of database files is not supported.
+  const extension = ".dump";
   const sourcePath = await resolveBackupPath(args, extension);
 
   const confirmed = await confirmAction({
@@ -173,58 +165,26 @@ async function main() {
 
   if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
 
-  if (dbConfig.client === "postgres") {
-    const { running, port } = await detectRunningServer();
-    if (running) {
-      console.error(`Stop ChatDesk on port ${port} before restoring a PostgreSQL archive.`);
-      process.exit(1);
-    }
-    console.log(`PostgreSQL active — restoring native archive "${path.basename(sourcePath)}"...`);
+  const { running, port } = await detectRunningServer();
+  if (running) {
+    console.error(`Stop ChatDesk on port ${port} before restoring a PostgreSQL archive.`);
+    process.exit(1);
+  }
+  console.log(`PostgreSQL active — restoring native archive "${path.basename(sourcePath)}"...`);
+  try {
+    await createPostgresMaintenance({ config: dbConfig }).restore(sourcePath);
     try {
-      await createPostgresMaintenance({ config: dbConfig }).restore(sourcePath);
-      try {
-        const adminDb = await openDatabase();
-        await syncSecretsFromDatabase({
-          dbGetRow: (query) => adminDb.getRow(query),
-          projectRootDir,
-          serverDir,
-        });
-        await adminDb.close();
-      } catch (_) {}
-    } catch (error) {
-      console.error(`PostgreSQL restore failed: ${error?.message || error}`);
-      process.exit(1);
-    }
-  } else {
-    // Same live-server guard as the PostgreSQL branch above: deleting
-    // -wal/-shm and copying over the SQLite file while the server holds an
-    // open handle corrupts the database. Abort with a clear error instead.
-    const { running, port } = await detectRunningServer();
-    if (running) {
-      console.error(`Stop ChatDesk on port ${port} before restoring the SQLite database.`);
-      process.exit(1);
-    }
-    try {
-      const walPath = `${dbPath}-wal`;
-      const shmPath = `${dbPath}-shm`;
-      try { if (fs.existsSync(walPath)) fs.unlinkSync(walPath); } catch {}
-      try { if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath); } catch {}
-      fs.copyFileSync(sourcePath, dbPath);
-      try {
-        const adminDb = await openDatabase({ dbPath });
-        await syncSecretsFromDatabase({
-          dbGetRow: (query) => adminDb.getRow(query),
-          projectRootDir,
-          serverDir,
-        });
-        await adminDb.close();
-      } catch (_) {}
-    } catch (error) {
-      console.error(`Restore failed: ${error?.message || error}`);
-      process.exit(1);
-    }
-
-    applyOwnership();
+      const adminDb = await openDatabase();
+      await syncSecretsFromDatabase({
+        dbGetRow: (query) => adminDb.getRow(query),
+        projectRootDir,
+        serverDir,
+      });
+      await adminDb.close();
+    } catch (_) {}
+  } catch (error) {
+    console.error(`PostgreSQL restore failed: ${error?.message || error}`);
+    process.exit(1);
   }
   restartService();
 

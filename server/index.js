@@ -795,8 +795,9 @@ function parseSessionTimestampMs(value) {
     return Number.isFinite(t) ? t : null;
   }
   if (typeof value !== "string" || !value.trim()) return null;
-  // SQLite stores 'YYYY-MM-DD HH:MM:SS' (UTC, no zone marker); Postgres
-  // TEXT stamps from CURRENT_TIMESTAMP::text end with a '+00' style offset.
+  // Postgres TEXT stamps come in two shapes: the legacy 'YYYY-MM-DD HH:MM:SS'
+  // (UTC, no zone marker) written by the app layer, and CURRENT_TIMESTAMP::text
+  // values ending with a '+00' style offset.
   let normalized = value.trim().replace(" ", "T");
   normalized = normalized.replace(/([+-]\d{2})$/, "$1:00");
   if (!/(?:Z|[+-]\d{2}:\d{2})$/.test(normalized)) normalized += "Z";
@@ -842,9 +843,9 @@ function getSessionCombined(token) {
 }
 
 async function pruneExpiredSessions() {
-  // Cutoff in the SQLite text format; Postgres session stamps are TEXT too
-  // (migration 039 keeps CURRENT_TIMESTAMP::text defaults) and both formats
-  // sort lexically by chronological prefix.
+  // Cutoff in the TEXT stamp format ('YYYY-MM-DD HH:MM:SS', migration 039
+  // keeps CURRENT_TIMESTAMP::text defaults); both stored formats sort
+  // lexically by chronological prefix.
   const cutoff = new Date(Date.now() - SESSION_TTL_MS)
     .toISOString()
     .slice(0, 19)
@@ -1542,7 +1543,7 @@ async function cleanupExpiredTextOnlyMessages() {
       .whereNotNull("expires_at")
       .where("expires_at", "!=", "")
       .whereNull("hidden_everyone_at")
-      .whereRaw("julianday(expires_at) <= julianday(?)", [new Date().toISOString()])
+      .whereRaw("expires_at <= ?", [new Date().toISOString()])
       .whereNotExists(
         dbKnex("chat_message_files")
           .select(1)
@@ -1568,10 +1569,10 @@ async function cleanupExpiredTextOnlyMessages() {
   });
 
   // Atomic purge: BEGIN/COMMIT sent as plain statements through the pooled
-  // adminRun can land on DIFFERENT pool connections on Postgres, so the
-  // "transaction" and its ROLLBACK were silently ineffective. adminTransaction
-  // pins a single connection (knex trx on PG, BEGIN on the shared SQLite
-  // connection). Builders must be stringified before entering the PG path.
+  // adminRun can land on DIFFERENT pool connections, so the "transaction"
+  // and its ROLLBACK were silently ineffective. adminTransaction pins a
+  // single connection (knex trx). Builders must be stringified before
+  // entering the transaction path.
   const toSql = (builder, p = []) => {
     if (builder && typeof builder.toSQL === "function") {
       const c = builder.toSQL();
@@ -1656,7 +1657,7 @@ async function backfillTextMessageExpiry() {
           .whereRaw("chat_message_files.message_id = chat_messages.id"),
       )
       .update({
-        expires_at: dbKnex.raw("datetime(created_at, '+' || ? || ' days')", [textRetentionDays]),
+        expires_at: dbKnex.raw("(created_at::timestamptz + (? || ' days')::interval)::text", [textRetentionDays]),
       }),
   );
 

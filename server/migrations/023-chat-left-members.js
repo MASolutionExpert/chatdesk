@@ -7,7 +7,7 @@ export const migration023ChatLeftMembers = {
       CREATE TABLE IF NOT EXISTS chat_left_members (
         chat_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
-        left_at TEXT NOT NULL DEFAULT (datetime('now')),
+        left_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         PRIMARY KEY (chat_id, user_id),
         FOREIGN KEY (chat_id) REFERENCES chats (id),
         FOREIGN KEY (user_id) REFERENCES users (id)

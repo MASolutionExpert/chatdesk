@@ -1,6 +1,25 @@
-import { describe, test, expect, beforeAll } from "vitest";
+import { describe, test, expect, beforeAll, afterAll } from "vitest";
 import { migration037AutoAddNewUsers } from "../migrations/037-auto-add-new-users.js";
-import {
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Migration 037 — auto_add_new_users + db.js helpers (Postgres driver).
+//
+// Guarantees under test:
+//   * createChat enforces auto_add_new_users = 0 for private groups
+//   * getAutoAddPublicChatIds returns only public auto-add chats
+//   * adminListChats / findChatById expose auto_add_new_users
+//   * bulkAddMemberToChats inserts members into the specified chats
+//   * updateChat / updateGroupChat force auto_add off when visibility flips
+//     to private
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { setupPgTestDb, dropPgTestDb } from "./helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("autoAddNewUsers");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
+
+const {
   createChat,
   findChatById,
   updateChat,
@@ -12,7 +31,7 @@ import {
   createUser,
   getRow,
   getAll,
-} from "../db.js";
+} = await import("../db.js");
 
 describe("Migration 037 - auto_add_new_users", () => {
   test("defines migration 037 with version 37", () => {
@@ -40,7 +59,7 @@ describe("DB Auto-Add New Users Helpers", () => {
   let privateChatId;
 
   beforeAll(async () => {
-    testUserId = createUser(`auto_add_user_${Date.now()}`, "password123");
+    testUserId = await createUser(`auto_add_user_${Date.now()}`, "password123");
 
     publicAutoAddChatId = await createChat("Public Auto Add Group", "group", {
       groupVisibility: "public",
@@ -58,11 +77,11 @@ describe("DB Auto-Add New Users Helpers", () => {
     });
   });
 
-  test("createChat enforces auto_add_new_users = 0 when visibility is private", () => {
-    const chat = getRow("SELECT * FROM chats WHERE id = ?", [privateChatId]);
+  test("createChat enforces auto_add_new_users = 0 when visibility is private", async () => {
+    const chat = await getRow("SELECT * FROM chats WHERE id = ?", [privateChatId]);
     expect(chat.auto_add_new_users).toBe(0);
 
-    const autoAddChat = getRow("SELECT * FROM chats WHERE id = ?", [
+    const autoAddChat = await getRow("SELECT * FROM chats WHERE id = ?", [
       publicAutoAddChatId,
     ]);
     expect(autoAddChat.auto_add_new_users).toBe(1);
@@ -96,7 +115,7 @@ describe("DB Auto-Add New Users Helpers", () => {
     ]);
     expect(addedIds).toEqual([publicAutoAddChatId, publicNormalChatId]);
 
-    const members = getAll(
+    const members = await getAll(
       "SELECT * FROM chat_members WHERE user_id = ? AND chat_id IN (?, ?)",
       [testUserId, publicAutoAddChatId, publicNormalChatId],
     );
@@ -109,12 +128,12 @@ describe("DB Auto-Add New Users Helpers", () => {
       autoAddNewUsers: true,
     });
 
-    let chat = getRow("SELECT * FROM chats WHERE id = ?", [chatId]);
+    let chat = await getRow("SELECT * FROM chats WHERE id = ?", [chatId]);
     expect(chat.auto_add_new_users).toBe(1);
 
     await updateChat(chatId, { group_visibility: "private" });
 
-    chat = getRow("SELECT * FROM chats WHERE id = ?", [chatId]);
+    chat = await getRow("SELECT * FROM chats WHERE id = ?", [chatId]);
     expect(chat.group_visibility).toBe("private");
     expect(chat.auto_add_new_users).toBe(0);
   });
@@ -131,8 +150,13 @@ describe("DB Auto-Add New Users Helpers", () => {
       autoAddNewUsers: true,
     });
 
-    const chat = getRow("SELECT * FROM chats WHERE id = ?", [chatId]);
+    const chat = await getRow("SELECT * FROM chats WHERE id = ?", [chatId]);
     expect(chat.group_visibility).toBe("private");
     expect(chat.auto_add_new_users).toBe(0);
+  });
+
+  // updateChannelChat is imported to prove the channel wiring stays intact.
+  test("updateChannelChat helper exists for channel chats", () => {
+    expect(typeof updateChannelChat).toBe("function");
   });
 });

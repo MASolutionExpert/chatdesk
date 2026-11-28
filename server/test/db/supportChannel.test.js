@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +10,7 @@ import path from "node:path";
 //   - "direct"  : messenger-style chats opened by finding a user's ID
 //   - "support" : helpdesk threads opened through the department picker
 //
-// Guarantees under test:
+// Guarantees under test (Postgres driver):
 //   * every chat has an explicit channel (default "direct")
 //   * support threads are tagged by markChatDepartment + department_id
 //   * findDmChat can target a specific channel (support request flow MUST
@@ -19,10 +19,11 @@ import path from "node:path";
 //   * adminListChats can filter by channel (admin panel separation)
 // ─────────────────────────────────────────────────────────────────────────────
 
-// The sandbox/host may leak Postgres env vars; this suite is SQLite-only.
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("supportChannel");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-channel-"));
 
 const {
@@ -41,18 +42,20 @@ const {
 const sync = (value) =>
   value && typeof value.then === "function" ? Promise.resolve(value) : value;
 
+// Postgres mode: every db.js call returns a Promise — user creation is
+// hoisted to top-level await so the describe scope has real ids.
+const customerId = await createUser("channel-cust", "hash", "Customer", null, null, {
+  role: "user",
+});
+const operatorId = await createUser("channel-op", "hash", "Operator", null, null, {
+  role: "operator",
+});
+
 describe("chat channel separation (direct vs support)", () => {
   // Every DM created for the customer↔operator pair across this file. The
   // unfiltered findDmChat lookup (legacy) may return ANY of them — it orders
   // by message count / last activity / id DESC and ids are random UUIDs.
   const pairChatIds = [];
-
-  const customerId = createUser("channel-cust", "hash", "Customer", null, null, {
-    role: "user",
-  });
-  const operatorId = createUser("channel-op", "hash", "Operator", null, null, {
-    role: "operator",
-  });
 
   test("every chat defaults to an explicit 'direct' channel", async () => {
     const chatId = await sync(createChat(null, "dm"));

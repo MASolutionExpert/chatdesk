@@ -909,8 +909,8 @@ function registerMessageRoutes(app, deps) {
       return res.status(403).json({ error: "Not a member of this chat." });
     }
 
-    // Cap + dedupe: a huge array would blow past the SQLite variable limit
-    // (500) and lets one request hammer the DB with thousands of ids.
+    // Cap + dedupe: a huge array would blow past the PG bind-parameter budget
+    // and lets one request hammer the DB with thousands of ids.
     const MAX_READ_COUNT_IDS = 200;
     const requestedIds = Array.from(
       new Set(

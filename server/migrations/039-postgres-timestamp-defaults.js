@@ -1,19 +1,16 @@
 /**
- * Migration 039: Repair PostgreSQL timestamp column defaults.
+ * Migration 039: Repair legacy timestamp column defaults.
  *
- * SQLite `DEFAULT (datetime('now'))` expressions work when evaluated by
- * SQLite, but Postgres tables provisioned from the SQLite schema can end up
+ * Tables provisioned by the legacy (pre-Postgres-only) bootstrap could end up
  * with the literal string "datetime('now')" as their column default. Every
  * row inserted without an explicit timestamp then stores that literal, which
  * clients cannot parse and render as "Invalid Date".
  *
- * PostgreSQL path:
+ * Repair path:
  *   1. Reset affected column defaults to (CURRENT_TIMESTAMP::text).
  *   2. Backfill rows stuck with the literal. chat_messages prefers read_at
  *      (written seconds after creation via a working code path) so the
  *      repaired timestamps stay close to the truth.
- *
- * SQLite path: no-op, datetime('now') evaluates correctly there.
  *
  * Idempotency: re-running only rewrites defaults and touches rows that still
  * carry the literal, of which there should be none after the first run.
@@ -45,7 +42,6 @@ const AFFECTED_COLUMNS = [
 export const migration039PostgresTimestampDefaults = {
   version: 39,
   up: async (ctx) => {
-    if (!ctx.isPostgres) return;
     const { db, tableExists, hasColumn } = ctx;
     for (const [table, column] of AFFECTED_COLUMNS) {
       if (!tableExists(table) || !hasColumn(table, column)) continue;

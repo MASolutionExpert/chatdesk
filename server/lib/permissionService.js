@@ -12,7 +12,7 @@
  * on every write. Single-process Node server — no cross-process concerns.
  *
  * Dual dialect: every query is a knex builder pushed through db.js's
- * getAll/run helpers (SQLite locally, PostgreSQL in production — no raw
+ * getAll/run helpers of the Postgres-backed db layer — no raw
  * SQL, no dialect-specific upsert).
  */
 
@@ -123,7 +123,7 @@ export function createPermissionService({ getAll, run, knex }) {
   /**
    * Store or clear an override. `allowed === null` resets to the registry
    * default (removes the row). Returns the new effective value.
-   * update-then-insert keeps the upsert portable across SQLite and PG.
+   * update-then-insert keeps the upsert portable across sync and async stores.
    */
   async function setOverride({ role, permission, allowed }) {
     const normalized = normalizeRole(role);

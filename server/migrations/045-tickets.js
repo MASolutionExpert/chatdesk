@@ -49,7 +49,7 @@ export const migration045Tickets = {
           customer_id TEXT NOT NULL,
           operator_id TEXT NOT NULL,
           status TEXT NOT NULL DEFAULT 'open',
-          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
           closed_at TEXT
         )
       `);
@@ -97,12 +97,12 @@ export const migration045Tickets = {
       const id = globalThis.crypto?.randomUUID
         ? globalThis.crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-      // Awaited in both modes: SQLite resolves synchronously, Postgres queues
-      // onto the migration promise chain AND propagates insert errors here
+      // Awaited: the migration context queues queries onto the migration
+      // promise chain AND propagates insert errors here
       // (instead of swallowing them into the chain's silent catch).
       await db.run(
         `INSERT INTO tickets (id, chat_id, department_id, customer_id, operator_id, status, created_at, closed_at)
-         VALUES (?, ?, ?, ?, ?, 'open', COALESCE(?, datetime('now')), NULL)`,
+         VALUES (?, ?, ?, ?, ?, 'open', COALESCE(?, CURRENT_TIMESTAMP::text), NULL)`,
         [
           String(id),
           String(row.chat_id),

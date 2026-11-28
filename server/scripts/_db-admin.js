@@ -1,22 +1,16 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import initSqlJs from 'sql.js'
-import Database from 'better-sqlite3'
 import dotenv from 'dotenv'
 import { dataDir, serverDir } from './_cli.js'
 import { migrations } from '../migrations/index.js'
 import { createKnexInstance } from '../db/knex.js'
-import { normalizeSqlForPostgres } from '../lib/sqlNormalizer.js'
 
 dotenv.config({ path: path.join(serverDir, '..', '.env'), quiet: true })
 dotenv.config({ path: path.join(serverDir, '.env'), override: true, quiet: true })
 
-export const dbPath = path.join(dataDir, 'chatdesk.db')
 export const uploadsDir = path.join(dataDir, 'uploads', 'messages')
 export const avatarUploadsDir = path.join(dataDir, 'uploads', 'avatars')
-const backupDir = path.join(dataDir, 'backups')
 
-let sqlSingleton = null
 const USER_COLORS = [
   '#10b981',
   '#0ea5e9',
@@ -29,11 +23,6 @@ const USER_COLORS = [
   '#84cc16',
   '#ec4899',
 ]
-
-function isPostgresMode() {
-  const client = (process.env.DB_CLIENT || 'sqlite3').toLowerCase()
-  return client === 'postgres' || client === 'postgresql' || client === 'pg'
-}
 
 function getPostgresRows(result) {
   const rows = Array.isArray(result) ? result : result?.rows || []
@@ -72,43 +61,54 @@ function updateSchemaSetsFromSql(sql, tablesSet, columnsSet) {
   }
 }
 
-async function getSql() {
-  if (sqlSingleton) return sqlSingleton
-  sqlSingleton = await initSqlJs({
-    locateFile: (file) => path.resolve(serverDir, 'node_modules', 'sql.js', 'dist', file),
-  })
-  return sqlSingleton
+const CRITICAL_TABLES = [
+  'admin_audit_logs',
+  'app_settings',
+  'chat_left_members',
+  'chat_members',
+  'chat_message_files',
+  'chat_message_reads',
+  'chat_messages',
+  'chat_mutes',
+  'chats',
+  'departments',
+  'group_removed_members',
+  'hidden_chat_messages',
+  'hidden_chats',
+  'meta',
+  'pending_presigned_uploads',
+  'push_subscriptions',
+  'remote_channel_provider_state',
+  'remote_channel_queue',
+  'remote_channel_sources',
+  'sessions',
+  'tickets',
+  'users',
+]
+
+// Tables must exist for ChatDesk to boot; the self-heal re-run of the
+// idempotent migrations only kicks in when one of these is missing.
+function missingCriticalTables(tablesSet) {
+  return CRITICAL_TABLES.filter((table) => !tablesSet.has(table))
 }
 
+/**
+ * Open the PostgreSQL database for admin/CLI tooling.
+ *
+ * Accepted (kept for call-site compatibility, no longer meaningful in
+ * Postgres-only mode and ignored): inMemory, dbPath.
+ *
+ * The admin connection target comes from the standard Postgres settings
+ * (POSTGRES_URL / POSTGRES_* / DATABASE_URL), exactly like the server.
+ */
 export async function openDatabase(options = {}) {
-  const { inMemory = false, dbPath: customDbPath = null, skipMigrations = false } = options
-  const isInMemory = Boolean(inMemory || customDbPath === ':memory:')
-  const targetDbPath = isInMemory ? ':memory:' : customDbPath || dbPath
+  const { skipMigrations = false } = options
 
-  if (!isInMemory && !fs.existsSync(dataDir)) {
+  if (!fs.existsSync(dataDir)) {
     fs.mkdirSync(dataDir, { recursive: true })
   }
 
-  const isPostgres = isPostgresMode()
-  let db = null
-  let isBetter = false
-
-  if (isPostgres) {
-    db = createKnexInstance()
-  } else {
-    try {
-      db = new Database(targetDbPath)
-      db.pragma('journal_mode = WAL')
-      isBetter = true
-    } catch (err) {
-      const SQL = await getSql()
-      const fileExists = isInMemory ? false : fs.existsSync(targetDbPath)
-      const fileBuffer = !isInMemory && fileExists ? fs.readFileSync(targetDbPath) : null
-      db = fileBuffer ? new SQL.Database(fileBuffer) : new SQL.Database()
-    }
-  }
-
-  const fileExists = isInMemory ? false : fs.existsSync(targetDbPath)
+  const db = createKnexInstance()
 
   const extractSqlAndParams = (sqlOrBuilder, params = []) => {
     if (sqlOrBuilder && typeof sqlOrBuilder.toSQL === 'function') {
@@ -118,144 +118,56 @@ export async function openDatabase(options = {}) {
     return { sql: sqlOrBuilder, params }
   }
 
-  const getRow = (sqlOrBuilder, params = []) => {
-    const { sql, params: normParamsInput } = extractSqlAndParams(sqlOrBuilder, params)
-    if (isPostgres) {
-      const { sql: normSql, params: normParams } = normalizeSqlForPostgres(sql, normParamsInput)
-      const result = db.raw(normSql, normParams)
-      if (result && typeof result.then === 'function') {
-        return result
-          .then((res) => {
-            const rows = getPostgresRows(res)
-            return rows[0] || null
-          })
-      }
-      const rows = getPostgresRows(result)
-      return rows[0] || null
-    }
-
-    const normalizedParams = Array.isArray(normParamsInput) ? normParamsInput : [normParamsInput]
-    if (isBetter) {
-      const stmt = db.prepare(sql)
-      return stmt.get(...normalizedParams) || null
-    }
-
-    const stmt = db.prepare(sql)
-    stmt.bind(normalizedParams)
-    const row = stmt.step() ? stmt.getAsObject() : null
-    stmt.free()
-    return row
+  const getRow = async (sqlOrBuilder, params = []) => {
+    const { sql, params: normParams } = extractSqlAndParams(sqlOrBuilder, params)
+    const result = await db.raw(sql, normParams)
+    const rows = getPostgresRows(result)
+    return rows[0] || null
   }
 
-  const getAll = (sqlOrBuilder, params = []) => {
-    const { sql, params: normParamsInput } = extractSqlAndParams(sqlOrBuilder, params)
-    if (isPostgres) {
-      const { sql: normSql, params: normParams } = normalizeSqlForPostgres(sql, normParamsInput)
-      const result = db.raw(normSql, normParams)
-      if (result && typeof result.then === 'function') {
-        return result.then(getPostgresRows)
-      }
-      return getPostgresRows(result)
-    }
-
-    const normalizedParams = Array.isArray(normParamsInput) ? normParamsInput : [normParamsInput]
-    if (isBetter) {
-      const stmt = db.prepare(sql)
-      return stmt.all(...normalizedParams)
-    }
-
-    const stmt = db.prepare(sql)
-    stmt.bind(normalizedParams)
-    const rows = []
-    while (stmt.step()) {
-      rows.push(stmt.getAsObject())
-    }
-    stmt.free()
-    return rows
+  const getAll = async (sqlOrBuilder, params = []) => {
+    const { sql, params: normParams } = extractSqlAndParams(sqlOrBuilder, params)
+    const result = await db.raw(sql, normParams)
+    return getPostgresRows(result)
   }
 
-  const run = (sqlOrBuilder, params = []) => {
-    const { sql, params: normParamsInput } = extractSqlAndParams(sqlOrBuilder, params)
-    if (isPostgres) {
-      const { sql: normSql, params: normParams } = normalizeSqlForPostgres(sql, normParamsInput)
-      const result = db.raw(normSql, normParams)
-      if (result && typeof result.then === 'function') {
-        return result
-          .then((res) => {
-            if (typeof res?.rowCount === 'number') return res.rowCount
-            const rows = getPostgresRows(res)
-            return rows.length
-          })
-      }
-      if (typeof result?.rowCount === 'number') return result.rowCount
-      const rows = getPostgresRows(result)
-      return rows.length
-    }
-
-    const normalizedParams = Array.isArray(normParamsInput) ? normParamsInput : [normParamsInput]
-    if (isBetter) {
-      const stmt = db.prepare(sql)
-      const info = stmt.run(...normalizedParams)
-      return info.changes
-    }
-
-    const stmt = db.prepare(sql)
-    stmt.bind(normalizedParams)
-    stmt.step()
-    stmt.free()
+  const run = async (sqlOrBuilder, params = []) => {
+    const { sql, params: normParams } = extractSqlAndParams(sqlOrBuilder, params)
+    const result = await db.raw(sql, normParams)
+    if (typeof result?.rowCount === 'number') return result.rowCount
+    return getPostgresRows(result).length
   }
 
-  const tableExists = (name) => {
-    const res = getRow("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [name])
-    if (res && typeof res.then === 'function') {
-      return res.then((row) => Boolean(row))
-    }
+  const tableExists = async (name) => {
+    const res = await getRow(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?",
+      [name],
+    )
     return Boolean(res)
   }
 
-  const hasColumn = (tableName, columnName) => {
-    if (isPostgres) {
-      const res = getAll(
-        `SELECT column_name AS name FROM information_schema.columns WHERE table_name = ?`,
-        [tableName],
-      )
-      if (res && typeof res.then === 'function') {
-        return res.then((rows) => Array.isArray(rows) && rows.some((col) => col.name === columnName))
-      }
-      return Array.isArray(res) && res.some((col) => col.name === columnName)
-    }
-    const res = getAll(`PRAGMA table_info('${tableName}')`)
-    if (res && typeof res.then === 'function') {
-      return res.then((rows) => Array.isArray(rows) && rows.some((col) => col.name === columnName))
-    }
+  const hasColumn = async (tableName, columnName) => {
+    const res = await getAll(
+      "SELECT column_name AS name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ?",
+      [tableName],
+    )
     return Array.isArray(res) && res.some((col) => col.name === columnName)
   }
 
-  const getSchemaVersion = () => {
-    if (isPostgres) {
-      return getRow("SELECT value AS user_version FROM meta WHERE key = 'user_version'")
-        .then((row) => Number(row?.user_version || 0))
+  const getSchemaVersion = async () => {
+    try {
+      const row = await getRow("SELECT value AS user_version FROM meta WHERE key = 'user_version'")
+      return Number(row?.user_version || 0)
+    } catch {
+      return 0
     }
-    const res = getRow('PRAGMA user_version')
-    if (res && typeof res.then === 'function') {
-      return res.then((row) => Number(row?.user_version || 0)).catch(() => 0)
-    }
-    return Number(res?.user_version || 0)
   }
 
   const setSchemaVersion = async (version) => {
-    if (isPostgres) {
-      await run(
-        "INSERT INTO meta (key, value) VALUES ('user_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        [String(Number(version) || 0)],
-      )
-      return
-    }
-    if (isBetter) {
-      db.pragma(`user_version = ${Number(version) || 0}`)
-    } else {
-      db.run(`PRAGMA user_version = ${Number(version) || 0}`)
-    }
+    await run(
+      "INSERT INTO meta (key, value) VALUES ('user_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+      [String(Number(version) || 0)],
+    )
   }
 
   const getRandomUserColor = () => {
@@ -263,55 +175,10 @@ export async function openDatabase(options = {}) {
     return USER_COLORS[index]
   }
 
-  const createPreMigrationBackup = async (fromVersion, toVersion) => {
-    if (isPostgres || isInMemory || !fileExists || !fs.existsSync(targetDbPath)) return
-    if (!fs.existsSync(backupDir)) {
-      fs.mkdirSync(backupDir, { recursive: true })
-    }
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    const backupPath = path.join(
-      backupDir,
-      `chatdesk-pre-migration-v${fromVersion}-to-v${toVersion}-${stamp}.db`,
-    )
-    // A bare copyFileSync of the main database file misses un-checkpointed
-    // -wal contents (the DB runs in WAL mode) — the pre-migration backup could
-    // be stale or torn exactly when it matters. Prefer better-sqlite3's online
-    // backup API; under the sql.js fallback the in-memory image is the
-    // authoritative state, so export it directly.
-    if (isBetter) {
-      try {
-        await db.backup(backupPath)
-        return backupPath
-      } catch (err) {
-        console.warn(
-          `[db-tools] Online backup failed (${err?.message || err}); using wal_checkpoint(TRUNCATE)+copy.`,
-        )
-      }
-      try {
-        db.pragma('wal_checkpoint(TRUNCATE)')
-      } catch {}
-      fs.copyFileSync(targetDbPath, backupPath)
-      return backupPath
-    }
-    if (db && typeof db.export === 'function') {
-      fs.writeFileSync(backupPath, Buffer.from(db.export()))
-      return backupPath
-    }
-    fs.copyFileSync(targetDbPath, backupPath)
-    return backupPath
-  }
-
-  const schemaVersionBeforeMigrations = isPostgres
-    ? await db.raw(`
-        CREATE TABLE IF NOT EXISTS meta (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL
-        )
-      `).then(() => getSchemaVersion())
-    : await getSchemaVersion()
+  const schemaVersionBeforeMigrations = await getSchemaVersion()
   const tablesSet = new Set()
   const columnsSet = new Set()
-  if (isPostgres) {
+  try {
     const schemaResult = await db.raw(`
       SELECT table_name, column_name
       FROM information_schema.columns
@@ -323,12 +190,12 @@ export async function openDatabase(options = {}) {
       tablesSet.add(tableName)
       columnsSet.add(`${tableName}.${columnName}`)
     }
-  }
+  } catch {}
+
   const migrationPromiseChain = { current: Promise.resolve() }
   const migrationContext = {
     db: {
       run: (sql, params = []) => {
-        if (!isPostgres) return run(sql, params)
         const operation = migrationPromiseChain.current.then(async () => {
           const result = await run(sql, params)
           updateSchemaSetsFromSql(sql, tablesSet, columnsSet)
@@ -338,7 +205,6 @@ export async function openDatabase(options = {}) {
         return operation
       },
       exec: (sql) => {
-        if (!isPostgres) return isBetter ? db.exec(sql) : db?.exec(sql)
         const operation = migrationPromiseChain.current.then(async () => {
           const result = await db.raw(sql)
           updateSchemaSetsFromSql(sql, tablesSet, columnsSet)
@@ -347,62 +213,50 @@ export async function openDatabase(options = {}) {
         migrationPromiseChain.current = operation.catch(() => {})
         return operation
       },
-      prepare: (sql) => (isBetter ? db.prepare(sql) : null),
+      // Kept for migration-context compatibility; there is no synchronous
+      // statement handle in the Postgres-only layer.
+      prepare: () => null,
     },
     getAll: (sql, params = []) => {
-      if (!isPostgres) return getAll(sql, params)
       const operation = migrationPromiseChain.current.then(() => getAll(sql, params))
       migrationPromiseChain.current = operation.catch(() => {})
       return operation
     },
-    tableExists: (name) => isPostgres ? tablesSet.has(String(name || '').toLowerCase()) : tableExists(name),
-    hasColumn: (tableName, columnName) => isPostgres
-      ? columnsSet.has(`${String(tableName || '').toLowerCase()}.${String(columnName || '').toLowerCase()}`)
-      : hasColumn(tableName, columnName),
-    // Exposed for dialect-aware migrations (e.g. 036 checks ctx.isPostgres);
-    // without it a Postgres CLI run would silently take the SQLite code path.
-    isPostgres: isPostgres,
+    tableExists: (name) => tablesSet.has(String(name || '').toLowerCase()),
+    hasColumn: (tableName, columnName) => columnsSet.has(
+      `${String(tableName || '').toLowerCase()}.${String(columnName || '').toLowerCase()}`,
+    ),
+    // Dialect flag for (formerly) dialect-aware migrations — always true.
+    isPostgres: true,
     getRandomUserColor,
     setUserColor: getRandomUserColor,
   }
 
-  // Transactional wrapper used by destructive migrations (e.g. 036). On
-  // Postgres the statements must all run on ONE connection — knex .raw() uses
-  // the pool and may hand each statement a different client — so the callback
-  // receives a context whose db/getAll are bound to trx. On SQLite the driver
-  // is a single synchronous connection, so the same context is handed through
-  // and the migration manages BEGIN/COMMIT itself.
+  // Transactional wrapper used by destructive migrations (e.g. 036). The
+  // statements must all run on ONE connection — knex .raw() uses the pool and
+  // may hand each statement a different client — so the callback receives a
+  // context whose db/getAll are bound to trx.
   migrationContext.transaction = (callback) => {
-    if (!isPostgres) {
-      return Promise.resolve(callback(migrationContext))
-    }
     return db.transaction(async (trx) => {
       const txContext = {
         db: {
-          run: (sql, params = []) => {
-            const { sql: normSql, params: normParams } = normalizeSqlForPostgres(sql, params)
-            return trx
-              .raw(normSql, normParams)
+          run: (sql, params = []) =>
+            trx
+              .raw(sql, params)
               .then((res) => {
                 updateSchemaSetsFromSql(sql, tablesSet, columnsSet)
                 if (typeof res?.rowCount === 'number') return res.rowCount
                 const rows = getPostgresRows(res)
                 return rows.length
-              })
-          },
-          exec: (sql) => {
-            const { sql: normSql } = normalizeSqlForPostgres(sql, [])
-            return trx.raw(normSql).then((res) => {
+              }),
+          exec: (sql) =>
+            trx.raw(sql).then((res) => {
               updateSchemaSetsFromSql(sql, tablesSet, columnsSet)
               return res
-            })
-          },
+            }),
           prepare: () => null,
         },
-        getAll: (sql, params = []) => {
-          const { sql: normSql, params: normParams } = normalizeSqlForPostgres(sql, params)
-          return trx.raw(normSql, normParams).then(getPostgresRows)
-        },
+        getAll: (sql, params = []) => trx.raw(sql, params).then(getPostgresRows),
         isPostgres: true,
         tableExists: (name) => tablesSet.has(String(name || '').toLowerCase()),
         hasColumn: (tableName, columnName) =>
@@ -422,9 +276,6 @@ export async function openDatabase(options = {}) {
     const latestVersion = orderedMigrations.length
       ? Math.max(...orderedMigrations.map((migration) => Number(migration.version) || 0))
       : 0
-    if (!isInMemory && schemaVersionBeforeMigrations < latestVersion) {
-      await createPreMigrationBackup(schemaVersionBeforeMigrations, latestVersion)
-    }
     for (const migration of orderedMigrations) {
       const currentVersion = await getSchemaVersion()
       if (currentVersion >= migration.version) continue
@@ -432,49 +283,30 @@ export async function openDatabase(options = {}) {
       await migrationPromiseChain.current
       await setSchemaVersion(migration.version)
     }
-    for (const migration of orderedMigrations) {
-      await migration.up(migrationContext)
-    }
-    if ((await getSchemaVersion()) < latestVersion) {
-      await setSchemaVersion(latestVersion)
+    // Self-heal: re-apply the idempotent migrations only when a critical
+    // table is missing (schema version advanced but tables are gone).
+    if (missingCriticalTables(tablesSet).length > 0) {
+      for (const migration of orderedMigrations) {
+        await migration.up(migrationContext)
+        await migrationPromiseChain.current
+      }
+      if ((await getSchemaVersion()) < latestVersion) {
+        await setSchemaVersion(latestVersion)
+      }
     }
   }
 
   const transaction = async (callback) => {
-    if (!isPostgres) {
-      throw new Error("Connection-bound transactions are only available in PostgreSQL mode")
-    }
     return db.transaction(async (trx) => callback({
-      raw: (sql, params = []) => {
-        const { sql: normSql, params: normParams } = normalizeSqlForPostgres(sql, params)
-        return trx.raw(normSql, normParams)
-      },
+      raw: (sql, params = []) => trx.raw(sql, params),
     }))
   }
 
-  const save = () => {
-    if (isPostgres || isBetter || isInMemory) return
-    if (typeof db?.export === 'function') {
-      const data = db.export()
-      fs.writeFileSync(targetDbPath, Buffer.from(data))
-    }
-  }
-
-  if (!isInMemory && (await getSchemaVersion()) !== schemaVersionBeforeMigrations) {
-    save()
-  }
+  const save = () => {}
 
   const close = async () => {
-    if (isPostgres) {
-      if (typeof db?.destroy === 'function') {
-        await db.destroy()
-      }
-    } else if (isBetter) {
-      if (typeof db?.close === 'function') {
-        db.close()
-      }
-    } else if (typeof db?.close === 'function') {
-      db.close()
+    if (typeof db?.destroy === 'function') {
+      await db.destroy()
     }
   }
 
@@ -486,7 +318,7 @@ export async function openDatabase(options = {}) {
     save,
     transaction,
     close,
-    fileExists,
+    fileExists: false,
     tableExists,
     hasColumn,
     getSchemaVersion,
@@ -539,6 +371,13 @@ export function chunkArray(items = [], size = 500) {
   return chunks
 }
 
+/**
+ * Single-writer probe: Postgres itself allows many concurrent writers, but
+ * ChatDesk's admin tools and the running server must not race each other's
+ * migrations and maintenance actions. If a server answers on the configured
+ * port, CLI tools either hand the action to it (runAdminActionViaServer) or
+ * refuse to run.
+ */
 export async function detectRunningServer() {
   const port = Number(process.env.PORT || process.env.SERVER_PORT || 5174)
   const timeoutMs = 600

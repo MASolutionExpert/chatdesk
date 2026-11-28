@@ -88,7 +88,7 @@ try {
         rawNickname.length > maxNickname ? rawNickname.slice(0, maxNickname) : rawNickname
       const assignedColor = setUserColor()
       await dbApi.run(
-        'INSERT INTO users (id, username, nickname, avatar_url, color, status, password_hash, created_at, last_seen) VALUES (?, ?, ?, NULL, ?, ?, ?, datetime("now"), datetime("now"))',
+        'INSERT INTO users (id, username, nickname, avatar_url, color, status, password_hash, created_at, last_seen) VALUES (?, ?, ?, NULL, ?, ?, ?, CURRENT_TIMESTAMP::text, CURRENT_TIMESTAMP::text)',
         [generateUuid(), username, nickname, assignedColor, 'online', passwordHash],
       )
       created += 1

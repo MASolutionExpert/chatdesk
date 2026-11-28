@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# chatdesk-deploy-version: 1.8.0-dev.6
+# chatdesk-deploy-version: 1.8.0-dev.7
 
 set -uo pipefail
 
@@ -101,7 +101,6 @@ DOMAIN_GROUPS=()
 MANUAL_CERT_GROUP_FULLCHAIN_PATHS=()
 MANUAL_CERT_GROUP_PRIVKEY_PATHS=()
 CERTBOT_EMAIL=""
-DEFAULT_DB_CLIENT="postgres"
 DEFAULT_POSTGRES_HOST="127.0.0.1"
 DEFAULT_POSTGRES_PORT="5432"
 DEFAULT_POSTGRES_DB="chatdesk"
@@ -1225,11 +1224,7 @@ prompt_cert_mode() {
 }
 
 database_backup_extension() {
-  if [[ "$DB_CLIENT" == "postgres" || "$DB_CLIENT" == "postgresql" || "$DB_CLIENT" == "pg" ]]; then
-    printf ".dump"
-    return 0
-  fi
-  printf ".db"
+  printf ".dump"
 }
 
 prompt_backup_path() {
@@ -1273,7 +1268,8 @@ select_backup_path() {
 }
 
 prompt_database_choice() {
-  DB_CLIENT="sqlite3"
+  # ChatDesk is PostgreSQL-only: there is no engine choice anymore.
+  DB_CLIENT="postgres"
   POSTGRES_HOST="$DEFAULT_POSTGRES_HOST"
   POSTGRES_PORT="$DEFAULT_POSTGRES_PORT"
   POSTGRES_DB="$DEFAULT_POSTGRES_DB"
@@ -1282,71 +1278,53 @@ prompt_database_choice() {
   POSTGRES_URL="$DEFAULT_POSTGRES_URL"
   POSTGRES_SSL="$DEFAULT_POSTGRES_SSL"
 
-  printf "\n%bSelect Database Engine:%b\n" "$COLOR_LOG" "$COLOR_RESET"
-  printf "  1) SQLite (Default)\n"
-  printf "  2) PostgreSQL (Recommended for +500 Users)\n"
+  printf "\n%bPostgreSQL Connection (required — ChatDesk runs on PostgreSQL only):%b\n" "$COLOR_LOG" "$COLOR_RESET"
 
-  local choice=""
-  while true; do
-    prompt_read "Choice [1-2] (default 1): " choice
-    choice="${choice:-1}"
-    case "$choice" in
-      1)
-        DB_CLIENT="sqlite3"
-        break
-        ;;
-      2)
-        DB_CLIENT="postgres"
-        prompt_read "PostgreSQL Host or URL [$DEFAULT_POSTGRES_HOST]: " POSTGRES_HOST
-        POSTGRES_HOST="${POSTGRES_HOST#"${POSTGRES_HOST%%[![:space:]]*}"}"
-        POSTGRES_HOST="${POSTGRES_HOST%"${POSTGRES_HOST##*[![:space:]]}"}"
-        POSTGRES_HOST="${POSTGRES_HOST:-$DEFAULT_POSTGRES_HOST}"
+  prompt_read "PostgreSQL Host or URL [$DEFAULT_POSTGRES_HOST]: " POSTGRES_HOST
+  POSTGRES_HOST="${POSTGRES_HOST#"${POSTGRES_HOST%%[![:space:]]*}"}"
+  POSTGRES_HOST="${POSTGRES_HOST%"${POSTGRES_HOST##*[![:space:]]}"}"
+  POSTGRES_HOST="${POSTGRES_HOST:-$DEFAULT_POSTGRES_HOST}"
 
-        if [[ "$POSTGRES_HOST" =~ ^postgres(ql)?:// ]]; then
-          POSTGRES_URL="$POSTGRES_HOST"
-          if [[ "$POSTGRES_URL" == *"sslmode=require"* || "$POSTGRES_URL" == *"ssl=true"* ]]; then
-            POSTGRES_SSL="true"
-          fi
-          break
-        fi
+  if [[ "$POSTGRES_HOST" =~ ^postgres(ql)?:// ]]; then
+    POSTGRES_URL="$POSTGRES_HOST"
+    if [[ "$POSTGRES_URL" == *"sslmode=require"* || "$POSTGRES_URL" == *"ssl=true"* ]]; then
+      POSTGRES_SSL="true"
+    fi
+    return 0
+  fi
 
-        prompt_read "PostgreSQL Port [$DEFAULT_POSTGRES_PORT]: " POSTGRES_PORT
-        POSTGRES_PORT="${POSTGRES_PORT#"${POSTGRES_PORT%%[![:space:]]*}"}"
-        POSTGRES_PORT="${POSTGRES_PORT%"${POSTGRES_PORT##*[![:space:]]}"}"
-        POSTGRES_PORT="${POSTGRES_PORT:-$DEFAULT_POSTGRES_PORT}"
+  prompt_read "PostgreSQL Port [$DEFAULT_POSTGRES_PORT]: " POSTGRES_PORT
+  POSTGRES_PORT="${POSTGRES_PORT#"${POSTGRES_PORT%%[![:space:]]*}"}"
+  POSTGRES_PORT="${POSTGRES_PORT%"${POSTGRES_PORT##*[![:space:]]}"}"
+  POSTGRES_PORT="${POSTGRES_PORT:-$DEFAULT_POSTGRES_PORT}"
 
-        prompt_read "PostgreSQL Database Name [$DEFAULT_POSTGRES_DB]: " POSTGRES_DB
-        POSTGRES_DB="${POSTGRES_DB#"${POSTGRES_DB%%[![:space:]]*}"}"
-        POSTGRES_DB="${POSTGRES_DB%"${POSTGRES_DB##*[![:space:]]}"}"
-        POSTGRES_DB="${POSTGRES_DB:-$DEFAULT_POSTGRES_DB}"
+  prompt_read "PostgreSQL Database Name [$DEFAULT_POSTGRES_DB]: " POSTGRES_DB
+  POSTGRES_DB="${POSTGRES_DB#"${POSTGRES_DB%%[![:space:]]*}"}"
+  POSTGRES_DB="${POSTGRES_DB%"${POSTGRES_DB##*[![:space:]]}"}"
+  POSTGRES_DB="${POSTGRES_DB:-$DEFAULT_POSTGRES_DB}"
 
-        prompt_read "PostgreSQL Username [$DEFAULT_POSTGRES_USER]: " POSTGRES_USER
-        POSTGRES_USER="${POSTGRES_USER#"${POSTGRES_USER%%[![:space:]]*}"}"
-        POSTGRES_USER="${POSTGRES_USER%"${POSTGRES_USER##*[![:space:]]}"}"
-        POSTGRES_USER="${POSTGRES_USER:-$DEFAULT_POSTGRES_USER}"
+  prompt_read "PostgreSQL Username [$DEFAULT_POSTGRES_USER]: " POSTGRES_USER
+  POSTGRES_USER="${POSTGRES_USER#"${POSTGRES_USER%%[![:space:]]*}"}"
+  POSTGRES_USER="${POSTGRES_USER%"${POSTGRES_USER##*[![:space:]]}"}"
+  POSTGRES_USER="${POSTGRES_USER:-$DEFAULT_POSTGRES_USER}"
 
-        # Never install with the well-known "postgres" default. Generate a
-        # strong password and let the user override it by typing one in.
-        local generated_pg_password=""
-        generated_pg_password="$(generate_secret_hex 2>/dev/null || od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')"
-        POSTGRES_PASSWORD="$generated_pg_password"
-        prompt_read "PostgreSQL Password [press Enter to keep the generated one]: " POSTGRES_PASSWORD
-        POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$generated_pg_password}"
+  # Never install with the well-known "postgres" default. Generate a
+  # strong password and let the user override it by typing one in.
+  local generated_pg_password=""
+  generated_pg_password="$(generate_secret_hex 2>/dev/null || od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  POSTGRES_PASSWORD="$generated_pg_password"
+  prompt_read "PostgreSQL Password [press Enter to keep the generated one]: " POSTGRES_PASSWORD
+  POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$generated_pg_password}"
 
-        local default_ssl="no"
-        if [[ "$POSTGRES_HOST" != "127.0.0.1" && "$POSTGRES_HOST" != "0.0.0.0" && "$POSTGRES_HOST" != "localhost" ]]; then
-          default_ssl="yes"
-        fi
-        if [[ "$(prompt_yes_no "Enable SSL for PostgreSQL connection?" "$default_ssl")" == "yes" ]]; then
-          POSTGRES_SSL="true"
-        else
-          POSTGRES_SSL="false"
-        fi
-        break
-        ;;
-      *) printf "Choose 1 or 2.\n" ;;
-    esac
-  done
+  local default_ssl="no"
+  if [[ "$POSTGRES_HOST" != "127.0.0.1" && "$POSTGRES_HOST" != "0.0.0.0" && "$POSTGRES_HOST" != "localhost" ]]; then
+    default_ssl="yes"
+  fi
+  if [[ "$(prompt_yes_no "Enable SSL for PostgreSQL connection?" "$default_ssl")" == "yes" ]]; then
+    POSTGRES_SSL="true"
+  else
+    POSTGRES_SSL="false"
+  fi
 }
 
 prompt_install_backup_restore() {
@@ -1397,10 +1375,8 @@ install_required_packages() {
   if [[ "$SOURCE_MODE" == "offline" ]]; then
     required_pkgs+=(unzip)
   fi
-  if [[ "$DB_CLIENT" == "postgres" || "$DB_CLIENT" == "postgresql" || "$DB_CLIENT" == "pg" ]]; then
-    required_pkgs+=(postgresql-client)
-  fi
-  if [[ "$DB_CLIENT" == "postgres" && -z "$POSTGRES_URL" && ( "$POSTGRES_HOST" == "127.0.0.1" || "$POSTGRES_HOST" == "0.0.0.0" || "$POSTGRES_HOST" == "localhost" ) ]]; then
+  required_pkgs+=(postgresql-client)
+  if [[ -z "$POSTGRES_URL" && ( "$POSTGRES_HOST" == "127.0.0.1" || "$POSTGRES_HOST" == "0.0.0.0" || "$POSTGRES_HOST" == "localhost" ) ]]; then
     required_pkgs+=(postgresql postgresql-contrib)
   fi
   if [[ "$CERT_MODE" == "certbot" && "$DEPLOY_MODE" == "domain" ]]; then
@@ -1852,8 +1828,8 @@ detect_install_branch() {
 # systemd units, service restart and health verification).
 finalize_chatdesk_source_change() {
   # The finalization pipeline runs db:migrate, and db:migrate refuses to run
-  # while the server is up (sql.js cannot race the migration writer — the
-  # guard added to server/scripts/migrate.js). The update and channel-switch
+  # while the server is up (PostgreSQL is a single writer — migrations must
+  # not race a live server, the guard in server/scripts/migrate.js). The update and channel-switch
   # options stop the service themselves BEFORE calling this pipeline, but the
   # Rebuild option calls it directly: without this stop the rebuild always
   # failed with "Refusing to run db:migrate while ChatDesk is running on
@@ -2488,18 +2464,14 @@ postgres_has_tables() {
   [[ "$count" == "1" ]]
 }
 
-is_postgres_client() {
-  [[ "$DB_CLIENT" == "postgres" || "$DB_CLIENT" == "postgresql" || "$DB_CLIENT" == "pg" ]]
-}
-
 # Ensure one secret exists in .env without ever rotating a live value.
 # Generation happens only when no keyed source exists anywhere:
 #  - a non-empty .env value always wins (never rotate live secrets);
 #  - a restored backup is authoritative (the server restores from the DB);
 #  - a reachable database holding the key is adopted, not replaced;
 #  - an existing database with tables is left for the server to restore from;
-#  - otherwise the database must be provably fresh (absent sqlite file, or
-#    reachable postgres with no tables).
+#  - otherwise the database must be provably fresh (reachable postgres with
+#    no tables).
 # Anything uncertain is left empty for the server, which applies the same
 ensure_env_secret() {
   local key="$1"
@@ -2512,40 +2484,26 @@ ensure_env_secret() {
   fi
 
   local generated=""
-  if is_postgres_client; then
-    local db_value=""
-    if db_value="$(read_postgres_secret "$key")"; then
-      replace_env_value "$env_file" "$key" "$db_value" || return 1
-      log "Adopted existing ${key} from the database."
-      return 0
-    fi
-    if postgres_has_tables; then
-      log "Existing PostgreSQL tables found; leaving ${key} for the server to restore from it."
-      return 0
-    fi
-    # Reachable and confirmed empty of tables means provably fresh.
-    if postgres_is_reachable; then
-      if [[ "$format" == "hex" ]]; then
-        generated="$(generate_secret_hex || true)"
-      else
-        generated="$(generate_secret_base64url || true)"
-      fi
-    else
-      log "PostgreSQL is not reachable; leaving ${key} for the server to resolve on first boot."
-      return 0
-    fi
-  else
-    local data_dir=""
-    data_dir="$(get_existing_env_value "DATA_DIR" "${INSTALL_DIR}/data")"
-    if [[ -f "${data_dir}/chatdesk.db" ]]; then
-      log "Existing SQLite database found; leaving ${key} for the server to restore from it."
-      return 0
-    fi
+  local db_value=""
+  if db_value="$(read_postgres_secret "$key")"; then
+    replace_env_value "$env_file" "$key" "$db_value" || return 1
+    log "Adopted existing ${key} from the database."
+    return 0
+  fi
+  if postgres_has_tables; then
+    log "Existing PostgreSQL tables found; leaving ${key} for the server to restore from it."
+    return 0
+  fi
+  # Reachable and confirmed empty of tables means provably fresh.
+  if postgres_is_reachable; then
     if [[ "$format" == "hex" ]]; then
       generated="$(generate_secret_hex || true)"
     else
       generated="$(generate_secret_base64url || true)"
     fi
+  else
+    log "PostgreSQL is not reachable; leaving ${key} for the server to resolve on first boot."
+    return 0
   fi
 
   if [[ -z "$generated" ]]; then
@@ -2597,7 +2555,7 @@ CLIENT_PORT=${CLIENT_PORT}
 APP_ENV=production
 
 # Database Configuration
-DB_CLIENT=${DB_CLIENT:-sqlite3}
+DB_CLIENT=postgres
 POSTGRES_HOST=${POSTGRES_HOST:-127.0.0.1}
 POSTGRES_PORT=${POSTGRES_PORT:-5432}
 POSTGRES_DB=${POSTGRES_DB:-chatdesk}
@@ -2698,14 +2656,8 @@ ensure_vapid_keys() {
     log "Backup was restored; leaving VAPID keys for the server to restore from the database."
     return 0
   fi
-  if is_postgres_client && postgres_has_tables; then
+  if postgres_has_tables; then
     log "Existing PostgreSQL tables found; leaving VAPID keys for the server to restore from the database."
-    return 0
-  fi
-  local data_dir=""
-  data_dir="$(get_existing_env_value "DATA_DIR" "${INSTALL_DIR}/data")"
-  if ! is_postgres_client && [[ -f "${data_dir}/chatdesk.db" ]]; then
-    log "Existing SQLite database found; leaving VAPID keys for the server to restore from the database."
     return 0
   fi
   log "Generating VAPID keys..."
@@ -2782,7 +2734,9 @@ sync_values_from_env() {
   SERVER_PORT="$(get_existing_env_value_with_fallback "SERVER_PORT" "PORT" "$DEFAULT_SERVER_PORT")"
   CLIENT_PORT="$(get_existing_env_value "CLIENT_PORT" "$DEFAULT_CLIENT_PORT")"
   MAX_UPLOAD_MB="$(get_existing_env_mb_value_with_fallback "FILE_UPLOAD_MAX_TOTAL_SIZE_MB" "FILE_UPLOAD_MAX_TOTAL_SIZE" "$DEFAULT_MAX_UPLOAD_MB")"
-  DB_CLIENT="$(get_existing_env_value "DB_CLIENT" "$DEFAULT_DB_CLIENT")"
+  # ChatDesk is PostgreSQL-only: DB_CLIENT is always postgres, regardless of
+  # what a legacy .env may still contain.
+  DB_CLIENT="postgres"
   POSTGRES_HOST="$(get_existing_env_value "POSTGRES_HOST" "$DEFAULT_POSTGRES_HOST")"
   POSTGRES_PORT="$(get_existing_env_value "POSTGRES_PORT" "$DEFAULT_POSTGRES_PORT")"
   POSTGRES_DB="$(get_existing_env_value "POSTGRES_DB" "$DEFAULT_POSTGRES_DB")"
@@ -2799,15 +2753,24 @@ sync_values_from_env() {
 
 ensure_local_postgres_setup() {
   sync_values_from_env
-  if [[ "$DB_CLIENT" != "postgres" && "$DB_CLIENT" != "postgresql" && "$DB_CLIENT" != "pg" ]]; then
-    return 0
-  fi
   if [[ -n "$POSTGRES_URL" ]]; then
     if [[ "$POSTGRES_URL" != *"@127.0.0.1"* && "$POSTGRES_URL" != *"@localhost"* && "$POSTGRES_URL" != *"@0.0.0.0"* ]]; then
+      # Remote PostgreSQL via URL: fail fast when unreachable.
+      if ! postgres_is_reachable; then
+        warn "PostgreSQL is not reachable through the configured POSTGRES_URL."
+        warn "ChatDesk requires PostgreSQL. Check the URL/credentials (or start the database) and retry."
+        return 1
+      fi
       return 0
     fi
   fi
   if [[ "$POSTGRES_HOST" != "127.0.0.1" && "$POSTGRES_HOST" != "0.0.0.0" && "$POSTGRES_HOST" != "localhost" ]]; then
+    # Remote PostgreSQL via host/port: fail fast when unreachable.
+    if ! postgres_is_reachable; then
+      warn "PostgreSQL is not reachable at ${POSTGRES_HOST}:${POSTGRES_PORT}."
+      warn "ChatDesk requires PostgreSQL. Check POSTGRES_HOST/PORT/DB/USER/PASSWORD (and SSL) and retry."
+      return 1
+    fi
     return 0
   fi
 
@@ -5312,7 +5275,7 @@ Backup & repair:
         Prompts: none
         Passes: (no arguments)
   6     Restore backup
-        Prompts: backup .db (SQLite) or .dump (PostgreSQL) path, restore confirmation
+        Prompts: backup .dump (PostgreSQL) path, restore confirmation
         Passes: -y --file
   7     Vacuum database
         Prompts: confirmation
@@ -5379,8 +5342,8 @@ Notes:
   - "Verify/unverify user" is a toggle: run it again to remove verification.
   - "Verify/unverify chat" is a toggle: run it again to remove verification.
   - Public chats always allow member invites. Invite settings only apply to private chats.
-  - Backups are timestamped .db copies for SQLite or .dump archives for PostgreSQL, saved to data/backups/.
-  - Restore replaces the active database with the selected backup format.
+  - Backups are timestamped .dump archives (pg_dump) saved to data/backups/.
+  - Restore replaces the active database with the selected backup.
 EOF
 }
 
@@ -5399,7 +5362,7 @@ db_help() {
 }
 
 db_vacuum() {
-  if [[ "$(prompt_yes_no "This will run VACUUM and rewrite the database file. Continue?" "no")" != "yes" ]]; then
+  if [[ "$(prompt_yes_no "This will run VACUUM ANALYZE against the PostgreSQL database. Continue?" "no")" != "yes" ]]; then
     log "VACUUM canceled."
     press_enter_to_continue
     return 0

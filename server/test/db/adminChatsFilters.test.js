@@ -1,15 +1,10 @@
-import { describe, test, expect } from "vitest";
-import {
-  adminListChats,
-  createChat,
-  createUser,
-  addChatMember,
-  run,
-  getRow,
-} from "../../db.js";
+import { describe, test, expect, afterAll } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Real-SQLite integration for the admin chats list filters (1.4.0-dev.9):
+// Real-Postgres integration for the admin chats list filters (1.4.0-dev.9):
 //
 //  1. type=support — the "Support messages" type filter — returns ONLY the
 //     DM chats riding the support channel (the ticket threads), never plain
@@ -17,9 +12,26 @@ import {
 //  2. createdFrom / createdTo — the created-at time window — behaves like the
 //     helpdesk report's range: UTC day bounds, inclusive from, to-day
 //     inclusive via an exclusive next-day bound, and correct across BOTH
-//     stored timestamp formats (SQLite "YYYY-MM-DD HH:MM:SS" and ISO
-//     "YYYY-MM-DDTHH:MM:SSZ") since the column carries mixed formats.
+//     stored timestamp formats (the space-separated "YYYY-MM-DD HH:MM:SS"
+//     default format and ISO "YYYY-MM-DDTHH:MM:SSZ") since the created_at
+//     column is TEXT on both dialects and carries mixed formats.
 // ─────────────────────────────────────────────────────────────────────────────
+
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("adminChatsFilters");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
+process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-adminchats-"));
+
+const {
+  adminListChats,
+  createChat,
+  createUser,
+  addChatMember,
+  run,
+  getRow,
+} = await import("../../db.js");
 
 const STAMP = Date.now();
 
@@ -90,10 +102,10 @@ describe("adminListChats — type=support filter", () => {
 describe("adminListChats — createdFrom / createdTo window", () => {
   // Distinct day anchors so other rows in the shared test database cannot
   // leak into these windows.
-  const DAY_A = "2020-03-15"; // SQLite format row
+  const DAY_A = "2020-03-15"; // space-separated format row
   const DAY_B = "2021-07-02"; // ISO format row
 
-  let sqliteRowId;
+  let spaceFormatRowId;
   let isoRowId;
 
   const fetchWindow = async ({ from, to }) => {
@@ -102,42 +114,42 @@ describe("adminListChats — createdFrom / createdTo window", () => {
   };
 
   test("inclusive from + inclusive to across BOTH timestamp formats", async () => {
-    sqliteRowId = await createChat(`Window SQLite ${STAMP}`, "group", {});
-    await setCreatedAt(sqliteRowId, `${DAY_A} 10:30:00`);
+    spaceFormatRowId = await createChat(`Window SpaceFormat ${STAMP}`, "group", {});
+    await setCreatedAt(spaceFormatRowId, `${DAY_A} 10:30:00`);
 
     isoRowId = await createChat(`Window ISO ${STAMP}`, "group", {});
     await setCreatedAt(isoRowId, `${DAY_B}T23:59:59.000Z`);
 
     // Each day window contains exactly its own row — proves the ISO
     // late-night row is NOT lost to the exclusive next-day bound and the
-    // SQLite-format row matches the same predicate.
+    // space-separated-format row matches the same predicate.
     const dayA = await fetchWindow({ from: DAY_A, to: DAY_A });
-    expect(dayA).toContain(String(sqliteRowId));
+    expect(dayA).toContain(String(spaceFormatRowId));
     expect(dayA).not.toContain(String(isoRowId));
 
     const dayB = await fetchWindow({ from: DAY_B, to: DAY_B });
     expect(dayB).toContain(String(isoRowId));
-    expect(dayB).not.toContain(String(sqliteRowId));
+    expect(dayB).not.toContain(String(spaceFormatRowId));
   });
 
   test("spanning window contains both; out-of-range windows contain neither", async () => {
     const both = await fetchWindow({ from: DAY_A, to: DAY_B });
-    expect(both).toContain(String(sqliteRowId));
+    expect(both).toContain(String(spaceFormatRowId));
     expect(both).toContain(String(isoRowId));
 
     const before = await fetchWindow({ from: "2019-01-01", to: "2019-12-31" });
-    expect(before).not.toContain(String(sqliteRowId));
+    expect(before).not.toContain(String(spaceFormatRowId));
     expect(before).not.toContain(String(isoRowId));
 
     const after = await fetchWindow({ from: "2022-01-01", to: "2022-12-31" });
-    expect(after).not.toContain(String(sqliteRowId));
+    expect(after).not.toContain(String(spaceFormatRowId));
     expect(after).not.toContain(String(isoRowId));
   });
 
   test("no range = no filtering (all chats)", async () => {
     const res = await adminListChats({ limit: 500 });
     const ids = (res.chats || []).map((c) => String(c.id));
-    expect(ids).toContain(String(sqliteRowId));
+    expect(ids).toContain(String(spaceFormatRowId));
     expect(ids).toContain(String(isoRowId));
   });
 
@@ -158,8 +170,8 @@ describe("adminListChats — createdFrom / createdTo window", () => {
   });
 
   test("persisted rows really carry the two mixed formats", async () => {
-    const a = getRow("SELECT created_at FROM chats WHERE id = ?", [sqliteRowId]);
-    const b = getRow("SELECT created_at FROM chats WHERE id = ?", [isoRowId]);
+    const a = await getRow("SELECT created_at FROM chats WHERE id = ?", [spaceFormatRowId]);
+    const b = await getRow("SELECT created_at FROM chats WHERE id = ?", [isoRowId]);
     expect(String(a.created_at)).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
     expect(String(b.created_at)).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
   });

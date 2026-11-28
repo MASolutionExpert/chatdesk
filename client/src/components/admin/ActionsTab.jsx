@@ -160,9 +160,9 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
   const isOwner = String(currentUser?.role || "").toLowerCase() === "owner";
   const [appInfo, setAppInfo] = useState(null);
   const [maintenanceInfo, setMaintenanceInfo] = useState({
-    engine: "sqlite",
-    backupExtension: ".db",
-    restoreAccept: ".db,application/x-sqlite3,application/vnd.sqlite3",
+    engine: "postgres",
+    backupExtension: ".dump",
+    restoreAccept: ".dump,application/octet-stream",
     deleteAvailable: false,
     offlineRestoreRequired: false,
     offlineDeleteRequired: false,
@@ -238,7 +238,7 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
       }
       const blob = await res.blob();
       const contentDisposition = res.headers.get("content-disposition");
-      let filename = "chatdesk-backup.db";
+      let filename = "chatdesk-backup.dump";
       if (contentDisposition) {
         const match = contentDisposition.match(/filename="?([^";]+)"?/);
         if (match && match[1]) filename = match[1];
@@ -359,7 +359,7 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
             icon={HardDriveDownload}
             iconAnim="icon-anim-drop"
             label={t("admin.actions.backupDb")}
-            description={maintenanceInfo.engine === "postgres" ? t("admin.actions.backupDescPg") : t("admin.actions.backupDesc")}
+            description={t("admin.actions.backupDescPg")}
             onClick={downloadDb}
             status={rowStatus.backup}
           />
@@ -383,7 +383,7 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
             icon={Brush}
             iconAnim="icon-anim-wiggle"
             label={t("admin.actions.vacuumDb")}
-            description={maintenanceInfo.engine === "postgres" ? t("admin.actions.vacuumDescPg") : t("admin.actions.vacuumDesc")}
+            description={t("admin.actions.vacuumDescPg")}
             onClick={() => setVacuumConfirmOpen(true)}
             status={rowStatus.vacuum}
           />
@@ -462,7 +462,7 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
       <ConfirmModal
         open={vacuumConfirmOpen}
         title={t("admin.actions.vacuumDb")}
-        message={maintenanceInfo.engine === "postgres" ? t("admin.actions.vacuumConfirmPg") : t("admin.actions.vacuumConfirm")}
+        message={t("admin.actions.vacuumConfirmPg")}
         confirmLabel={rowStatus.vacuum?.type === "busy" ? t("admin.actions.vacuuming") : t("admin.actions.vacuum")}
         busy={rowStatus.vacuum?.type === "busy"}
         onConfirm={confirmVacuum}

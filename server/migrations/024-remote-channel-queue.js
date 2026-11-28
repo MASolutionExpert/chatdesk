@@ -1,23 +1,33 @@
 export const migration024RemoteChannelQueue = {
   version: 24,
-  up: ({ db, getAll, hasColumn, tableExists }) => {
-    const ensureUniqueIndex = (name, columns, sql) => {
-      const rawCols = getAll(`PRAGMA index_info('${name}')`);
-      const safeRows = Array.isArray(rawCols) ? rawCols : [];
-      const existingColumns = safeRows.map((row) => row.name);
+  up: async ({ db, getAll, hasColumn, tableExists }) => {
+    const ensureUniqueIndex = async (name, columns, sql) => {
+      // Compare the existing index's column list (from pg_indexes) with the
+      // expected columns; recreate the index only when they drifted.
+      const rawDef = await getAll(
+        `SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = ?`,
+        [name],
+      );
+      const defs = Array.isArray(rawDef) ? rawDef : [];
+      const indexDef = String(defs[0]?.indexdef || "");
+      const columnMatch = indexDef.match(/\(([^()]*)\)\s*$/);
+      const existingColumns = columnMatch
+        ? columnMatch[1].split(",").map((column) => column.trim().toLowerCase())
+        : [];
+      const expectedColumns = columns.map((column) => column.toLowerCase());
       if (
-        existingColumns.length === columns.length &&
-        existingColumns.every((column, index) => column === columns[index])
+        existingColumns.length === expectedColumns.length &&
+        existingColumns.every((column, index) => column === expectedColumns[index])
       ) {
         return;
       }
-      db.run(`DROP INDEX IF EXISTS ${name}`);
-      db.run(sql);
+      await db.run(`DROP INDEX IF EXISTS ${name}`);
+      await db.run(sql);
     };
 
     db.run(`
       CREATE TABLE IF NOT EXISTS remote_channel_sources (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         chat_id INTEGER NOT NULL UNIQUE,
         provider TEXT NOT NULL DEFAULT 'telegram',
         source_raw TEXT,
@@ -32,8 +42,8 @@ export const migration024RemoteChannelQueue = {
         enabled INTEGER NOT NULL DEFAULT 0,
         last_error TEXT,
         last_seen_at TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         FOREIGN KEY (chat_id) REFERENCES chats (id)
       )
     `);
@@ -71,7 +81,7 @@ export const migration024RemoteChannelQueue = {
 
     db.run(`
       CREATE TABLE IF NOT EXISTS remote_channel_queue (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         source_id INTEGER NOT NULL,
         provider TEXT NOT NULL DEFAULT 'telegram',
         telegram_update_id INTEGER,
@@ -85,7 +95,7 @@ export const migration024RemoteChannelQueue = {
         lock_owner TEXT,
         last_error TEXT,
         created_message_id INTEGER,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         processed_at TEXT,
         FOREIGN KEY (source_id) REFERENCES remote_channel_sources (id)
       )
@@ -105,7 +115,7 @@ export const migration024RemoteChannelQueue = {
         next_update_offset INTEGER,
         last_error TEXT,
         last_polled_at TEXT,
-        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text)
       )
     `);
 
@@ -115,12 +125,12 @@ export const migration024RemoteChannelQueue = {
     db.run(
       "CREATE INDEX IF NOT EXISTS idx_remote_channel_queue_status_next ON remote_channel_queue(status, next_attempt_at, created_at)",
     );
-    ensureUniqueIndex(
+    await ensureUniqueIndex(
       "idx_remote_channel_queue_source_update",
       ["source_id", "source_version", "telegram_update_id"],
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_channel_queue_source_update ON remote_channel_queue(source_id, source_version, telegram_update_id)",
     );
-    ensureUniqueIndex(
+    await ensureUniqueIndex(
       "idx_remote_channel_queue_source_message",
       ["source_id", "source_version", "telegram_message_id"],
       "CREATE UNIQUE INDEX IF NOT EXISTS idx_remote_channel_queue_source_message ON remote_channel_queue(source_id, source_version, telegram_message_id)",

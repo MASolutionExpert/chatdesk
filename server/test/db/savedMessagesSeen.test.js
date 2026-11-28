@@ -1,5 +1,22 @@
-import { describe, test, expect } from "vitest";
-import {
+import { describe, test, expect, afterAll } from "vitest";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Saved messages seen status persistence — real Postgres database.
+//
+// Guarantees under test (Postgres driver):
+//   * markMessageRead marks a saved-chat message as read where sender is reader
+//   * markMessagesRead marks every message of the saved chat as read
+//   * getMessages exposes read_at / read_by_user_id
+//   * listChatsForUser exposes last_message_read_at / last_message_read_by_user_id
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("savedMessagesSeen");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
+
+const {
   createUser,
   createChat,
   addChatMember,
@@ -8,56 +25,41 @@ import {
   markMessagesRead,
   getMessages,
   listChatsForUser,
-} from "../../db.js";
+} = await import("../../db.js");
 
 describe("Saved messages seen status persistence", () => {
   test("markMessageRead marks message as read in a saved chat where sender is reader", async () => {
-    const userId = createUser(
+    const userId = await createUser(
       "user_saved_" + Date.now(),
       "hash",
       "Saved User",
       null,
       "#10b981",
     );
-    const chatId = createChat("Saved messages", "saved", {
+    const chatId = await createChat("Saved messages", "saved", {
       createdByUserId: userId,
     });
-    addChatMember(chatId, userId, "owner");
+    await addChatMember(chatId, userId, "owner");
 
-    const messageId = createMessage(chatId, userId, "My saved note");
+    const messageId = await createMessage(chatId, userId, "My saved note");
 
     // Before markMessageRead, check message
-    const msgsBefore = getMessages(chatId);
-    const listBefore = (
-      msgsBefore && typeof msgsBefore.then === "function"
-        ? await msgsBefore
-        : msgsBefore
-    ).messages;
-    const msgBefore = listBefore.find((m) => m.id === messageId);
+    const msgsBefore = await getMessages(chatId);
+    const msgBefore = msgsBefore.messages.find((m) => m.id === messageId);
     expect(msgBefore).toBeDefined();
 
     // Call markMessageRead as reader == sender
-    const readRes = markMessageRead(messageId, userId);
-    if (readRes && typeof readRes.then === "function") await readRes;
+    await markMessageRead(messageId, userId);
 
     // Verify getMessages returns read_at and read_by_user_id
-    const msgsAfter = getMessages(chatId);
-    const listAfter = (
-      msgsAfter && typeof msgsAfter.then === "function"
-        ? await msgsAfter
-        : msgsAfter
-    ).messages;
-    const msgAfter = listAfter.find((m) => m.id === messageId);
+    const msgsAfter = await getMessages(chatId);
+    const msgAfter = msgsAfter.messages.find((m) => m.id === messageId);
     expect(msgAfter).toBeDefined();
     expect(msgAfter.read_at).toBeTruthy();
     expect(msgAfter.read_by_user_id).toBe(userId);
 
     // Verify listChatsForUser returns last_message_read_at
-    const chatsRes = listChatsForUser(userId);
-    const chats =
-      chatsRes && typeof chatsRes.then === "function"
-        ? await chatsRes
-        : chatsRes;
+    const chats = await listChatsForUser(userId);
     const savedChat = chats.find((c) => c.id === chatId);
     expect(savedChat).toBeDefined();
     expect(savedChat.last_message_read_at).toBeTruthy();
@@ -65,27 +67,25 @@ describe("Saved messages seen status persistence", () => {
   });
 
   test("markMessagesRead marks all messages as read in saved chat", async () => {
-    const userId = createUser(
+    const userId = await createUser(
       "user_saved_all_" + Date.now(),
       "hash",
       "Saved User All",
       null,
       "#10b981",
     );
-    const chatId = createChat("Saved messages", "saved", {
+    const chatId = await createChat("Saved messages", "saved", {
       createdByUserId: userId,
     });
-    addChatMember(chatId, userId, "owner");
+    await addChatMember(chatId, userId, "owner");
 
-    const msgId1 = createMessage(chatId, userId, "Note 1");
-    const msgId2 = createMessage(chatId, userId, "Note 2");
+    const msgId1 = await createMessage(chatId, userId, "Note 1");
+    const msgId2 = await createMessage(chatId, userId, "Note 2");
 
-    const markRes = markMessagesRead(chatId, userId);
-    if (markRes && typeof markRes.then === "function") await markRes;
+    await markMessagesRead(chatId, userId);
 
-    const msgs = getMessages(chatId);
-    const list = (msgs && typeof msgs.then === "function" ? await msgs : msgs)
-      .messages;
+    const msgs = await getMessages(chatId);
+    const list = msgs.messages;
     const m1 = list.find((m) => m.id === msgId1);
     const m2 = list.find((m) => m.id === msgId2);
 

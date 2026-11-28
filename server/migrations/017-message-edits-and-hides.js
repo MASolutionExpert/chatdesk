@@ -19,7 +19,7 @@ export const migration017MessageEditsAndHides = {
       CREATE TABLE IF NOT EXISTS hidden_chat_messages (
         user_id INTEGER NOT NULL,
         message_id INTEGER NOT NULL,
-        hidden_at TEXT NOT NULL DEFAULT (datetime('now')),
+        hidden_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         PRIMARY KEY (user_id, message_id),
         FOREIGN KEY (user_id) REFERENCES users (id),
         FOREIGN KEY (message_id) REFERENCES chat_messages (id)

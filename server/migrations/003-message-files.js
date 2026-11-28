@@ -3,14 +3,14 @@ export const migration003MessageFiles = {
   up: ({ db }) => {
     const schemaSql = `
       CREATE TABLE IF NOT EXISTS chat_message_files (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         message_id INTEGER NOT NULL,
         kind TEXT NOT NULL,
         original_name TEXT NOT NULL,
         stored_name TEXT NOT NULL,
         mime_type TEXT NOT NULL,
         size_bytes INTEGER NOT NULL,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         FOREIGN KEY (message_id) REFERENCES chat_messages (id)
       );
 

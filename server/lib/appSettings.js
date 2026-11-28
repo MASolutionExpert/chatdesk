@@ -764,7 +764,7 @@ export function getSetting(key) {
  * Persist a setting to the DB and update the in-memory cache.
  *
  * Returns { ok: true } or { ok: false, error } — synchronously when the DB
- * layer is synchronous (SQLite), as a Promise of the same shape when the DB
+ * layer is synchronous (an injected sync store, used by tests), as a Promise of the same shape when the DB
  * layer returns a promise (Postgres). The promise variant AWAITS the write:
  * previously the dbRun() result was never awaited (fire-and-forget), so a
  * failed write became an unhandled rejection and the cache was updated
@@ -816,7 +816,7 @@ export function setSetting(key, rawValue, dbRun, dbSave) {
 /**
  * Persist multiple settings in one call.
  * Returns { ok: true, saved: [...keys] } or { ok: false, errors: { key: msg } }.
- * Sync when the DB layer is sync (SQLite); a Promise of the same shape when
+ * Sync when the DB layer is sync (an injected sync store, used by tests); a Promise of the same shape when
  * the DB layer is async (Postgres). See setSetting() for the write/cache
  * ordering guarantees.
  *
@@ -858,7 +858,7 @@ export function setSettings(updates, dbRun, dbSave) {
     return { ok: true, saved };
   };
 
-  // Sync fast path (SQLite): the writes already landed, so the cache can be
+  // Sync fast path (sync injected store): the writes already landed, so the cache can be
   // updated immediately.
   if (pending.length === 0) {
     for (const { key, value } of settled) {
@@ -920,7 +920,7 @@ export function getAllSettings() {
 
 /**
  * Reset a setting to its env/default value by removing it from the DB.
- * Returns { ok: true } or { ok: false, error } — sync (SQLite) or a Promise
+ * Returns { ok: true } or { ok: false, error } — sync (sync injected store) or a Promise
  * of the same shape (Postgres). The cache is only reset after the delete
  * succeeds; a failed write resolves { ok: false, error } (previously the
  * dbRun() result was fire-and-forget, leaking an unhandled rejection on PG).

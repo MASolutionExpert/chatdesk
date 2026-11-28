@@ -15,8 +15,7 @@
  *   - Resetting an override to the default deletes its row.
  *
  * Idempotency: CREATE TABLE IF NOT EXISTS + guarded unique index; safe to
- * re-run. Dual dialect: SQLite (INTEGER booleans) and PostgreSQL — the
- * migration runner normalizes the SQL.
+ * re-run. PostgreSQL-only: the migration emits native Postgres DDL.
  */
 export const migration048RolePermissions = {
   version: 48,
@@ -24,7 +23,7 @@ export const migration048RolePermissions = {
     if (!tableExists("role_permissions")) {
       db.run(`
         CREATE TABLE IF NOT EXISTS role_permissions (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          id SERIAL PRIMARY KEY,
           role TEXT NOT NULL,
           permission TEXT NOT NULL,
           allowed INTEGER NOT NULL DEFAULT 1,

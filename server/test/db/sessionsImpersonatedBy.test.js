@@ -1,23 +1,24 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Owner-impersonation session stamp — REAL database integration (SQLite).
+// Owner-impersonation session stamp — REAL database integration (Postgres).
 //
 // Migration 046 adds `sessions.impersonated_by`; `createSession` writes the
 // optional stamp and `getSession` reads it back (with the impersonating
 // owner's username via LEFT JOIN). The API tests mock the session store, so
-// this suite pins the real db.js → SQLite path end-to-end: the column exists,
-// normal logins read back NULL, and impersonation sessions carry the owner's
-// id + username.
+// this suite pins the real db.js → Postgres path end-to-end: the column
+// exists, normal logins read back NULL, and impersonation sessions carry the
+// owner's id + username.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// The sandbox/host may leak Postgres env vars; this suite is SQLite-only.
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("sessionsImpersonatedBy");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-impersonation-"));
 
 const {
@@ -30,12 +31,14 @@ const {
 const sync = (value) =>
   value && typeof value.then === "function" ? Promise.resolve(value) : value;
 
-describe("sessions.impersonated_by — real database integration", () => {
-  const owner = createUser("imp-owner", "hash", "Owner", null, null, { role: "owner" });
-  const plain = createUser("imp-plain", "hash", "Plain", null, null, { role: "user" });
-  expect(owner).toBeTruthy();
-  expect(plain).toBeTruthy();
+// Postgres mode: every db.js call returns a Promise — user creation is
+// hoisted to top-level await so the describe scope has real ids.
+const owner = await createUser("imp-owner", "hash", "Owner", null, null, { role: "owner" });
+const plain = await createUser("imp-plain", "hash", "Plain", null, null, { role: "user" });
+expect(owner).toBeTruthy();
+expect(plain).toBeTruthy();
 
+describe("sessions.impersonated_by — real database integration", () => {
   test("migration 046 created the column; a normal login session reads back NULL", async () => {
     const token = "normal-login-token-abcdef0123456789abcdef01";
     await sync(createSession(plain, token));

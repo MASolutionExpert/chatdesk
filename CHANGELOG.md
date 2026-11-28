@@ -2,6 +2,38 @@
 
 All notable changes to ChatDesk are documented in this file.
 
+## 1.8.0-dev.7
+
+### Changed
+
+- 🗄️ **PostgreSQL-only: SQLite has been removed from the entire project — backend, migrations, installer, tooling, client UI and docs.** ChatDesk is an organizational messenger & helpdesk; the dual SQLite/Postgres driver architecture (better-sqlite3 + sql.js WASM + Postgres) is now a single Postgres path.
+  - **Server core (`server/db.js`, `server/db/knex.js`, `server/settings/env.js`)** — every SQLite dialect branch collapsed to its Postgres implementation (~98 `isPostgresMode()` call sites); the module-level better-sqlite3/sql.js/WASM init, the debounced file writer, WAL cleanup and sqlite dump/restore helpers are gone; `server/lib/sqlNormalizer.js` (the sqlite→PG SQL translator) is deleted; `DB_CLIENT` now always resolves to `postgres` (garbage values ignored); `isPostgresMode()` remains exported as an always-true compatibility shim. `better-sqlite3` and `sql.js` removed from `server/package.json`.
+  - **Migration runner hardening** — a fire-and-forget statement error inside a migration used to be invisible to the runner (the version advanced past a half-applied migration, torn schema). The runner now tracks the first statement error and fails THAT migration instead of advancing the schema version; self-heal unchanged.
+  - **Server scripts** — `db:backup`/`db:restore` are pg_dump/pg_restore-only; `db:doctor` diagnostics are PG-only (no PRAGMA paths); `check-owner`, `create-user`, `create-chat`, `migrate` cleaned; fresh-boot replays migrations 001–049 cleanly on an empty Postgres database and re-boot is idempotent.
+  - **Installer (`scripts/install.sh`)** — the database-engine choice menu is gone: PostgreSQL is the only engine and the installer fails fast with actionable guidance when the configured Postgres is unreachable (local `ensure_local_postgres_setup` or external `POSTGRES_URL`); sqlite menu paths (file reset/restore) removed; the stop-services-before-data-commands guard is kept (single-writer safety).
+  - **Client** — admin Services/Actions tabs render Postgres info only; bilingual (en/fa) i18n updated; Docker/compose/playbook/`.env.example` state `DB_CLIENT=postgres` and PostgreSQL as required.
+  - **Tests re-platformed to a real Postgres harness** — the per-file SQLite temp-file bootstrap is replaced by `server/test/helpers/pgTestDb.js`: every DB-backed test file provisions a FRESH, uniquely named Postgres database (safe under parallel workers), runs the real migrations on import, and drops it afterwards. All db.js functions are async in Postgres mode, so the test bodies were fully awaited (the same semantics production uses). SQLite-only tests were converted to assert the same guarantees under Postgres (dual-driver suites became pg-dialect suites); NO coverage was deleted. Test Postgres target: `TEST_POSTGRES_URL` (default local port 5433).
+
+**Verification:** server suite 180 files / 1718 tests green on real Postgres 16.2; worker 7 files / 38 green; client 1098 passed (5 pre-existing browser-badge failures confirmed identical on a clean-HEAD stash baseline); client vite production build + ESLint clean; installer bats 178 ok (3 pre-existing environment-dependent failures, unchanged on HEAD); `git grep -i sqlite` across runtime/installer/docs/client = zero (historical CHANGELOG entries and intentional negative assertions excepted).
+
+**Upgrade notes:** existing Postgres installs need no action (schema and env unchanged). SQLite data cannot be migrated by this release — installs that still ran SQLite must start fresh on Postgres (the installer provisions one). Operators running tests need a reachable Postgres (`TEST_POSTGRES_URL`).
+
+**خلاصهٔ فارسی:**
+
+### تغییرات
+
+- 🗄️ **فقط PostgreSQL: SQLite از کل پروژه حذف شد — بک‌اند، مایگریشن‌ها، نصب‌کننده، ابزارها، رابط مدیریت و مستندات.** معماری دو-درایورِ (better-sqlite3 + sql.js + Postgres) حالا یک مسیر واحد Postgres است.
+  - **هستهٔ سرور** — همهٔ شاخه‌های dialekt SQLite به همان پیاده‌سازی Postgres تبدیل شدند (~۹۸ نقطهٔ انشعاب)؛ راه‌اندازی sqlite/فایل‌نویسی/پاک‌سازی WAL و مسیرهای dump/restore فایل حذف شدند؛ `sqlNormalizer.js` (مترجم SQL sqlite→PG) حذف شد؛ `DB_CLIENT` همیشه `postgres` است؛ وابستگی‌های `better-sqlite3` و `sql.js` از package.json سرور حذف شدند.
+  - **سخت‌سازی اجراکنندهٔ مایگریشن** — خطای statement های fire-and-forget قبلاً نادیده گرفته می‌شد و نسخهٔ schema از روی مایگریشنِ نیمه‌اعمال‌شده رد می‌شد (schema ناقص). حالا اولین خطای statement همان مایگریشن را شکست می‌دهد و نسخه جلو نمی‌رود.
+  - **اسکریپت‌های سرور** — پشتیبان‌گیری/بازگردانی فقط pg_dump/pg_restore؛ db:doctor فقط PG؛ بوتِ دیتابیس خالی، مایگریشن‌های 001 تا 049 را کامل و تکرار بوت idempotent اجرا می‌کند.
+  - **نصب‌کننده** — منوی انتخاب دیتابیس حذف شد؛ PostgreSQL تنها موتور است و در صورت در دسترس نبودن، نصب با پیام راهنما متوقف می‌شود؛ مسیرهای منوی sqlite حذف شدند.
+  - **کلاینت** — تب‌های Services/Actions فقط اطلاعات Postgres را نشان می‌دهند؛ i18n دوزبانه به‌روز شد؛ Docker/compose/playbook/`.env.example` فقط PostgreSQL.
+  - **تست‌ها روی هارنس واقعی Postgres** — هر فایل تستِ دارای دیتابیس، یک دیتابیس Postgres تازهٔ اختصاصی می‌سازد، مایگریشن‌های واقعی را اجرا می‌کند و در پایان حذف می‌کند؛ بدنهٔ تست‌ها کاملاً async شدند (همان معناشناسی پروداکشن)؛ هیچ پوشش تستی حذف نشد — تضمین‌های فقط-SQLite به Postgres منتقل شدند.
+
+**راستی‌آزمایی:** مجموعهٔ سرور ۱۸۰ فایل / ۱۷۱۸ تست سبز روی Postgres واقعی ۱۶٫۲؛ وارکر ۳۸ سبز؛ کلاینت ۱۰۹۸ سبز (۵ شکست مرورگریِ از قبل موجود، روی HEAD تمیز هم دقیقاً همین‌ها)؛ بیلد پروداکشن vite و ESLint پاک؛ bats نصب ۱۷۸ سبز (۳ شکست محیطیِ از قبل موجود)؛ `git grep -i sqlite` در رانتایم/نصب‌کننده/مستندات/کلاینت = صفر.
+
+**نکات ارتقا:** نصب‌های موجودِ Postgres کاری انجام نمی‌دهند (schema و env تغییر نکرده). دادهٔ SQLite با این نسخه منتقل نمی‌شود — نصب‌هایی که هنوز SQLite داشتند باید روی Postgres از نو شروع کنند (نصب‌کننده خودش یک نمونه فراهم می‌کند). برای اجرای تست‌ها به یک Postgres در دسترس نیاز است (`TEST_POSTGRES_URL`).
+
 ## 1.8.0-dev.6
 
 ### Fixed

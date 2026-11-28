@@ -4,8 +4,9 @@ import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import Database from "better-sqlite3";
+import pg from "pg";
 import { fileURLToPath } from "node:url";
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Stage 2 HIGH (auth review #2) — owner impersonation PRODUCTION wiring.
@@ -21,11 +22,20 @@ import { fileURLToPath } from "node:url";
 //       POST /api/admin/impersonate/return threw a TypeError → 500 — the
 //       owner could never get back.
 //
-// This suite boots the REAL server (index.js, SQLite, temp DATA_DIR) and
+// This suite boots the REAL server (index.js, Postgres test database) and
 // drives the whole impersonation round-trip over HTTP, pinning both fixes.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+// Fresh, uniquely-named Postgres database for the spawned server; the harness
+// sets DB_CLIENT=postgres + POSTGRES_URL in this process's env, which the
+// child inherits via the spawn env below.
+const __pgDb = await setupPgTestDb("impWiring");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
+
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-imp-wiring-"));
 
 const freePort = await new Promise((resolve) => {
@@ -45,7 +55,8 @@ const child = spawn(process.execPath, ["index.js"], {
     DATA_DIR: dataDir,
     SERVER_PORT: String(freePort),
     BIND_ADDRESS: "127.0.0.1",
-    DB_CLIENT: "sqlite3",
+    DB_CLIENT: "postgres",
+    POSTGRES_URL: process.env.POSTGRES_URL,
     // Force the in-process redis fallback — no external services in tests.
     REDIS_URL: "",
   },
@@ -56,9 +67,12 @@ afterAll(() => {
   try {
     child.kill("SIGTERM");
   } catch {}
+  try {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  } catch {}
 });
 
-async function waitForBoot(timeoutMs = 30_000) {
+async function waitForBoot(timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -74,6 +88,22 @@ const cookiesOf = (res) => {
   const raw = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
   return raw.map((c) => c.split(";")[0]);
 };
+
+// Postgres mode: session-row assertions go through node-pg against the same
+// test database the spawned server is using (no better-sqlite3 anymore).
+async function sessionRow(token, columns = "user_id, impersonated_by") {
+  const client = new pg.Client({ connectionString: process.env.POSTGRES_URL });
+  await client.connect();
+  try {
+    const res = await client.query(
+      `SELECT ${columns} FROM sessions WHERE token = $1`,
+      [token],
+    );
+    return res.rows[0] ?? null;
+  } finally {
+    await client.end();
+  }
+}
 
 describe("impersonation production wiring (real server boot)", () => {
   test("the minted session is stamped with impersonated_by and the owner can return", async () => {
@@ -120,10 +150,7 @@ describe("impersonation production wiring (real server boot)", () => {
     // FIX (a): the options argument reaches db.createSession through the
     // combined wiring → sessions.impersonated_by is stored → /api/me
     // exposes impersonatedBy (the client banner depends on it).
-    const dbPath = path.join(dataDir, "chatdesk.db");
-    const row = new Database(dbPath, { readonly: true })
-      .prepare("SELECT user_id, impersonated_by FROM sessions WHERE token = ?")
-      .get(mintedSid.slice(4));
+    const row = await sessionRow(mintedSid.slice(4));
     expect(row).toBeTruthy();
     expect(row.user_id).toBe(plainUserId);
     expect(row.impersonated_by).toBe(ownerUserId);
@@ -152,13 +179,9 @@ describe("impersonation production wiring (real server boot)", () => {
     expect(backJson.username).toBe("wiringowner");
 
     // The minted session was revoked; the owner session still resolves.
-    const revoked = new Database(dbPath, { readonly: true })
-      .prepare("SELECT id FROM sessions WHERE token = ?")
-      .get(mintedSid.slice(4));
-    expect(revoked).toBeUndefined();
-    const kept = new Database(dbPath, { readonly: true })
-      .prepare("SELECT user_id FROM sessions WHERE token = ?")
-      .get(ownerSid.slice(4));
+    const revoked = await sessionRow(mintedSid.slice(4), "id");
+    expect(revoked).toBeNull();
+    const kept = await sessionRow(ownerSid.slice(4));
     expect(kept?.user_id).toBe(ownerUserId);
   });
 });

@@ -131,7 +131,7 @@ and operator performance with a precise time filter (from/to dates, plus
 Today / Last 7 days / Last 30 days / All-time presets).
 
 Every number is computed **server-side** (`GET /api/admin/support/report`),
-so SQLite and PostgreSQL installations report identical figures. Metrics:
+against the PostgreSQL database. Metrics:
 
 | Metric | Definition |
 | --- | --- |
@@ -166,5 +166,4 @@ Departments are created by migration `042-departments`:
 - `users.department_id` (operators)
 - `chats.department_id` (support conversations)
 
-It runs automatically on server boot for both SQLite and PostgreSQL, and is
-included in database backups.
+It runs automatically on server boot and is included in database backups.

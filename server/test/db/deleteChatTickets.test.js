@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,9 +19,11 @@ import path from "node:path";
 //   - adminResetDatabase wipes tickets along with chats.
 // ─────────────────────────────────────────────────────────────────────────────
 
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("deleteChatTickets");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-chat-tickets-"));
 
 const {
@@ -46,8 +48,8 @@ let seq = 0;
 
 async function buildSupportChat({ withOperatorMember = true } = {}) {
   seq += 1;
-  const opId = createUser(`tickets-op-${seq}`, "hash", "Op", null, null, { role: "operator" });
-  const custId = createUser(`tickets-cust-${seq}`, "hash", "Cust", null, null, { role: "user" });
+  const opId = await open(createUser(`tickets-op-${seq}`, "hash", "Op", null, null, { role: "operator" }));
+  const custId = await open(createUser(`tickets-cust-${seq}`, "hash", "Cust", null, null, { role: "user" }));
   const dept = await open(createDepartment({ name: `Dept ${seq}` }));
   const chatId = await open(createChat(null, "dm", { channel: "support" }));
   await open(addChatMember(chatId, custId, "owner"));
@@ -70,23 +72,25 @@ describe("chat deletion removes its ticket (no ghosts)", () => {
     await open(deleteChatById(chatId));
 
     expect(await open(getTicketByChatId(chatId))).toBeNull();
-    expect(getAll("SELECT COUNT(*) AS n FROM tickets")[0].n).toBe(0);
+    expect((await open(getAll("SELECT COUNT(*) AS n FROM tickets")))[0].n).toBe(0);
   });
 
   test("deleteUserById purges tickets + other users' hidden marks for deleted chats", async () => {
     // Sole-member chat: deleting the customer must delete the whole chat
     // (no remaining member to transfer ownership to).
     const { opId, custId, chatId } = await buildSupportChat({ withOperatorMember: false });
-    const messageId = getAll(
-      "SELECT id FROM chat_messages WHERE chat_id = ?",
-      [chatId],
+    const messageId = (
+      await open(
+        getAll("SELECT id FROM chat_messages WHERE chat_id = ?", [chatId]),
+      )
     )[0].id;
 
     // The OPERATOR hides the customer's message — this mark must not survive
     // the customer's deletion (the message is gone with the chat).
     await open(hideMessageForUser(messageId, opId));
     expect(
-      getAll("SELECT COUNT(*) AS n FROM hidden_chat_messages")[0].n,
+      (await open(getAll("SELECT COUNT(*) AS n FROM hidden_chat_messages")))[0]
+        .n,
     ).toBe(1);
 
     const result = await open(deleteUserById(custId));
@@ -95,22 +99,28 @@ describe("chat deletion removes its ticket (no ghosts)", () => {
     expect(result.deletedChatIds).toContain(chatId);
     expect(await open(getTicketByChatId(chatId))).toBeNull();
     expect(
-      getAll(
-        "SELECT COUNT(*) AS n FROM hidden_chat_messages WHERE message_id = ?",
-        [messageId],
+      (
+        await open(
+          getAll(
+            "SELECT COUNT(*) AS n FROM hidden_chat_messages WHERE message_id = ?",
+            [messageId],
+          ),
+        )
       )[0].n,
     ).toBe(0);
-    expect(getAll("SELECT COUNT(*) AS n FROM tickets")[0].n).toBe(0);
+    expect((await open(getAll("SELECT COUNT(*) AS n FROM tickets")))[0].n).toBe(0);
   });
 
   test("adminResetDatabase wipes tickets alongside chats", async () => {
     await buildSupportChat();
-    const before = Number(getAll("SELECT COUNT(*) AS n FROM tickets")[0].n);
+    const before = Number(
+      (await open(getAll("SELECT COUNT(*) AS n FROM tickets")))[0].n,
+    );
     expect(before).toBeGreaterThan(0);
 
     await open(adminResetDatabase());
 
-    expect(getAll("SELECT COUNT(*) AS n FROM tickets")[0].n).toBe(0);
-    expect(getAll("SELECT COUNT(*) AS n FROM chats")[0].n).toBe(0);
+    expect((await open(getAll("SELECT COUNT(*) AS n FROM tickets")))[0].n).toBe(0);
+    expect((await open(getAll("SELECT COUNT(*) AS n FROM chats")))[0].n).toBe(0);
   });
 });

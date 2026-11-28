@@ -88,12 +88,11 @@ HTTPS is required for push notifications (except on `localhost`). Choose a certi
 
 :::
 
-### 4. Database engine selection
+### 4. PostgreSQL connection (required)
 
 | Option | Description |
 |---|---|
-| SQLite (Default) | In-memory SQLite database with debounced disk persistence (`better-sqlite3`). Best for small to medium instances. |
-| PostgreSQL | External PostgreSQL database engine. Recommended for larger instances (+500 users). Prompts for PostgreSQL host, port, database name, username, and password. |
+| PostgreSQL (Required) | The only supported database engine. The installer prompts for the PostgreSQL host or connection URL, port, database name, username, and password, and fails fast when the server is unreachable. |
 
 ### 5. Environment prompts
 

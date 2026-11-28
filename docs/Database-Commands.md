@@ -1,6 +1,6 @@
 # Database Commands
 
-ChatDesk supports both SQLite (default) and PostgreSQL database engines, and ships a set of `npm` scripts for managing the database, users, chats, files, and backups from the command line. Run them from the `server/` directory:
+ChatDesk runs on **PostgreSQL** — the only supported database engine — and ships a set of `npm` scripts for managing the database, users, chats, files, and backups from the command line. Run them from the `server/` directory:
 
 ```bash
 cd /opt/chatdesk/server
@@ -34,7 +34,7 @@ Supported database commands use a pre-Node launcher and follow ChatDesk's runtim
 
 If `User=` is missing or `User=root`, the systemd command remains root: it does not run `chown` or change users. An explicit `Group=` is still preserved, so `User=root` and `Group=appgroup` executes as `root:appgroup`. For safety, the root/non-root-systemd repair path accepts only the deployed instance's own `data/` directory next to the launcher (`/opt/chatdesk/data` in the standard installation); it rejects an overridden `DATA_DIR` rather than recursively changing an arbitrary path.
 
-`DATA_DIR` contains ChatDesk-managed SQLite data, uploads, and backups. PostgreSQL server data is managed externally by PostgreSQL and is not stored in, or changed by, this directory.
+`DATA_DIR` contains ChatDesk-managed uploads and backups. PostgreSQL server data is managed externally by PostgreSQL and is not stored in, or changed by, this directory.
 
 :::warning
 
@@ -49,10 +49,10 @@ Do not run individual scripts with `sudo node` or `sudo npm`. Those direct invoc
 | `npm run db:help` | Print the built-in command guide. |
 | [`npm run db:backup`](#db-backup) | Create an engine-native database backup. |
 | [`npm run db:restore`](#db-restore) | Restore an engine-native database backup. |
-| [`npm run db:vacuum`](#db-vacuum) | Compact SQLite or run PostgreSQL `VACUUM ANALYZE`. |
+| [`npm run db:vacuum`](#db-vacuum) | Run PostgreSQL `VACUUM ANALYZE`. |
 | [`npm run db:migrate`](#db-migrate) | Apply pending database migrations. |
 | [`npm run db:reset`](#db-reset) | Wipe database content and uploaded message files. |
-| [`npm run db:delete`](#db-delete) | Delete the database file. |
+| [`npm run db:delete`](#db-delete) | Drop the PostgreSQL database. |
 | [`npm run db:inspect`](#db-inspect-and-friends) | Print a full summary (users, chats, messages, files, disk). |
 | [`npm run db:chat:inspect`](#db-inspect-and-friends) | Inspect chats only. |
 | [`npm run db:user:inspect`](#db-inspect-and-friends) | Inspect users only. |
@@ -80,11 +80,9 @@ Do not run individual scripts with `sudo node` or `sudo npm`. Those direct invoc
 
 Creates a timestamped, engine-native backup in `data/backups/`:
 
-- **SQLite:** copies `chatdesk.db` to `chatdesk-backup-<timestamp>.db`.
 - **PostgreSQL:** creates `chatdesk-backup-<timestamp>.dump` with `pg_dump --format=custom`.
 
 ```bash
-# SQLite or PostgreSQL; the extension is selected from DB_CLIENT
 npm run db:backup
 ```
 
@@ -98,15 +96,14 @@ The PostgreSQL client tools `pg_dump`, `pg_restore`, `vacuumdb`, `dropdb`, and `
 
 ### `db:restore`
 
-Restores the newest matching backup or an explicitly selected file. SQLite accepts `.db` files; PostgreSQL accepts native `.dump` archives and validates them with `pg_restore --list` before restoring.
+Restores the newest matching backup or an explicitly selected file. PostgreSQL accepts native `.dump` archives and validates them with `pg_restore --list` before restoring.
 
 | Argument / Flag | Required | Description |
 |---|---|---|
-| `--file <path>` | No | Path to a `.db` backup in SQLite mode or a `.dump` archive in PostgreSQL mode. |
+| `--file <path>` | No | Path to a `.dump` backup archive. |
 | `-y`, `--yes` | No | Skip the confirmation prompt. |
 
 ```bash
-npm run db:restore -- -y --file /path/to/chatdesk-backup.db
 npm run db:restore -- -y --file /path/to/chatdesk-backup.dump
 ```
 
@@ -121,7 +118,7 @@ Stop ChatDesk before running PostgreSQL `db:restore`. Native `pg_restore --clean
 
 ### `db:vacuum`
 
-Compacts SQLite with `VACUUM`; in PostgreSQL mode it runs native `vacuumdb --analyze` (`VACUUM ANALYZE`).
+Runs native `vacuumdb --analyze` (`VACUUM ANALYZE`) against the configured PostgreSQL database.
 
 | Flag | Required | Description |
 |---|---|---|
@@ -129,48 +126,6 @@ Compacts SQLite with `VACUUM`; in PostgreSQL mode it runs native `vacuumdb --ana
 
 ```bash
 npm run db:vacuum -- -y
-```
-
-### Migrating from SQLite to PostgreSQL
-
-For converting a SQLite database to PostgreSQL, standard industry tools such as [**pgloader**](https://pgloader.readthedocs.io/) provide robust, battle-tested migration with automatic type mapping, sequence creation, and transaction safety.
-
-#### 1. Prepare target PostgreSQL database
-
-Configure your `.env` with PostgreSQL connection details (`DB_CLIENT=postgres` and `POSTGRES_*` variables) and run migrations to create the schema:
-
-```bash
-# Apply migrations to create schema tables in PostgreSQL
-npm run db:migrate
-```
-
-#### 2. Install pgloader
-
-```bash
-# Debian / Ubuntu
-sudo apt-get install -y pgloader
-```
-
-#### 3. Run migration with pgloader
-
-```bash
-pgloader ./data/chatdesk.db postgresql://chatdesk:password@localhost:5432/chatdesk
-```
-
-Or using a `chatdesk.load` configuration file for fine-grained control:
-
-```lisp
-LOAD DATABASE
-     FROM sqlite://./data/chatdesk.db
-     INTO postgresql://chatdesk:password@localhost:5432/chatdesk
-
- WITH include drop, create tables, create indexes, reset sequences
-
-  SET work_mem to '16MB', maintenance_work_mem to '512MB';
-```
-
-```bash
-pgloader chatdesk.load
 ```
 
 ### `db:migrate`
@@ -198,13 +153,13 @@ npm run db:reset -- -y --no-recreate
 
 :::info Online vs. Offline behavior
 
-When ChatDesk is running, the command delegates to the authenticated local server and performs an schema-preserving reset. When ChatDesk is stopped, SQLite removes its database file and PostgreSQL drops the database; either engine can then be recreated and migrated.
+When ChatDesk is running, the command delegates to the authenticated local server and performs a schema-preserving reset. When ChatDesk is stopped, the PostgreSQL database is dropped; it can then be recreated and migrated.
 
 :::
 
 ### `db:delete`
 
-Deletes the SQLite database file or, in PostgreSQL mode, drops the PostgreSQL database with native `dropdb`.
+Drops the PostgreSQL database with native `dropdb`.
 
 | Flag | Required | Description |
 |---|---|---|

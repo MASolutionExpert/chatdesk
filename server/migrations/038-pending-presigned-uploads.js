@@ -6,7 +6,7 @@ export const migration038PendingPresignedUploads = {
         CREATE TABLE IF NOT EXISTS pending_presigned_uploads (
           storage_key TEXT PRIMARY KEY,
           user_id TEXT,
-          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
           expires_at TEXT
         )
       `);

@@ -1,86 +1,101 @@
-import { describe, expect, test, afterEach } from "vitest";
-import { createRawTestDb, migrations } from "../db/testDbHelper.js";
+import { describe, expect, test, afterAll } from "vitest";
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+import { openDatabase } from "../../scripts/_db-admin.js";
+import { migrations } from "../../migrations/index.js";
 
-describe("push_subscriptions.message_preview survival (036 rebuild + 049 restore)", () => {
-  let activeDb = null;
+// ─────────────────────────────────────────────────────────────────────────────
+// push_subscriptions.message_preview survival (036 conversion + 049 restore).
+//
+// Migration 036's original table-rebuild path used to drop the column that
+// migration 028 had added. On the PostgreSQL-only code path the conversion is
+// in-place (no rebuild), so fresh installs keep the column — and migration
+// 049 still self-heals any install whose 036 ran with the old buggy code.
+// ─────────────────────────────────────────────────────────────────────────────
 
-  afterEach(() => {
-    if (activeDb) {
-      try {
-        activeDb.close();
-      } catch {}
-      activeDb = null;
-    }
-  });
+const __pgDb = await setupPgTestDb("migrations049");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 
-  function hasPreviewColumn(dbInst) {
-    const cols = dbInst.migrationContext.getAll(
-      "PRAGMA table_info(push_subscriptions)",
-    );
-    return cols.some((c) => c.name === "message_preview");
+const sortedMigrations = [...migrations].sort((a, b) => a.version - b.version);
+
+let api = null;
+
+async function freshContext() {
+  if (api) {
+    try { await api.close(); } catch {}
+    api = null;
   }
+  api = await openDatabase({ skipMigrations: true });
+  await api.run(`DO $$ DECLARE r record; BEGIN
+    FOR r IN (SELECT tablename FROM pg_tables WHERE schemaname = 'public') LOOP
+      EXECUTE 'DROP TABLE IF EXISTS public.' || quote_ident(r.tablename) || ' CASCADE';
+    END LOOP; END $$;`);
+  await api.close();
+  api = await openDatabase({ skipMigrations: true });
+  return api;
+}
 
-  test("migration 036's SQLite rebuild carries message_preview over (fresh installs)", async () => {
-    activeDb = await createRawTestDb();
-    const sorted = [...migrations].sort((a, b) => a.version - b.version);
-    for (const m of sorted) {
-      if (m.version >= 1 && m.version <= 36) {
-        await m.up(activeDb.migrationContext);
-        activeDb.setSchemaVersion(m.version);
-      }
+async function applyRange(from, to) {
+  for (const m of sortedMigrations) {
+    if (m.version >= from && m.version <= to) {
+      await m.up(api.migrationContext);
+
+      // Flush the context's queued statement chain (sync migrations do not
+      // await their own db.run calls).
+      await api.migrationContext.db.run("SELECT 1");
+      await api.setSchemaVersion(m.version);
     }
-    expect(hasPreviewColumn(activeDb)).toBe(true);
+  }
+}
+
+async function hasPreviewColumn(ctx) {
+  const cols = await ctx.getAll(
+    "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'push_subscriptions'",
+  );
+  return cols.some((c) => c.column_name === "message_preview");
+}
+
+const m49 = () => migrations.find((m) => m.version === 49);
+
+describe("push_subscriptions.message_preview survival (036 conversion + 049 restore)", () => {
+  test("migration 036's PostgreSQL path preserves message_preview (fresh installs)", async () => {
+    await freshContext();
+    await applyRange(1, 36);
+    expect(await hasPreviewColumn(api.migrationContext)).toBe(true);
   });
 
   test("migration 049 restores the column on an install whose 036 ran with the old buggy rebuild", async () => {
-    activeDb = await createRawTestDb();
-    const sorted = [...migrations].sort((a, b) => a.version - b.version);
-    for (const m of sorted) {
-      if (m.version >= 1 && m.version <= 35) {
-        await m.up(activeDb.migrationContext);
-        activeDb.setSchemaVersion(m.version);
-      }
-    }
+    await freshContext();
+    await applyRange(1, 35);
 
-    // Simulate the OLD 036 bug: rebuild push_subscriptions WITHOUT the
-    // message_preview column (exactly what the pre-fix 036 SQLite path did),
-    // then mark versions 36..48 as applied.
-    const { db, getAll } = activeDb.migrationContext;
-    db.run(`
-      CREATE TABLE push_subscriptions_new (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id TEXT NOT NULL,
-        endpoint TEXT NOT NULL UNIQUE,
-        p256dh TEXT,
-        auth TEXT,
-        created_at TEXT DEFAULT (datetime('now')),
-        updated_at TEXT DEFAULT (datetime('now'))
-      )
-    `);
-    db.run(`INSERT OR IGNORE INTO push_subscriptions_new (id, user_id, endpoint, p256dh, auth)
-            SELECT id, user_id, endpoint, p256dh, auth FROM push_subscriptions`);
-    db.run("DROP TABLE push_subscriptions");
-    db.run("ALTER TABLE push_subscriptions_new RENAME TO push_subscriptions");
-    expect(hasPreviewColumn(activeDb)).toBe(false);
-    for (const m of sorted) {
-      if (m.version >= 37 && m.version <= 48) {
-        await m.up(activeDb.migrationContext);
-        activeDb.setSchemaVersion(m.version);
-      }
-    }
+    // Simulate the OLD 036 bug: the column vanished from push_subscriptions
+    // (as the pre-fix table rebuild did), then mark versions 36..48 applied.
+    await api.run("ALTER TABLE push_subscriptions DROP COLUMN message_preview");
+    // Rebuild the context so hasColumn reflects the dropped column.
+    await api.close();
+    api = await openDatabase({ skipMigrations: true });
+    await applyRange(37, 48);
+    expect(await hasPreviewColumn(api.migrationContext)).toBe(false);
 
-    const migration49 = migrations.find((m) => m.version === 49);
-    expect(migration49).toBeTruthy();
-    await migration49.up(activeDb.migrationContext);
+    expect(m49()).toBeTruthy();
+    await m49().up(api.migrationContext);
+    // Sync migrations queue their writes — flush before asserting.
+    await api.migrationContext.db.run("SELECT 1");
 
-    expect(hasPreviewColumn(activeDb)).toBe(true);
+    expect(await hasPreviewColumn(api.migrationContext)).toBe(true);
 
-    // The write path that used to crash now works.
-    db.run(
-      `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, message_preview)
-       VALUES ('user-1', 'https://push.example/endpoint-1', 'k', 'a', 1)`,
+    // The write path that used to crash now works. (user_id stays INTEGER in
+    // this simulation because migration 036 is skipped by design here; the
+    // FK needs a matching users row.)
+    await api.migrationContext.db.run(
+      `INSERT INTO users (id, username, password_hash) VALUES (1, 'push-user', 'h')`,
     );
-    const rows = getAll(
+    await api.migrationContext.db.run(
+      `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, message_preview)
+       VALUES (1, 'https://push.example/endpoint-1', 'k', 'a', 1)`,
+    );
+    const rows = await api.migrationContext.getAll(
       "SELECT user_id, endpoint, message_preview FROM push_subscriptions",
     );
     expect(rows).toHaveLength(1);
@@ -88,18 +103,13 @@ describe("push_subscriptions.message_preview survival (036 rebuild + 049 restore
   });
 
   test("migration 049 is idempotent", async () => {
-    activeDb = await createRawTestDb();
-    const sorted = [...migrations].sort((a, b) => a.version - b.version);
-    for (const m of sorted) {
-      if (m.version >= 1 && m.version <= 48) {
-        await m.up(activeDb.migrationContext);
-        activeDb.setSchemaVersion(m.version);
-      }
-    }
-    const migration49 = migrations.find((m) => m.version === 49);
-    await migration49.up(activeDb.migrationContext);
+    await freshContext();
+    await applyRange(1, 48);
+    await m49().up(api.migrationContext);
+    await api.migrationContext.db.run("SELECT 1");
     // Re-run must not throw (guarded ALTER).
-    await Promise.resolve(migration49.up(activeDb.migrationContext));
-    expect(hasPreviewColumn(activeDb)).toBe(true);
+    await m49().up(api.migrationContext);
+    await api.migrationContext.db.run("SELECT 1");
+    expect(await hasPreviewColumn(api.migrationContext)).toBe(true);
   });
 });

@@ -156,8 +156,6 @@ function registerAdminPanelRoutes(app, deps) {
     pruneOrphanRemoteObjects = deps.pruneOrphanRemoteObjects,
     pruneOrphanAvatarObjects = deps.pruneOrphanAvatarObjects,
     // maintenance
-    vacuumDatabase,
-    reloadDatabase,
     adminClearAllMessages,
     adminResetDatabase,
     dbConfig,
@@ -824,15 +822,10 @@ function registerAdminPanelRoutes(app, deps) {
         };
       }
     }
-    // ── Database health probe (sqlite and postgres) ──
-    // `dbConfig` is resolved once at startup from DB_CLIENT; fall back to the
-    // env so the card still renders correctly when deps omit it (tests).
-    const rawDbClient = String(
-      dbConfig?.client || process.env.DB_CLIENT || "sqlite3",
-    ).trim().toLowerCase();
-    const dbClient = ["postgres", "postgresql", "pg"].includes(rawDbClient)
-      ? "postgres"
-      : "sqlite3";
+    // ── Database health probe ──
+    // `dbConfig` is resolved once at startup; ChatDesk is Postgres-only, so
+    // the client label is always "postgres" (deps may omit dbConfig in tests).
+    const dbClient = "postgres";
     let database = { client: dbClient, configured: true, reachable: null, latencyMs: null };
     if (typeof adminGetRow === "function") {
       const started = Date.now();
@@ -1124,8 +1117,8 @@ function registerAdminPanelRoutes(app, deps) {
         color: assignedColor,
         status: "online",
         password_hash: passwordHash,
-        created_at: dbKnex.raw("datetime('now')"),
-        last_seen: dbKnex.raw("datetime('now')"),
+        created_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
+        last_seen: dbKnex.raw("CURRENT_TIMESTAMP::text"),
         verified,
       }),
     ));
@@ -1852,7 +1845,7 @@ function registerAdminPanelRoutes(app, deps) {
 
     emitChatEvent(chatId, { type: "chat_updated", chatId });
     // If ownership was transferred, the new owner may not have been in the
-    // member list before (INSERT OR IGNORE just added them). emitChatEvent only
+    // member list before (ON CONFLICT DO NOTHING just added them). emitChatEvent only
     // reaches existing members cached before this request, so emit directly.
     if (newOwnerUsername) {
       emitSseEvent(newOwnerUsername, { type: "chat_list_changed" });
@@ -2273,14 +2266,14 @@ function registerAdminPanelRoutes(app, deps) {
 
   app.get("/api/admin/maintenance/info", (req, res) => {
     if (!requireAdmin(req, res)) return;
-    const postgres = dbConfig?.client === "postgres";
+    // ChatDesk is Postgres-only: restore and delete are offline CLI operations.
     res.json({
-      engine: postgres ? "postgres" : "sqlite",
-      backupExtension: postgres ? ".dump" : ".db",
-      restoreAccept: postgres ? ".dump,application/octet-stream" : ".db,application/x-sqlite3,application/vnd.sqlite3",
-      deleteAvailable: postgres,
-      offlineRestoreRequired: postgres,
-      offlineDeleteRequired: postgres,
+      engine: "postgres",
+      backupExtension: ".dump",
+      restoreAccept: ".dump,application/octet-stream",
+      deleteAvailable: true,
+      offlineRestoreRequired: true,
+      offlineDeleteRequired: true,
     });
   });
 
@@ -2288,8 +2281,7 @@ function registerAdminPanelRoutes(app, deps) {
     const session = requireAdmin(req, res);
     if (!session) return;
     try {
-      if (dbConfig?.client === "postgres") await postgresMaintenance.vacuum();
-      else await resolveMaybePromise(vacuumDatabase());
+      await postgresMaintenance.vacuum();
       if (typeof pruneOrphanRemoteObjects === "function") {
         await resolveMaybePromise(pruneOrphanRemoteObjects());
       }
@@ -2351,9 +2343,6 @@ function registerAdminPanelRoutes(app, deps) {
   app.post("/api/admin/maintenance/delete", async (req, res) => {
     const session = requireAdmin(req, res);
     if (!session) return;
-    if (dbConfig?.client !== "postgres") {
-      return res.status(400).json({ error: "Database deletion is only available in PostgreSQL mode." });
-    }
     // dropdb --force terminates this server's own pool. Run it only after the
     // process has stopped, using the CLI command that enforces that condition.
     return res.status(409).json({
@@ -2587,102 +2576,32 @@ function registerAdminPanelRoutes(app, deps) {
     if (!session) return;
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 
-    if (dbConfig?.client === "postgres") {
-      const effectiveDataDir = adminDataDir || nodePath.join(projectRootDir, "data");
-      const backupDir = nodePath.join(effectiveDataDir, "backups");
-      const backupPath = nodePath.join(backupDir, `chatdesk-backup-${stamp}.dump`);
-      try {
-        if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
-        await postgresMaintenance.backup(backupPath);
-        log(session, "db.backup", { targetType: "system", targetLabel: nodePath.basename(backupPath) });
-        res.download(backupPath, nodePath.basename(backupPath), () => {
-          try { fs.rmSync(backupPath, { force: true }); } catch {}
-        });
-      } catch (error) {
-        try { fs.rmSync(backupPath, { force: true }); } catch {}
-        log(session, "db.backup", { targetType: "system", status: "error", details: error?.message || "maintenance command failed" });
-        if (!res.headersSent) res.status(500).json({ error: error?.message || "Backup failed." });
-      }
-      return;
-    }
-
     const effectiveDataDir = adminDataDir || nodePath.join(projectRootDir, "data");
-    const dbPath = nodePath.join(effectiveDataDir, "chatdesk.db");
-    if (!fs.existsSync(dbPath)) {
-      return res.status(404).json({ error: "Database file not found." });
+    const backupDir = nodePath.join(effectiveDataDir, "backups");
+    const backupPath = nodePath.join(backupDir, `chatdesk-backup-${stamp}.dump`);
+    try {
+      if (!fs.existsSync(backupDir)) fs.mkdirSync(backupDir, { recursive: true });
+      await postgresMaintenance.backup(backupPath);
+      log(session, "db.backup", { targetType: "system", targetLabel: nodePath.basename(backupPath) });
+      res.download(backupPath, nodePath.basename(backupPath), () => {
+        try { fs.rmSync(backupPath, { force: true }); } catch {}
+      });
+    } catch (error) {
+      try { fs.rmSync(backupPath, { force: true }); } catch {}
+      log(session, "db.backup", { targetType: "system", status: "error", details: error?.message || "maintenance command failed" });
+      if (!res.headersSent) res.status(500).json({ error: error?.message || "Backup failed." });
     }
-    try { await resolveMaybePromise(vacuumDatabase()); } catch {}
-    const downloadName = `chatdesk-backup-${stamp}.db`;
-    log(session, "db.backup", { targetType: "system", targetLabel: downloadName });
-    res.download(dbPath, downloadName, (err) => {
-      if (err && !res.headersSent) res.status(500).end();
-    });
   });
 
-  // Restore by uploading a .db file from the admin's device. Replaces the live
-  // database and hot-reloads it in memory — no service restart needed.
-  const dbUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 512 * 1024 * 1024 }, // 512 MB ceiling
-  });
-
-  app.post(
-    "/api/admin/maintenance/restore",
-    // Gate auth before multer buffers the upload.
-    (req, res, next) => {
-      if (!requireAdmin(req, res)) return;
-      // pg_restore --clean cannot safely run through the process that owns live
-      // database connections. The offline CLI detects a running server first.
-      if (dbConfig?.client === "postgres") {
-        return res.status(409).json({
-          error: "Stop ChatDesk, then run npm run db:restore -- -y --file <backup.dump>.",
-        });
-      }
-      next();
-    },
-    dbUpload.single("database"),
-    async (req, res) => {
+  // Restore: pg_restore --clean cannot safely run through the process that
+  // owns live database connections, so online restore is refused; the offline
+  // CLI detects a running server first. Auth is checked before anything else.
+  app.post("/api/admin/maintenance/restore", (req, res) => {
     const session = requireAdmin(req, res);
     if (!session) return;
-
-    const file = req.file;
-    if (!file || !file.buffer?.length) {
-      return res.status(400).json({ error: "No database file uploaded." });
-    }
-
-    const header = file.buffer.subarray(0, 16).toString("latin1");
-    if (header !== "SQLite format 3\0") {
-      log(session, "db.restore", { targetType: "system", status: "error", details: "Not a valid SQLite file" });
-      return res.status(400).json({ error: "The uploaded file is not a valid SQLite database." });
-    }
-
-    const dataDir = adminDataDir || nodePath.join(projectRootDir, "data");
-    const dbPath  = nodePath.join(dataDir, "chatdesk.db");
-
-    try {
-      if (typeof deps.restoreDatabase === "function") {
-        await deps.restoreDatabase(file.buffer);
-      } else {
-        if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-        const walPath = `${dbPath}-wal`;
-        const shmPath = `${dbPath}-shm`;
-        try { if (fs.existsSync(walPath)) fs.unlinkSync(walPath); } catch {}
-        try { if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath); } catch {}
-        const tmpPath = nodePath.join(dataDir, `.restore-${Date.now()}.db`);
-        fs.writeFileSync(tmpPath, file.buffer);
-        fs.renameSync(tmpPath, dbPath);
-        reloadDatabase();
-      }
-      if (typeof deps.loadSettings === "function") {
-        await deps.loadSettings(deps.dbGetAllSettings || deps.dbGetAll);
-      }
-      broadcastAll({ type: "session_revoked" });
-      log(session, "db.restore", { targetType: "system", targetLabel: file.originalname || "uploaded.db" });
-      res.json({ ok: true });
-    } catch (e) {
-      log(session, "db.restore", { targetType: "system", status: "error", details: String(e?.message || e) });
-      res.status(500).json({ error: "Restore failed while replacing the database." });
-    }
+    return res.status(409).json({
+      error: "Stop ChatDesk, then run npm run db:restore -- -y --file <backup.dump>.",
+    });
   });
 
   // ─── Settings ─────────────────────────────────────────────────────────────────
@@ -2714,9 +2633,8 @@ function registerAdminPanelRoutes(app, deps) {
       return res.status(400).json({ error: "Expected { settings: { key: value, ... } }" });
     }
 
-    // setSettings returns a Promise on Postgres (awaited so a failed write is
-    // handled instead of becoming an unhandled rejection) and a plain result
-    // on SQLite — `await` covers both.
+    // setSettings returns a Promise (awaited so a failed write is handled
+    // instead of becoming an unhandled rejection).
     const result = await setSettings(updates, dbRun, dbSave);
     // Log one entry per changed key so the log reads the same as single updates.
     (result.saved || []).forEach((key) => {

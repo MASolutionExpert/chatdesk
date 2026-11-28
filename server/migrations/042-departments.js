@@ -17,12 +17,12 @@ export const migration042Departments = {
     if (!tableExists("departments")) {
       db.run(`
         CREATE TABLE IF NOT EXISTS departments (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          id SERIAL PRIMARY KEY,
           name TEXT NOT NULL,
           description TEXT,
           color TEXT,
           active INTEGER NOT NULL DEFAULT 1,
-          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+          created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text)
         )
       `);
     }

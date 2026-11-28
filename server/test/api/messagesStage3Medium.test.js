@@ -493,7 +493,7 @@ describe("F7: /api/messages/read-counts scopes ids to the chat and caps the arra
     expect(deps.getMessageReadCounts).toHaveBeenCalledWith([IN_CHAT]);
   });
 
-  test("the id array is capped at 200 (SQLite variable limit)", async () => {
+  test("the id array is capped at 200 (query-size safety cap)", async () => {
     const deps = baseDeps({
       findChatById: vi.fn().mockResolvedValue({ id: GROUP_CHAT_ID, type: "group" }),
       findMessageById: vi

@@ -1,10 +1,10 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// hardDeleteDepartment — REAL database integration (SQLite).
+// hardDeleteDepartment — REAL database integration (Postgres).
 //
 // The admin DELETE /api/admin/departments/:id route used to soft-delete
 // (active = 0), so "deleted" departments stayed in the DB forever and kept
@@ -14,10 +14,11 @@ import path from "node:path";
 // (message history intact — the dangling id simply matches no live row).
 // ─────────────────────────────────────────────────────────────────────────────
 
-// The sandbox/host may leak Postgres env vars; this suite is SQLite-only.
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("departmentHardDelete");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-dept-harddel-"));
 
 const {
@@ -41,12 +42,12 @@ describe("hardDeleteDepartment — real database integration", () => {
     const dept = await open(createDepartment({ name: "Billing", description: "money" }));
     expect(dept?.id).toBeTruthy();
 
-    const opId = createUser("harddel-op", "hash", "Op", null, null, { role: "operator" });
+    const opId = await open(createUser("harddel-op", "hash", "Op", null, null, { role: "operator" }));
     await open(setUserDepartment(opId, dept.id));
     expect(await open(getUserDepartmentId(opId))).toBe(dept.id);
 
     // A historical support chat tagged with this department.
-    const custId = createUser("harddel-cust", "hash", "Cust", null, null, { role: "user" });
+    const custId = await open(createUser("harddel-cust", "hash", "Cust", null, null, { role: "user" }));
     const chatId = await open(createChat([custId], "dm"));
     await open(addChatMember(chatId, opId));
     await open(markChatDepartment(chatId, dept.id));
@@ -72,8 +73,8 @@ describe("hardDeleteDepartment — real database integration", () => {
     const keep = await open(createDepartment({ name: "Sales" }));
     const drop = await open(createDepartment({ name: "Temp" }));
 
-    const opKeep = createUser("harddel-keep", "hash", "Keep", null, null, { role: "operator" });
-    const opDrop = createUser("harddel-drop", "hash", "Drop", null, null, { role: "operator" });
+    const opKeep = await open(createUser("harddel-keep", "hash", "Keep", null, null, { role: "operator" }));
+    const opDrop = await open(createUser("harddel-drop", "hash", "Drop", null, null, { role: "operator" }));
     await open(setUserDepartment(opKeep, keep.id));
     await open(setUserDepartment(opDrop, drop.id));
 

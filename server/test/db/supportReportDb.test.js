@@ -1,10 +1,10 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// getSupportReport — REAL database integration (SQLite).
+// getSupportReport — REAL database integration (Postgres).
 //
 // The API tests mock this function and the pure aggregation tests feed it
 // hand-built rows, so for a while NOTHING exercised the actual
@@ -18,10 +18,11 @@ import path from "node:path";
 // report end-to-end.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// The sandbox/host may leak Postgres env vars; this suite is SQLite-only.
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("supportRptDb");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-support-report-"));
 
 const {
@@ -44,22 +45,22 @@ describe("getSupportReport — real database integration", () => {
 
   const open = async (promiseOrValue) => sync(promiseOrValue);
 
-  // Fixture build (SQLite mode is synchronous; sync() no-ops on plain values).
+  // Fixture build (Postgres mode: every db.js call returns a Promise).
   const buildFixtures = async () => {
     dept = await open(createDepartment({ name: "Billing", description: "b" }));
     expect(dept?.id).toBeTruthy();
 
     // Three operators on the department roster.
-    bobId = createUser("report-bob", "hash", "Bob", null, null, { role: "operator" });
-    carolId = createUser("report-carol", "hash", "Carol", null, null, { role: "operator" });
-    danId = createUser("report-dan", "hash", "Dan", null, null, { role: "operator" });
+    bobId = await open(createUser("report-bob", "hash", "Bob", null, null, { role: "operator" }));
+    carolId = await open(createUser("report-carol", "hash", "Carol", null, null, { role: "operator" }));
+    danId = await open(createUser("report-dan", "hash", "Dan", null, null, { role: "operator" }));
     await open(setUserDepartment(bobId, dept.id));
     await open(setUserDepartment(carolId, dept.id));
     await open(setUserDepartment(danId, dept.id));
 
     // Two customers.
-    cust1 = createUser("report-cust1", "hash", "Cust1", null, null, { role: "user" });
-    cust2 = createUser("report-cust2", "hash", "Cust2", null, null, { role: "user" });
+    cust1 = await open(createUser("report-cust1", "hash", "Cust1", null, null, { role: "user" }));
+    cust2 = await open(createUser("report-cust2", "hash", "Cust2", null, null, { role: "user" }));
 
     // Support chat 1 → bob: customer asks, bob replies (answered).
     chat1 = await open(createChat(null, "dm", { channel: "support" }));
@@ -67,8 +68,6 @@ describe("getSupportReport — real database integration", () => {
     await open(addChatMember(chat1, bobId, "member"));
     await open(markChatDepartment(chat1, dept.id));
     await open(createTicketRow({ chatId: chat1, departmentId: dept.id, customerId: cust1, operatorId: bobId }));
-    await open(createMessage(chat1, cust1, "hello, I need help"));
-    await open(createMessage(chat1, bobId, "sure, how can I help?"));
 
     // Support chat 2 → carol: customer asks, nobody replied (unanswered).
     chat2 = await open(createChat(null, "dm", { channel: "support" }));
@@ -76,7 +75,6 @@ describe("getSupportReport — real database integration", () => {
     await open(addChatMember(chat2, carolId, "member"));
     await open(markChatDepartment(chat2, dept.id));
     await open(createTicketRow({ chatId: chat2, departmentId: dept.id, customerId: cust2, operatorId: carolId }));
-    await open(createMessage(chat2, cust2, "anyone there?"));
 
     // Support chat 3 → dan: no messages at all (unanswered, dan's ticket).
     chat3 = await open(createChat(null, "dm", { channel: "support" }));
@@ -84,6 +82,18 @@ describe("getSupportReport — real database integration", () => {
     await open(addChatMember(chat3, danId, "member"));
     await open(markChatDepartment(chat3, dept.id));
     await open(createTicketRow({ chatId: chat3, departmentId: dept.id, customerId: cust1, operatorId: danId }));
+
+    // Timestamp precision differs between the drivers: on Postgres chats
+    // carry a microsecond timestamptz while chat_messages.created_at is
+    // second-precision text. Leave a > 1s gap between chat creation and the
+    // messages (and between the customer message and bob's staff reply) so
+    // the first-response sample and the "answered" ordering stay
+    // deterministic — the guarantees under test are unchanged.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await open(createMessage(chat1, cust1, "hello, I need help"));
+    await open(createMessage(chat2, cust2, "anyone there?"));
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    await open(createMessage(chat1, bobId, "sure, how can I help?"));
   };
 
   const ready = buildFixtures();
@@ -145,8 +155,9 @@ describe("getSupportReport — real database integration", () => {
     expect(bob.firstResponses).toBe(1);
     expect(carol.firstResponses).toBe(0);
     expect(dan.firstResponses).toBe(0);
-    // Computed (fixture messages land within the same second → 0s is valid),
-    // and attributed: bob's own average mirrors the department total.
+    // Computed from the deliberate fixture gap (reply lands in a strictly
+    // later second than the chat was created), and attributed: bob's own
+    // average mirrors the department total.
     expect(billing.totals.avgFirstResponseSeconds).not.toBeNull();
     expect(bob.avgFirstResponseSeconds).toBe(billing.totals.avgFirstResponseSeconds);
 

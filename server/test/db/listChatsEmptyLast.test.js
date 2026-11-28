@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,25 +10,28 @@ import path from "node:path";
 // list. Fixed with the portable idiom used elsewhere in the codebase (see
 // buildStaffReferCandidatesQuery): an `expr IS NULL ASC` ordering key first.
 //
-// This test pins the SQLite behavior (unchanged by the fix); the PG side
-// (NULLS FIRST) is dialect behavior and is asserted by the generated-SQL
-// parity via the same expression — PG-only residual noted in the report.
+// This suite now runs against Postgres and pins the fixed behavior end-to-end:
+// chats WITH a last message sort before empty chats, even when the last
+// message is much older than the empty chat's creation time, and empty chats
+// expose a null last message.
 // ─────────────────────────────────────────────────────────────────────────────
 
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("listChatsEmptyLast");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-chats-nulls-"));
 
-const { createUser, createChat, addChatMember, createMessage, listChatsForUser, run, getRow } =
+const { createUser, createChat, addChatMember, createMessage, listChatsForUser } =
   await import("../../db.js");
 
 const open = (v) => (v && typeof v.then === "function" ? Promise.resolve(v) : v);
 
 describe("listChatsForUser — chats with messages first, empty chats last", () => {
   test("empty chats sort after chats with a last message", async () => {
-    const userId = createUser("nulls-user", "hash", "U", null, null);
-    const otherId = createUser("nulls-other", "hash", "O", null, null);
+    const userId = await open(createUser("nulls-user", "hash", "U", null, null));
+    const otherId = await open(createUser("nulls-other", "hash", "O", null, null));
 
     const chatWithMessage = await open(createChat(null, "dm"));
     await open(addChatMember(chatWithMessage, userId, "owner"));

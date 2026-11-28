@@ -17,13 +17,13 @@ services:
       APP_ENV: ${APP_ENV:-production}
       SERVER_PORT: ${SERVER_PORT:-5174}
       BIND_ADDRESS: "0.0.0.0"
-      DB_CLIENT: ${DB_CLIENT:-sqlite3}
+      DB_CLIENT: ${DB_CLIENT:-postgres}
       POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}
       POSTGRES_DB: ${POSTGRES_DB:-chatdesk}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       # No default: a hardcoded weak password is worse than a loud failure.
-      # Only used when DB_CLIENT=postgres (default install is sqlite3).
+      # REQUIRED — ChatDesk runs on PostgreSQL only.
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       # Tell the admin panel which container to use via the Docker API.
       # Defaults to "chatdesk" which matches the container_name above.

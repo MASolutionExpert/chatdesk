@@ -2,10 +2,10 @@ export const migration033AdminStatsIndexes = {
   version: 33,
   up: ({ db, tableExists }) => {
     // getAdminStats queries chat_messages with a bare created_at range filter:
-    //   WHERE created_at >= datetime('now', '-1 day')
+    //   WHERE created_at >= <cutoff timestamp>
     // The only existing index prefixed on created_at is
     // idx_messages_chat_time(chat_id, created_at), which cannot serve this
-    // unqualified range scan — SQLite must read every row. A dedicated
+    // unqualified range scan — the engine must read every row. A dedicated
     // single-column index lets the engine seek directly to the cutoff and
     // read only the matching tail of the B-tree.
     if (tableExists("chat_messages")) {

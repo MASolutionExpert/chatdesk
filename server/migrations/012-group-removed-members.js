@@ -8,7 +8,7 @@ export const migration012GroupRemovedMembers = {
         chat_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
         removed_by_user_id INTEGER NOT NULL,
-        removed_at TEXT NOT NULL DEFAULT (datetime('now')),
+        removed_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         PRIMARY KEY (chat_id, user_id),
         FOREIGN KEY (chat_id) REFERENCES chats (id),
         FOREIGN KEY (user_id) REFERENCES users (id),

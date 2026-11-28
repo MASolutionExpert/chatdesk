@@ -53,7 +53,7 @@ export function createMediaQueueManager({
     );
     // Check DB status to see if remote provider already processed it.
     // adminGetRow returns a PROMISE on Postgres (getRow is async there) and a
-    // plain row on SQLite — awaiting both shapes is safe and was required:
+    // plain row from a sync store — awaiting both shapes is safe and remains
     // without the await, `row.processing_status` was undefined on PG so the
     // "already processed" short-circuit never fired and `row.mime_type` was
     // undefined → isVideo false → the file was marked 'ready' and a

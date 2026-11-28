@@ -178,22 +178,17 @@ const ServicesTab = forwardRef(function ServicesTab(
     }
   };
 
-  const isPostgres = database?.client === "postgres";
+  // ChatDesk is PostgreSQL-only: the database card always describes the
+  // PostgreSQL connection reported by /api/admin/services.
   const databaseReachable = database?.reachable;
   const isDatabaseConfigured = database?.configured !== false;
   const databaseDescription = !isDatabaseConfigured
     ? t("admin.services.dbDisabled")
-    : isPostgres
-      ? databaseReachable === false
-        ? t("admin.services.pgUnreachable")
-        : (databaseReachable && database?.latencyMs != null
-          ? t("admin.services.pgDescMs", { ms: database.latencyMs })
-          : t("admin.services.pgDesc"))
-      : databaseReachable === false
-        ? t("admin.services.sqliteUnreachable")
-        : (databaseReachable && database?.latencyMs != null
-          ? t("admin.services.sqliteDescMs", { ms: database.latencyMs })
-          : t("admin.services.sqliteDesc"));
+    : databaseReachable === false
+      ? t("admin.services.pgUnreachable")
+      : (databaseReachable && database?.latencyMs != null
+        ? t("admin.services.pgDescMs", { ms: database.latencyMs })
+        : t("admin.services.pgDesc"));
   const handleDatabaseCheck = async () => {
     flashStatus("database", "busy", t("admin.services.checking"));
     try {

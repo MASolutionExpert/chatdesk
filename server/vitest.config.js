@@ -3,9 +3,16 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   test: {
     env: {
-      DB_CLIENT: "sqlite3",
+      // Postgres-only: every DB-backed test provisions a fresh database via
+      // TEST_POSTGRES_URL (see test/helpers/pgTestDb.js). DB_CLIENT is always
+      // postgres — sqlite3 no longer exists as a runtime mode.
+      DB_CLIENT: "postgres",
+      TEST_POSTGRES_URL:
+        process.env.TEST_POSTGRES_URL ||
+        "postgres://postgres@127.0.0.1:5433/postgres",
     },
     environment: "node",
+    globalSetup: "test/globalSetup.js",
     include: ["test/**/*.test.{js,mjs,cjs}"],
     reporters: ["default"],
     coverage: {

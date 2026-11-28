@@ -953,21 +953,27 @@ EOF
 # ensure_local_postgres_setup & systemd env configuration
 # ===========================================================================
 
-@test "ensure_local_postgres_setup: returns 0 when DB_CLIENT is sqlite3" {
-  cat > "$INSTALL_DIR/.env" <<EOF
-DB_CLIENT=sqlite3
-EOF
-  run ensure_local_postgres_setup
-  [ "$status" -eq 0 ]
-}
-
-@test "ensure_local_postgres_setup: returns 0 when POSTGRES_HOST is remote" {
+@test "ensure_local_postgres_setup: returns 0 when remote POSTGRES_HOST is reachable" {
   cat > "$INSTALL_DIR/.env" <<EOF
 DB_CLIENT=postgres
 POSTGRES_HOST=remote.db.example.com
 EOF
+  postgres_is_reachable() { return 0; }
+  export -f postgres_is_reachable
   run ensure_local_postgres_setup
   [ "$status" -eq 0 ]
+}
+
+@test "ensure_local_postgres_setup: fails fast when remote POSTGRES_HOST is unreachable" {
+  cat > "$INSTALL_DIR/.env" <<EOF
+DB_CLIENT=postgres
+POSTGRES_HOST=remote.db.example.com
+EOF
+  postgres_is_reachable() { return 1; }
+  export -f postgres_is_reachable
+  run ensure_local_postgres_setup
+  [ "$status" -eq 1 ]
+  [[ "$output" =~ "PostgreSQL is not reachable" ]]
 }
 
 @test "ensure_local_postgres_setup: returns 0 when POSTGRES_URL is remote" {
@@ -975,8 +981,22 @@ EOF
 DB_CLIENT=postgres
 POSTGRES_URL=postgresql://user:pass@ep-xyz.aws.neon.tech/chatdesk?sslmode=require
 EOF
+  postgres_is_reachable() { return 0; }
+  export -f postgres_is_reachable
   run ensure_local_postgres_setup
   [ "$status" -eq 0 ]
+}
+
+@test "ensure_local_postgres_setup: fails fast when POSTGRES_URL is unreachable" {
+  cat > "$INSTALL_DIR/.env" <<EOF
+DB_CLIENT=postgres
+POSTGRES_URL=postgresql://user:pass@ep-xyz.aws.neon.tech/chatdesk?sslmode=require
+EOF
+  postgres_is_reachable() { return 1; }
+  export -f postgres_is_reachable
+  run ensure_local_postgres_setup
+  [ "$status" -eq 1 ]
+  [[ "$output" =~ "PostgreSQL is not reachable" ]]
 }
 
 @test "ensure_local_postgres_setup: treats 0.0.0.0 as local PostgreSQL" {

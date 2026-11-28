@@ -1,13 +1,22 @@
-import { describe, test, expect } from "vitest";
+import { describe, test, expect, afterAll } from "vitest";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
+import { setupPgTestDb, dropPgTestDb } from "./helpers/pgTestDb.js";
 
 const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const BOOT_TIMEOUT_MS = 20_000;
+
+// The spawned server must boot against a REAL, fresh Postgres database —
+// never against whatever DATABASE_URL the host sandbox leaks into the
+// process environment (here: a file: URL from another project).
+const __pgDb = await setupPgTestDb("serverBoot");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 
 function bootServer(timeoutMs = BOOT_TIMEOUT_MS) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-boot-"));
@@ -19,6 +28,9 @@ function bootServer(timeoutMs = BOOT_TIMEOUT_MS) {
       SERVER_PORT: "0",
       BIND_ADDRESS: "127.0.0.1",
       DATA_DIR: dataDir,
+      DB_CLIENT: "postgres",
+      POSTGRES_URL: process.env.POSTGRES_URL,
+      DATABASE_URL: "",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

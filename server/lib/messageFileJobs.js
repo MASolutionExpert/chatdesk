@@ -120,7 +120,7 @@ export function createMessageFileJobs({
               deletedByChat.set(chatId, list);
             });
 
-            // NOTE (PG limitation, reviewed in 1.8.0-dev.4): on SQLite these
+            // NOTE (PG limitation, reviewed in 1.8.0-dev.4): historically on
             // BEGIN/COMMIT statements run on the single shared connection and
             // ARE atomic. On Postgres, adminRun returns a promise and the
             // statements below are fire-and-forget, so the BEGIN/COMMIT pair
@@ -379,7 +379,7 @@ export function createMessageFileJobs({
 
           // NOTE (PG limitation, reviewed in 1.8.0-dev.4): same pooled-
           // connection caveat as cleanupMissingMessageFiles above — atomic
-          // on SQLite, fire-and-forget statements on Postgres. The public
+          // synchronous store, fire-and-forget statements on Postgres. The public
           // caller (index.js retention timer) awaits, but the sync return
           // shape is asserted by existing tests; async conversion deferred
           // to the same ticket.
