@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# chatdesk-deploy-version: 1.9.0-dev.4
+# chatdesk-deploy-version: 1.9.0-dev.5
 
 set -uo pipefail
 
@@ -3162,10 +3162,104 @@ wait_for_server_secrets() {
   return 1
 }
 
+# ─── Node.js heap sizing ────────────────────────────────────────────────────
+# Without --max-old-space-size, Node.js caps its JavaScript heap at ~half of
+# physical RAM on small machines (4 GB server → ~2.1 GB ceiling). The other
+# half of the RAM stays unreachable for the app no matter how idle the system
+# is, and busy servers die with "JavaScript heap out of memory" while GBs are
+# still free. These helpers detect total RAM and derive explicit, larger
+# ceilings for the server and media worker, always leaving headroom for the
+# OS, PostgreSQL and native add-ons (sharp/libvips use memory OUTSIDE the
+# V8 heap). Ceilings are not reservations — the heap only grows under load.
+CHATDESK_MEMINFO_FILE="${CHATDESK_MEMINFO_FILE:-/proc/meminfo}"
+
+detect_total_ram_mb() {
+  local kb=""
+  if [[ -r "$CHATDESK_MEMINFO_FILE" ]]; then
+    kb="$(awk '/^MemTotal:/ {print $2; exit}' "$CHATDESK_MEMINFO_FILE" 2>/dev/null || true)"
+  fi
+  if [[ -z "$kb" ]] && have_cmd getconf; then
+    local pages page_size
+    pages="$(getconf _PHYS_PAGES 2>/dev/null || true)"
+    page_size="$(getconf PAGE_SIZE 2>/dev/null || true)"
+    if [[ -n "$pages" && -n "$page_size" && "$pages" =~ ^[0-9]+$ && "$page_size" =~ ^[0-9]+$ ]]; then
+      kb=$(( pages * page_size / 1024 ))
+    fi
+  fi
+  if [[ ! "$kb" =~ ^[0-9]+$ ]] || (( kb <= 0 )); then
+    printf "0"
+    return 0
+  fi
+  printf "%s" "$(( kb / 1024 ))"
+}
+
+# Pure: given total RAM in MB, echo "<server_mb> <worker_mb>".
+# "0 0" means "too little RAM to override — keep Node's own default",
+# which is the protective choice on tiny boxes.
+compute_heap_sizes_mb() {
+  local total_mb="$1"
+  if [[ ! "$total_mb" =~ ^[0-9]+$ ]] || (( total_mb <= 1024 )); then
+    printf "0 0"
+    return 0
+  fi
+  local server=$(( total_mb * 65 / 100 ))
+  local worker=$(( total_mb * 15 / 100 ))
+  if (( worker < 256 )); then worker=256; fi
+  if (( worker > 1024 )); then worker=1024; fi
+  printf "%s %s" "$server" "$worker"
+}
+
+# Sets SERVER_MAX_OLD_SPACE_MB / WORKER_MAX_OLD_SPACE_MB (empty = keep Node
+# default). Explicit admin overrides in .env win:
+#   CHATDESK_SERVER_MAX_OLD_SPACE_MB=...
+#   CHATDESK_WORKER_MAX_OLD_SPACE_MB=...
+configure_node_heap_flags() {
+  SERVER_MAX_OLD_SPACE_MB=""
+  WORKER_MAX_OLD_SPACE_MB=""
+
+  local total_mb heap_defaults default_server default_worker
+  total_mb="$(detect_total_ram_mb)"
+  heap_defaults="$(compute_heap_sizes_mb "$total_mb")"
+  default_server="${heap_defaults%% *}"
+  default_worker="${heap_defaults##* }"
+
+  local override_server override_worker
+  override_server="$(get_existing_env_value "CHATDESK_SERVER_MAX_OLD_SPACE_MB" "" | tr -d '[:space:]')"
+  override_worker="$(get_existing_env_value "CHATDESK_WORKER_MAX_OLD_SPACE_MB" "" | tr -d '[:space:]')"
+  if [[ "$override_server" =~ ^[0-9]+$ ]] && (( override_server > 0 )); then
+    SERVER_MAX_OLD_SPACE_MB="$override_server"
+  else
+    SERVER_MAX_OLD_SPACE_MB="$default_server"
+  fi
+  if [[ "$override_worker" =~ ^[0-9]+$ ]] && (( override_worker > 0 )); then
+    WORKER_MAX_OLD_SPACE_MB="$override_worker"
+  else
+    WORKER_MAX_OLD_SPACE_MB="$default_worker"
+  fi
+
+  if [[ -n "$SERVER_MAX_OLD_SPACE_MB" && "$SERVER_MAX_OLD_SPACE_MB" != "0" ]]; then
+    log "Node heap ceiling: server ${SERVER_MAX_OLD_SPACE_MB} MB, worker ${WORKER_MAX_OLD_SPACE_MB} MB (detected ${total_mb} MB RAM)."
+  else
+    log "RAM too small to override the Node heap ceiling — keeping Node.js defaults."
+    SERVER_MAX_OLD_SPACE_MB=""
+    WORKER_MAX_OLD_SPACE_MB=""
+  fi
+  return 0
+}
+
 configure_systemd_service() {
   log "Creating systemd service at ${SERVICE_FILE}..."
   if [[ -z "$NODE_EXEC_PATH" ]]; then
     resolve_node_exec_path || return 1
+  fi
+  configure_node_heap_flags || true
+  local server_exec_line="${NODE_EXEC_PATH} ${INSTALL_DIR}/server/index.js"
+  local worker_exec_line="${NODE_EXEC_PATH} ${INSTALL_DIR}/worker/index.js"
+  if [[ -n "$SERVER_MAX_OLD_SPACE_MB" ]]; then
+    server_exec_line="${NODE_EXEC_PATH} --max-old-space-size=${SERVER_MAX_OLD_SPACE_MB} ${INSTALL_DIR}/server/index.js"
+  fi
+  if [[ -n "$WORKER_MAX_OLD_SPACE_MB" ]]; then
+    worker_exec_line="${NODE_EXEC_PATH} --max-old-space-size=${WORKER_MAX_OLD_SPACE_MB} ${INSTALL_DIR}/worker/index.js"
   fi
   if ! run_silent run_as_root tee "$SERVICE_FILE" >/dev/null <<EOF
 [Unit]
@@ -3178,7 +3272,7 @@ User=${SERVICE_USER}
 Group=${SERVICE_GROUP}
 EnvironmentFile=${INSTALL_DIR}/.env
 WorkingDirectory=${INSTALL_DIR}/server
-ExecStart=${NODE_EXEC_PATH} ${INSTALL_DIR}/server/index.js
+ExecStart=${server_exec_line}
 Restart=on-failure
 RestartSec=5
 
@@ -3201,7 +3295,7 @@ User=${SERVICE_USER}
 Group=${SERVICE_GROUP}
 EnvironmentFile=${INSTALL_DIR}/.env
 WorkingDirectory=${INSTALL_DIR}/worker
-ExecStart=${NODE_EXEC_PATH} ${INSTALL_DIR}/worker/index.js
+ExecStart=${worker_exec_line}
 Restart=on-failure
 RestartSec=5
 

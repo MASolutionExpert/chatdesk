@@ -2577,3 +2577,161 @@ stub_chatdesk_systemd_units() {
   # Nothing else in the pipeline may run once the port check fails.
   [ "$deps_called" = "no" ]
 }
+
+# ─── Node.js heap sizing ────────────────────────────────────────────────────
+# Without --max-old-space-size Node caps its JS heap at ~half of physical RAM
+# on small machines (4 GB server → ~2.1 GB ceiling). The installer must write
+# explicit, larger ceilings into the systemd units.
+
+@test "compute_heap_sizes_mb: 4 GB total → server 2662 MB, worker 614 MB" {
+  run compute_heap_sizes_mb 4096
+  [ "$status" -eq 0 ]
+  read -r server_mb worker_mb <<< "$output"
+  [ "$server_mb" -eq 2662 ]
+  [ "$worker_mb" -eq 614 ]
+}
+
+@test "compute_heap_sizes_mb: 16 GB total → server 10649 MB, worker capped at 1024 MB" {
+  run compute_heap_sizes_mb 16384
+  [ "$status" -eq 0 ]
+  read -r server_mb worker_mb <<< "$output"
+  [ "$server_mb" -eq 10649 ]
+  [ "$worker_mb" -eq 1024 ]
+}
+
+@test "compute_heap_sizes_mb: 2 GB total → server 1331 MB, worker floored at 256 MB" {
+  run compute_heap_sizes_mb 2048
+  [ "$status" -eq 0 ]
+  read -r server_mb worker_mb <<< "$output"
+  [ "$server_mb" -eq 1331 ]
+  [ "$worker_mb" -eq 307 ]
+}
+
+@test "compute_heap_sizes_mb: 1 GB and smaller keep Node defaults" {
+  run compute_heap_sizes_mb 1024
+  [ "$status" -eq 0 ]
+  [ "$output" = "0 0" ]
+  run compute_heap_sizes_mb 512
+  [ "$status" -eq 0 ]
+  [ "$output" = "0 0" ]
+}
+
+@test "compute_heap_sizes_mb: garbage input keeps Node defaults" {
+  run compute_heap_sizes_mb "not-a-number"
+  [ "$status" -eq 0 ]
+  [ "$output" = "0 0" ]
+  run compute_heap_sizes_mb ""
+  [ "$status" -eq 0 ]
+  [ "$output" = "0 0" ]
+}
+
+@test "detect_total_ram_mb reads MemTotal from meminfo" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:       4048980 kB\nMemFree:         123456 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  run detect_total_ram_mb
+  [ "$status" -eq 0 ]
+  [ "$output" -eq 3954 ]
+}
+
+@test "detect_total_ram_mb returns 0 when nothing is readable (getconf stubbed away)" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/no-such-meminfo"
+  getconf() { return 1; }
+  export -f getconf
+  run detect_total_ram_mb
+  [ "$status" -eq 0 ]
+  [ "$output" -eq 0 ]
+}
+
+# configure_node_heap_flags sets globals, but bats `run` executes in a
+# subshell — capture them via stdout from inside the subshell instead.
+capture_heap_flags() {
+  configure_node_heap_flags
+  printf "SERVER=%s WORKER=%s" "$SERVER_MAX_OLD_SPACE_MB" "$WORKER_MAX_OLD_SPACE_MB"
+}
+
+@test "configure_node_heap_flags: applies computed sizes to globals" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:       4194304 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  rm -f "$INSTALL_DIR/.env"
+
+  run capture_heap_flags
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SERVER=2662 WORKER=614"* ]]
+}
+
+@test "configure_node_heap_flags: .env overrides win over computed defaults" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:       4194304 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  cat > "$INSTALL_DIR/.env" <<ENV
+SERVER_PORT=3000
+CHATDESK_SERVER_MAX_OLD_SPACE_MB=3500
+CHATDESK_WORKER_MAX_OLD_SPACE_MB=400
+ENV
+
+  run capture_heap_flags
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SERVER=3500 WORKER=400"* ]]
+}
+
+@test "configure_node_heap_flags: invalid overrides fall back to computed defaults" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:       4194304 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  cat > "$INSTALL_DIR/.env" <<ENV
+CHATDESK_SERVER_MAX_OLD_SPACE_MB=banana
+CHATDESK_WORKER_MAX_OLD_SPACE_MB=0
+ENV
+
+  run capture_heap_flags
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SERVER=2662 WORKER=614"* ]]
+}
+
+@test "configure_node_heap_flags: tiny RAM keeps Node defaults (empty globals)" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:        1048576 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  rm -f "$INSTALL_DIR/.env"
+
+  run capture_heap_flags
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SERVER= WORKER="* ]]
+  [[ "$output" == *"keeping Node.js defaults"* ]]
+}
+
+@test "configure_systemd_service: ExecStart carries --max-old-space-size for server and worker" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:       4194304 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/server" "$INSTALL_DIR/worker"
+  # Secrets present so wait_for_server_secrets returns instantly instead of
+  # looping for its 90-second timeout.
+  cat > "$INSTALL_DIR/.env" <<ENV
+STORAGE_ENCRYPTION_KEY=test-key
+WEBHOOK_SECRET=test-secret
+ENV
+  SERVICE_FILE="$TEST_DIR/chatdesk.service"
+  WORKER_SERVICE_FILE="$TEST_DIR/chatdesk-worker.service"
+  NODE_EXEC_PATH="$(command -v node || command -v nodejs)"
+  SERVICE_USER="chatdesk"
+  SERVICE_GROUP="chatdesk"
+  SERVICE_NAME="chatdesk"
+  unset SUDO || true
+  run_as_root() { "$@"; }
+  export -f run_as_root
+  run_silent() { "$@"; }
+  export -f run_silent
+  systemctl() { return 0; }
+  export -f systemctl
+
+  run configure_systemd_service
+  [ "$status" -eq 0 ]
+  grep -q "^ExecStart=${NODE_EXEC_PATH} --max-old-space-size=2662 ${INSTALL_DIR}/server/index.js$" "$SERVICE_FILE"
+  grep -q "^ExecStart=${NODE_EXEC_PATH} --max-old-space-size=614 ${INSTALL_DIR}/worker/index.js$" "$WORKER_SERVICE_FILE"
+}

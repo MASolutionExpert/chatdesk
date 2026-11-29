@@ -33,3 +33,16 @@ export function appMemoryCeiling(memory) {
   if (limit > 0) return limit;
   return Number(memory.heapTotal) || 0;
 }
+
+/**
+ * True when the server reports that its heap ceiling is Node's own default
+ * (~half of physical RAM on small machines) instead of an explicit
+ * --max-old-space-size set by the installer. The dashboard appends a short
+ * hint to the gauge sublabel in that case, so an admin reading
+ * "2.1 GB of 4 GB" understands the cap is Node's default and that running
+ * the installer (Update) raises it.
+ */
+export function appMemoryLimitIsDefault(memory) {
+  if (!memory || typeof memory !== "object") return false;
+  return memory.heapLimitSource === "node-default";
+}

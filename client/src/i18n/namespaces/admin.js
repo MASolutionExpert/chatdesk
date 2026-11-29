@@ -71,6 +71,7 @@ export const admin = {
     dashboard: {
       activeSessions: "Active Sessions",
       appMemory: "App Memory",
+      appMemoryDefaultLimit: "Node default",
       banned: "Banned",
       chatBreakdown: "{groups} groups · {channels} channels",
       cpuLoad: "CPU Load",
@@ -676,6 +677,7 @@ export const admin = {
     dashboard: {
       activeSessions: "نشست‌های فعال",
       appMemory: "حافظهٔ برنامه",
+      appMemoryDefaultLimit: "پیش‌فرض نود",
       banned: "مسدودشده",
       chatBreakdown: "{groups} گروه · {channels} کانال",
       cpuLoad: "بار پردازنده",

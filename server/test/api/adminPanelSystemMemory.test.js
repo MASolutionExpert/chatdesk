@@ -43,3 +43,85 @@ describe("GET /api/admin/system — memory metrics", () => {
     expect(pct).toBeLessThan(50);
   });
 });
+
+const BASE_ENV_NODE_OPTIONS = process.env.NODE_OPTIONS;
+
+// The installer (systemd ExecStart) or NODE_OPTIONS must be able to raise the
+// heap above Node's ~half-of-RAM default. The endpoint tells the dashboard
+// which situation is live via memory.heapLimitSource so the gauge can label
+// a Node-default ceiling as such.
+describe("GET /api/admin/system — heapLimitSource", () => {
+  const makeAdminApp = async () => {
+    const admin = {
+      id: "a0000000-0000-4000-8000-000000000001",
+      username: "admin",
+      nickname: "Admin",
+      role: "admin",
+    };
+    const sessionStore = makeSessionStore();
+    sessionStore.createSession(admin.id, "admin-session");
+    const { app } = makeApp({
+      sessionStore,
+      userStore: {
+        findUserById: async (id) => (id === admin.id ? admin : null),
+      },
+      deps: { isUserOwner: (userId) => userId === admin.id },
+    });
+    return app;
+  };
+
+  test("reports node-default when no --max-old-space-size is in effect", async () => {
+    delete process.env.NODE_OPTIONS;
+    const app = await makeAdminApp();
+    const res = await request(app)
+      .get("/api/admin/system")
+      .set("Cookie", "sid=admin-session");
+    expect(res.status).toBe(200);
+    expect(res.body.memory.heapLimitSource).toBe("node-default");
+  });
+
+  test("reports configured when NODE_OPTIONS carries --max-old-space-size", async () => {
+    process.env.NODE_OPTIONS = "--max-old-space-size=3500";
+    const app = await makeAdminApp();
+    const res = await request(app)
+      .get("/api/admin/system")
+      .set("Cookie", "sid=admin-session");
+    expect(res.status).toBe(200);
+    expect(res.body.memory.heapLimitSource).toBe("configured");
+    // The reported ceiling itself stays the real V8 limit of THIS process
+    // (the flag only applies to freshly started processes) — the source flag
+    // is what the dashboard keys on.
+    expect(Number(res.body.memory.heapLimit)).toBeGreaterThan(0);
+  });
+
+  test("reports configured when execArgv carries --max-old-space-size", async () => {
+    delete process.env.NODE_OPTIONS;
+    const originalExecArgv = process.execArgv;
+    Object.defineProperty(process, "execArgv", {
+      value: ["--max-old-space-size=4096"],
+      configurable: true,
+    });
+    try {
+      const app = await makeAdminApp();
+      const res = await request(app)
+        .get("/api/admin/system")
+        .set("Cookie", "sid=admin-session");
+      expect(res.status).toBe(200);
+      expect(res.body.memory.heapLimitSource).toBe("configured");
+    } finally {
+      Object.defineProperty(process, "execArgv", {
+        value: originalExecArgv,
+        configurable: true,
+      });
+    }
+  });
+
+  test("restores NODE_OPTIONS after the suite", () => {
+    if (BASE_ENV_NODE_OPTIONS === undefined) {
+      delete process.env.NODE_OPTIONS;
+    } else {
+      process.env.NODE_OPTIONS = BASE_ENV_NODE_OPTIONS;
+    }
+    expect(true).toBe(true);
+  });
+});

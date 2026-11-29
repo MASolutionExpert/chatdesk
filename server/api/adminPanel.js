@@ -708,6 +708,14 @@ function registerAdminPanelRoutes(app, deps) {
       }
     } catch {}
 
+    // "configured" when an explicit --max-old-space-size is in effect
+    // (systemd ExecStart flag or NODE_OPTIONS), "node-default" when Node is
+    // silently capping its heap at ~half of physical RAM on its own — the
+    // exact situation that reads as "app can only use 2.1 GB of 4 GB".
+    const heapConfigured =
+      process.execArgv.some((a) => String(a).includes("max-old-space-size")) ||
+      /max-old-space-size/.test(String(process.env.NODE_OPTIONS || ""));
+
     res.json({
       uptime: uptimeSec,
       loadAvg,
@@ -716,11 +724,13 @@ function registerAdminPanelRoutes(app, deps) {
         heapUsed:    mem.heapUsed,
         heapTotal:   mem.heapTotal,
         // The REAL ceiling for the app-memory gauge: the V8 heap limit
-        // (heap_size_limit, ~4GB by default or set via --max-old-space-size).
-        // heapTotal is only the heap V8 has allocated so far — GC keeps
-        // usage NEAR it by design, so heapUsed/heapTotal reads 85-95% on a
-        // perfectly healthy process and made the dashboard permanently red.
+        // (heap_size_limit — Node's ~half-of-RAM default unless
+        // --max-old-space-size raises it). heapTotal is only the heap V8 has
+        // allocated so far — GC keeps usage NEAR it by design, so
+        // heapUsed/heapTotal reads 85-95% on a perfectly healthy process and
+        // made the dashboard permanently red.
         heapLimit:   v8.getHeapStatistics().heap_size_limit,
+        heapLimitSource: heapConfigured ? "configured" : "node-default",
         rss:         mem.rss,
         systemTotal: totalMem,
         systemUsed:  usedMem,

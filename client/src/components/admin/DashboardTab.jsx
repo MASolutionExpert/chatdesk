@@ -16,7 +16,7 @@ import {
   Wifi,
 } from "../../icons/lucide.js";
 import { api, cardCls, fmtBytes, fmtUptime } from "./adminShared.js";
-import { appMemoryPct, appMemoryCeiling } from "../../utils/dashboardMetrics.js";
+import { appMemoryPct, appMemoryCeiling, appMemoryLimitIsDefault } from "../../utils/dashboardMetrics.js";
 import { formatCompactCount, formatFullCount } from "../../utils/numerals.js";
 import { SectionHeading } from "./AdminCommon.jsx";
 import Tooltip from "../common/Tooltip.jsx";
@@ -211,6 +211,7 @@ const DashboardTab = forwardRef(function DashboardTab({ stats, onStatsChange }, 
   // process read 85-95% red forever.
   const heapPct = displaySys ? appMemoryPct(displaySys.memory) : 0;
   const heapCeiling = displaySys ? appMemoryCeiling(displaySys.memory) : 0;
+  const heapLimitIsDefault = displaySys ? appMemoryLimitIsDefault(displaySys.memory) : false;
   const load1 = displaySys?.loadAvg?.[0] ?? null;
   const loadPct = displaySys
     ? Math.round(Math.min(100, (load1 / (displaySys.cpuCount || 1)) * 100))
@@ -343,7 +344,9 @@ const DashboardTab = forwardRef(function DashboardTab({ stats, onStatsChange }, 
               pct={heapPct}
               color={gaugeColor(heapPct)}
               label={t("admin.dashboard.appMemory")}
-              sublabel={displaySys ? `${fmtBytes(displaySys.memory.heapUsed)} / ${fmtBytes(heapCeiling)}` : "—"}
+              sublabel={displaySys
+                ? `${fmtBytes(displaySys.memory.heapUsed)} / ${fmtBytes(heapCeiling)}${heapLimitIsDefault ? ` · ${t("admin.dashboard.appMemoryDefaultLimit")}` : ""}`
+                : "—"}
             />
             <SemiCircleGauge
               pct={sysPct}

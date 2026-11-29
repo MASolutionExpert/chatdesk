@@ -2,6 +2,28 @@
 
 All notable changes to ChatDesk are documented in this file.
 
+## 1.9.0-dev.5
+
+### Fixed
+
+- 🧠 **The app can now actually use the server's RAM — no more invisible ~2 GB heap ceiling.**
+  - **Root cause:** Node.js caps its JavaScript heap at ~half of physical RAM when `--max-old-space-size` is absent (a 4 GB server → ~2.1 GB ceiling — exactly the number the dashboard showed). The systemd units ran `ExecStart=node index.js` with no flag, so half the machine's RAM was unreachable for the app no matter how idle the box was, and busy servers die with "JavaScript heap out of memory" while gigabytes are still free.
+  - **Installer fix:** `scripts/install.sh` now detects total RAM (meminfo with a getconf fallback) and writes explicit ceilings into both systemd units: server = 65% of RAM, media worker = 15% (clamped to 256–1024 MB — sharp/libvips allocate OUTSIDE the V8 heap). On a 4 GB server the app's ceiling rises from ~2.1 GB to ~2.66 GB; on 16 GB to ~10.6 GB. Ceilings are not reservations — the heap only grows under real load, leaving headroom for the OS, PostgreSQL and the page cache. Boxes with ≤1 GB keep Node's protective defaults. Admins can override per process via `.env`: `CHATDESK_SERVER_MAX_OLD_SPACE_MB` / `CHATDESK_WORKER_MAX_OLD_SPACE_MB` (Update re-applies them).
+  - **Docker parity:** `docker-entrypoint.sh` computes the same ceilings from the cgroup memory limit (v2 `memory.max`, v1 `limit_in_bytes`, meminfo fallback — inside containers /proc/meminfo shows HOST memory; cgroup values are bytes and are converted) and applies them via `NODE_OPTIONS` to the server plus a per-process option to the supervised worker; a preset `NODE_OPTIONS` opts out entirely.
+  - **Dashboard transparency:** `GET /api/admin/system` now reports `memory.heapLimitSource` (`"configured"` vs `"node-default"`); while a server still runs on Node's default cap, the App Memory gauge sublabel appends "· Node default" / «· پیش‌فرض نود» so the mystery number explains itself until Update is run.
+- +11 installer bats tests (heap math for 4/16/2/1 GB and garbage input, meminfo detection incl. a getconf-stubbed fallback, .env override precedence and invalid-override fallback, tiny-RAM defaults, and an ExecStart byte-check asserting both unit files carry the exact `--max-old-space-size` lines) + 5 docker-entrypoint bats tests (cgroup v2 sizing incl. the bytes→MB conversion, v1-unlimited fallback to meminfo, preset-NODE_OPTIONS opt-out, per-process overrides, tiny-limit defaults) + 4 server tests for `heapLimitSource` + 4 client unit tests. Server 184 files / 1760 tests green on Postgres 16.2; client 1134 passed — only the 5 pre-existing browser-badge flakes, identical on the clean-HEAD baseline; lint clean; vite production build clean.
+
+**خلاصهٔ فارسی:**
+
+### رفع اشکال
+
+- 🧠 **برنامه حالا واقعاً می‌تواند از رم سرور استفاده کند — سقف نامرئی ~۲ گیگابایتی حذف شد.**
+  - **علت ریشه‌ای:** وقتی `--max-old-space-size` تنظیم نشده باشد، Node.js حجم heap جاوااسکریپت را روی ~نصف رم فیزیکی محدود می‌کند (سرور ۴ گیگ → سقف ~۲٫۱ گیگ — دقیقاً همان عددی که داشبورد نشان می‌داد). یونیت‌های systemd سرور را با `ExecStart=node index.js` و بدون هیچ فلگی اجرا می‌کردند، پس نصف رم ماشین برای برنامه دست‌نیافتنی بود و سرورهای پرترافیک هم وقتی هنوز چند گیگ رم آزاد است با «JavaScript heap out of memory» از کار می‌افتند.
+  - **اصلاح نصب‌کننده:** `scripts/install.sh` حالا کل رم را تشخیص می‌دهد (meminfo با fallback به getconf) و سقف‌های صریح را در هر دو یونیت systemd می‌نویسد: سرور = ۶۵٪ رم، ورکر مدیا = ۱۵٪ (بین ۲۵۶ تا ۱۰۲۴ مگابایت — sharp/libvips بیرون از heap حافظه می‌گیرند). روی سرور ۴ گیگ سقف برنامه از ~۲٫۱ به ~۲٫۶۶ گیگ می‌رسد؛ روی ۱۶ گیگ به ~۱۰٫۶ گیگ. این سقف‌ها «رزرو» نیستند — heap فقط زیر بار واقعی رشد می‌کند و فضای کافی برای سیستم‌عامل، PostgreSQL و کش صفحه باقی می‌ماند. ماشین‌های ≤۱ گیگ پیش‌فرض محافظتی Node را نگه می‌دارند. مدیران می‌توانند در `.env` بازنویسی کنند: `CHATDESK_SERVER_MAX_OLD_SPACE_MB` / `CHATDESK_WORKER_MAX_OLD_SPACE_MB` (Update دوباره اعمالشان می‌کند).
+  - **هم‌ترازی Docker:** `docker-entrypoint.sh` همان سقف‌ها را از محدودیت حافظهٔ cgroup محاسبه می‌کند (`memory.max` نسخهٔ ۲، `limit_in_bytes` نسخهٔ ۱، fallback به meminfo — داخل کانتینر meminfo رم «میزبان» را نشان می‌دهد و مقدار cgroup از بایت به مگابایت تبدیل می‌شود) و از طریق `NODE_OPTIONS` به سرور و گزینهٔ جداگانه به ورکر تحت نظارت اعمال می‌کند؛ `NODE_OPTIONS` از پیش تنظیم‌شده کل این سازوکار را غیرفعال می‌کند.
+  - **شفافیت داشبورد:** `GET /api/admin/system` حالا `memory.heapLimitSource` را گزارش می‌کند (`"configured"` یا `"node-default"`)؛ وقتی سرور هنوز روی سقف پیش‌فرض Node است، زیرنویس گیج «حافظهٔ برنامه» «· پیش‌فرض نود» اضافه می‌کند تا آن عدد عجیب تا اجرای Update خودش را توضیح دهد.
+- +۱۱ تست bats نصب‌کننده (ریاضی heap برای ۴/۱۶/۲/۱ گیگ و ورودی نامعتبر، تشخیص meminfo شامل fallback بدون getconf، تقدم بازنویسی .env و بازگشت از بازنویسی نامعتبر، پیش‌فرض‌های رم کوچک، و بررسی بایتی ExecStart برای هر دو یونیت) + ۵ تست bats ورکر داکر (اندازه‌گیری cgroup v2 شامل تبدیل بایت→مگابایت، fallback مقدار نامحدود v1 به meminfo، انصراف با NODE_OPTIONS، بازنویسی هر پروسه، پیش‌فرض‌های محدودیت کوچک) + ۴ تست سرور برای `heapLimitSource` + ۴ تست واحد کلاینت. سرور ۱۸۴ فایل / ۱۷۶۰ تست سبز روی Postgres 16.2؛ کلاینت ۱۱۳۴ سبز — تنها ۵ شکست مرورگریِ از قبل موجود که روی baseline تمیز دقیقاً یکسان‌اند؛ لینت پاک؛ بیلد پروداکشن vite پاک.
+
 ## 1.9.0-dev.4
 
 ### Fixed
