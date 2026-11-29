@@ -158,6 +158,8 @@ function registerAdminPanelRoutes(app, deps) {
     // maintenance
     adminClearAllMessages,
     adminResetDatabase,
+    adminCleanupPreview,
+    adminCleanupExecute,
     dbConfig,
     postgresMaintenance,
     projectRootDir,
@@ -2318,6 +2320,68 @@ function registerAdminPanelRoutes(app, deps) {
     } catch (err) {
       log(session, "db.clear_messages", { targetType: "system", status: "error", details: "maintenance command failed" });
       res.status(500).json({ error: "Failed to clear messages." });
+    }
+  });
+
+  app.post("/api/admin/maintenance/cleanup/preview", async (req, res) => {
+    const session = requireAdmin(req, res);
+    if (!session) return;
+    // Purging message history follows the ChatDesk deletion policy: owner-only.
+    if (!(await actorIsOwner(session))) {
+      return res.status(403).json({ error: "Owner access required" });
+    }
+    try {
+      const preview = await resolveMaybePromise(
+        adminCleanupPreview({
+          scope: req.body?.scope,
+          from: req.body?.from,
+          to: req.body?.to,
+        }),
+      );
+      if (!preview) {
+        return res.status(400).json({ error: "Invalid scope or date range." });
+      }
+      res.json({ ok: true, preview });
+    } catch (err) {
+      log(session, "db.cleanup_preview", { targetType: "system", status: "error", details: "cleanup preview failed" });
+      res.status(500).json({ error: "Cleanup preview failed." });
+    }
+  });
+
+  // Retention cleanup — purge messages/tickets (with their files) inside a
+  // time range. Owner-only; requires the confirmation phrase.
+  app.post("/api/admin/maintenance/cleanup", async (req, res) => {
+    const session = requireAdmin(req, res);
+    if (!session) return;
+    if (!(await actorIsOwner(session))) {
+      return res.status(403).json({ error: "Owner access required" });
+    }
+    if (req.body?.confirm !== "purge history") {
+      return res.status(400).json({ error: "Confirmation phrase required." });
+    }
+    try {
+      const summary = await resolveMaybePromise(
+        adminCleanupExecute({
+          scope: req.body?.scope,
+          from: req.body?.from,
+          to: req.body?.to,
+        }),
+      );
+      if (!summary) {
+        return res.status(400).json({ error: "Invalid scope or date range." });
+      }
+      const { storedNames, ...counts } = summary;
+      if (Array.isArray(storedNames) && storedNames.length > 0) removeStoredFileNames(storedNames);
+      log(session, "db.cleanup", {
+        targetType: "system",
+        details: `${counts.deletedMessages} messages, ${counts.deletedChats} chats, ${counts.deletedTickets} tickets, ${counts.deletedFileRows} file rows`,
+      });
+      // Notify all connected clients so chat windows refresh their lists.
+      broadcastAll({ type: "chat_list_changed" });
+      res.json({ ok: true, summary: counts, filesRemovedFromDisk: Array.isArray(storedNames) ? storedNames.length : 0 });
+    } catch (err) {
+      log(session, "db.cleanup", { targetType: "system", status: "error", details: "cleanup command failed" });
+      res.status(500).json({ error: "Cleanup failed." });
     }
   });
 

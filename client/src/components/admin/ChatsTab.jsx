@@ -10,6 +10,7 @@ import VerifiedBadge from "../common/VerifiedBadge.jsx";
 import ChannelBadge from "../common/ChannelBadge.jsx";
 import Tooltip from "../common/Tooltip.jsx";
 import { hasPersian } from "../../utils/fontUtils.js";
+import { formatCompactCount, formatFullCount } from "../../utils/numerals.js";
 import { useOverlayBack } from "../../hooks/chat/useOverlayBack.js";
 import { useI18n } from "../../i18n/index.js";
 
@@ -17,7 +18,7 @@ const ChatsTab = forwardRef(function ChatsTab({ active = true, onMutated, onStat
   // Deletion policy: only the instance owner may delete chats/tickets —
   // admins and operators see no delete entry (the server enforces this too).
   const canDeleteChats = String(currentUser?.role || "").toLowerCase() === "owner";
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [chats, setChats]             = useState([]);
   const [total, setTotal]             = useState(0);
   const [page, setPage]               = useState(1);
@@ -384,8 +385,8 @@ const ChatsTab = forwardRef(function ChatsTab({ active = true, onMutated, onStat
                             : t("admin.chats.filters.channelDirect")}
                         </span>
                       )}
-                      <span className="flex items-center gap-1"><Users size={11} className="text-slate-400" />{c.member_count}</span>
-                      <span className="flex items-center gap-1"><MessageCircleMore size={11} className="text-slate-400" />{c.message_count}</span>
+                      <span className="flex items-center gap-1"><Users size={11} className="text-slate-400" />{formatCompactCount(c.member_count, { lang })}</span>
+                      <span className="flex items-center gap-1 tabular-nums" title={formatFullCount(c.message_count)}><MessageCircleMore size={11} className="text-slate-400" />{formatCompactCount(c.message_count, { lang })}</span>
                       <span className="text-slate-400 dark:text-slate-500">{fmtDate(c.created_at)}</span>
                     </div>
                   </div>
@@ -480,10 +481,10 @@ const ChatsTab = forwardRef(function ChatsTab({ active = true, onMutated, onStat
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-xs text-slate-600 dark:text-slate-300">
-                        <span className="flex items-center gap-1"><Users size={11} className="text-slate-400" />{c.member_count}</span>
+                        <span className="flex items-center gap-1"><Users size={11} className="text-slate-400" />{formatCompactCount(c.member_count, { lang })}</span>
                       </td>
                       <td className="px-4 py-2.5 text-xs text-slate-600 dark:text-slate-300">
-                        <span className="flex items-center gap-1"><MessageCircleMore size={11} className="text-slate-400" />{c.message_count}</span>
+                        <span className="flex items-center gap-1 tabular-nums" title={formatFullCount(c.message_count)}><MessageCircleMore size={11} className="text-slate-400" />{formatCompactCount(c.message_count, { lang })}</span>
                       </td>
                       <td className="px-4 py-2.5 text-[11px] text-slate-400 dark:text-slate-500">{fmtDate(c.created_at)}</td>
                       <td className="px-4 py-2.5">

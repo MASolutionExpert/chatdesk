@@ -4842,6 +4842,283 @@ export async function adminResetDatabase() {
   });
 }
 
+// ─── Admin Retention Cleanup (time-range history purge) ───────────────────────
+//
+// Grows-safe maintenance: as chats/threads reach millions of messages the
+// operator needs to purge old history — messages, tickets, or both — TOGETHER
+// WITH their uploaded files, for a time range (last 3/6/12 months or a custom
+// from–to window). Two phases keep it safe:
+//
+//   - adminCleanupPreview: COUNT/SUM only, deletes nothing.
+//   - adminCleanupExecute: one transaction; after it commits the caller
+//     removes the collected disk files (same pattern as clear-messages).
+//
+// Scope semantics:
+//   - "messages": every message created in the range, in ANY chat, plus its
+//     files/reads/hides. Chats and memberships stay.
+//   - "tickets": the whole SUPPORT domain (`chats.channel = 'support'`)
+//     created in the range — chat rows, ticket rows, membership rows and all
+//     their messages/files regardless of message age.
+//   - "both": the union (a support chat created in the range is fully deleted;
+//     remaining chats lose only the messages created inside the range).
+//
+// created_at columns are TEXT in "YYYY-MM-DD HH:MM:SS.ms+00" form, so
+// lexicographic comparison with date-only bounds is chronologically exact:
+// the lower bound `from` is inclusive, the upper bound is the EXCLUSIVE day
+// after `to`.
+
+const CLEANUP_SCOPES = new Set(["messages", "tickets", "both"]);
+const CLEANUP_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+// Keyset batch for collecting file names — millions of rows never enter
+// memory in one SELECT.
+const CLEANUP_FILE_BATCH = 20_000;
+
+// Validates { from, to } (both date-only "YYYY-MM-DD") and returns the
+// half-open range bounds, or null when invalid (bad shape / from > to).
+export function normalizeCleanupRange({ from, to } = {}) {
+  const fromStr = String(from || "").trim();
+  const toStr = String(to || "").trim();
+  if (!CLEANUP_DATE_RE.test(fromStr) || !CLEANUP_DATE_RE.test(toStr)) return null;
+  if (fromStr > toStr) return null;
+  const toExclusive = new Date(`${toStr}T00:00:00.000Z`);
+  toExclusive.setUTCDate(toExclusive.getUTCDate() + 1);
+  const pad = (n) => String(n).padStart(2, "0");
+  const toBound = `${toExclusive.getUTCFullYear()}-${pad(toExclusive.getUTCMonth() + 1)}-${pad(toExclusive.getUTCDate())}`;
+  return { fromBound: fromStr, toBound };
+}
+
+// Message filter — three modes:
+//   "range"        → messages created inside the window (messages scope)
+//   "supportChats" → ALL messages of support chats created in the window
+//                     (tickets scope: the ticket domain is deleted whole, the
+//                     window applies to the CHAT's creation, not the message)
+//   "union"        → either of the above (both scope)
+function cleanupMessageFilter(qb, fromBound, toBound, { mode }) {
+  // The caller's builder always aliases chat_messages as "cm" (bare table in
+  // the message stats query, "cm" explicitly in the file joins) so the
+  // created_at reference is never ambiguous against chat_message_files.
+  return qb.where((builder) => {
+    if (mode !== "supportChats") {
+      builder
+        .where("cm.created_at", ">=", fromBound)
+        .andWhere("cm.created_at", "<", toBound);
+    }
+    if (mode !== "range") {
+      builder.orWhereIn("cm.chat_id", (inner) => {
+        inner
+          .select("id")
+          .from("chats")
+          .where({ type: "dm", channel: "support" })
+          .whereNotNull("department_id")
+          .andWhere("created_at", ">=", fromBound)
+          .andWhere("created_at", "<", toBound);
+      });
+    }
+  });
+}
+
+// Keyset-collect the stored_names of files attached to the messages matched
+// by `messageFilter` (a knex builder over chat_messages aliased "cm").
+async function collectCleanupFileNames(trx, messageFilter) {
+  const storedNames = [];
+  let lastId = 0;
+  for (;;) {
+    const rows = await trx("chat_message_files as cmf")
+      .join("chat_messages as cm", "cm.id", "cmf.message_id")
+      .select("cmf.id", "cmf.stored_name")
+      .where("cmf.id", ">", lastId)
+      .andWhere(messageFilter)
+      .orderBy("cmf.id", "asc")
+      .limit(CLEANUP_FILE_BATCH);
+    const list = rows || [];
+    if (!list.length) break;
+    for (const row of list) {
+      const name = String(row?.stored_name || "").trim();
+      if (name) storedNames.push(name);
+    }
+    lastId = Number(list[list.length - 1].id);
+    if (list.length < CLEANUP_FILE_BATCH) break;
+  }
+  return storedNames;
+}
+
+function cleanupFileStatsQuery(trx, messageFilter) {
+  return trx("chat_message_files as cmf")
+    .join("chat_messages as cm", "cm.id", "cmf.message_id")
+    .where(messageFilter)
+    .count({ files: "cmf.id" })
+    .sum({ bytes: "cmf.size_bytes" })
+    .first();
+}
+
+function toCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export async function adminCleanupPreview({ scope, from, to } = {}) {
+  if (!CLEANUP_SCOPES.has(scope)) return null;
+  const range = normalizeCleanupRange({ from, to });
+  if (!range) return null;
+  const { fromBound, toBound } = range;
+  const filterMode = scope === "messages" ? "range" : scope === "tickets" ? "supportChats" : "union";
+
+  const messageFilter = (qb) =>
+    cleanupMessageFilter(qb, fromBound, toBound, { mode: filterMode });
+
+  const msgStats = await dbKnex("chat_messages as cm")
+    .where(messageFilter)
+    .count({ messages: "cm.id" })
+    .first();
+  const fileStats = await cleanupFileStatsQuery(dbKnex, messageFilter);
+
+  let chats = 0;
+  let tickets = 0;
+  if (scope !== "messages") {
+    const chatStats = await dbKnex("chats")
+      .where({ type: "dm", channel: "support" })
+      .whereNotNull("department_id")
+      .andWhere("created_at", ">=", fromBound)
+      .andWhere("created_at", "<", toBound)
+      .count({ chats: "id" })
+      .first();
+    chats = toCount(chatStats?.chats);
+    tickets = chats; // 1:1 ticket per support chat (migration 045)
+  }
+
+  return {
+    scope,
+    from: fromBound,
+    to: toBound,
+    messages: toCount(msgStats?.messages),
+    files: toCount(fileStats?.files),
+    bytes: toCount(fileStats?.bytes),
+    chats,
+    tickets,
+  };
+}
+
+export async function adminCleanupExecute({ scope, from, to } = {}) {
+  if (!CLEANUP_SCOPES.has(scope)) return null;
+  const range = normalizeCleanupRange({ from, to });
+  if (!range) return null;
+  const { fromBound, toBound } = range;
+
+  const purgeTickets = scope !== "messages";
+  const purgeMessages = scope !== "tickets";
+
+  return dbKnex.transaction(async (trx) => {
+    const supportChatIdsSub = (inner) => {
+      inner
+        .select("id")
+        .from("chats")
+        .where({ type: "dm", channel: "support" })
+        .whereNotNull("department_id")
+        .andWhere("created_at", ">=", fromBound)
+        .andWhere("created_at", "<", toBound);
+      return inner;
+    };
+    // Subquery over the messages of the ticket-domain chats (used for child
+    // rows keyed by message_id).
+    const supportMessageIdsSub = (inner) => {
+      inner
+        .select("id")
+        .from("chat_messages")
+        .whereIn("chat_id", supportChatIdsSub);
+      return inner;
+    };
+    // Subquery over the messages created inside the range.
+    const inRangeMessageIdsSub = (inner) => {
+      inner
+        .select("id")
+        .from("chat_messages")
+        .where("created_at", ">=", fromBound)
+        .andWhere("created_at", "<", toBound);
+      return inner;
+    };
+
+    const storedNames = [];
+    let deletedChats = 0;
+    let deletedTickets = 0;
+    let ticketMessagesDeleted = 0;
+    let rangeMessagesDeleted = 0;
+
+    // ── Ticket domain: delete whole support chats created in the range ─────
+    if (purgeTickets) {
+      storedNames.push(
+        ...(await collectCleanupFileNames(
+          trx,
+          (cm) => cm.whereIn("cm.chat_id", supportChatIdsSub),
+        )),
+      );
+
+      await trx("chat_message_reads").whereIn("message_id", supportMessageIdsSub).del();
+      await trx("hidden_chat_messages").whereIn("message_id", supportMessageIdsSub).del();
+      await trx("chat_message_files").whereIn("message_id", supportMessageIdsSub).del();
+      ticketMessagesDeleted = toCount(
+        await trx("chat_messages").whereIn("chat_id", supportChatIdsSub).del(),
+      );
+      await trx("chat_members").whereIn("chat_id", supportChatIdsSub).del();
+      await trx("hidden_chats").whereIn("chat_id", supportChatIdsSub).del();
+      await trx("chat_mutes").whereIn("chat_id", supportChatIdsSub).del();
+      await trx("chat_left_members").whereIn("chat_id", supportChatIdsSub).del();
+      await trx("group_removed_members").whereIn("chat_id", supportChatIdsSub).del();
+      await trx("remote_channel_queue")
+        .whereIn("source_id", (inner) => {
+          inner
+            .select("id")
+            .from("remote_channel_sources")
+            .whereIn("chat_id", supportChatIdsSub);
+        })
+        .del();
+      await trx("remote_channel_sources").whereIn("chat_id", supportChatIdsSub).del();
+      deletedTickets = toCount(await trx("tickets").whereIn("chat_id", supportChatIdsSub).del());
+      deletedChats = toCount(
+        await trx("chats")
+          .where({ type: "dm", channel: "support" })
+          .whereNotNull("department_id")
+          .andWhere("created_at", ">=", fromBound)
+          .andWhere("created_at", "<", toBound)
+          .del(),
+      );
+    }
+
+    // ── Messages: delete range-created messages in the remaining chats ─────
+    if (purgeMessages) {
+      storedNames.push(
+        ...(await collectCleanupFileNames(
+          trx,
+          (cm) =>
+            cm
+              .where("cm.created_at", ">=", fromBound)
+              .andWhere("cm.created_at", "<", toBound),
+        )),
+      );
+
+      await trx("chat_message_reads").whereIn("message_id", inRangeMessageIdsSub).del();
+      await trx("hidden_chat_messages").whereIn("message_id", inRangeMessageIdsSub).del();
+      await trx("chat_message_files").whereIn("message_id", inRangeMessageIdsSub).del();
+      rangeMessagesDeleted = toCount(
+        await trx("chat_messages")
+          .where("created_at", ">=", fromBound)
+          .andWhere("created_at", "<", toBound)
+          .del(),
+      );
+    }
+
+    return {
+      scope,
+      from: fromBound,
+      to: toBound,
+      deletedMessages: ticketMessagesDeleted + rangeMessagesDeleted,
+      deletedChats,
+      deletedTickets,
+      deletedFileRows: storedNames.length,
+      storedNames,
+    };
+  });
+}
+
 // ─── App Settings ─────────────────────────────────────────────────────────────
 
 export function dbGetAllSettings() {

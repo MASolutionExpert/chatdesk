@@ -2,6 +2,32 @@
 
 All notable changes to ChatDesk are documented in this file.
 
+## 1.9.0-dev.3
+
+### Added
+
+- 📊 **Scale-proof numbers + retention cleanup — built for millions of messages/threads/files.**
+  - **Numbers** — a new `formatCompactCount`/`formatFullCount` util (`client/src/utils/numerals.js`) is the display mechanism for every stat surface: exact locale number below 100,000, then compact ("123k", "1.2M", "2.1B"; Persian swaps the scale word: "1.2 میلیون") with the exact value one hover/tap away via `title`, and `tabular-nums`/`min-w-0` guards so a growing count can never spill out of its card. Applied to the admin dashboard stat cards, the department-report TotalCards, the admin chats table (member/message counts), the admin pagination footer ("of {total}"), the sidebar discover member counts, chat search/files modal result totals and the chat profile member count. (The chat-side unread badge keeps its own existing 1k-threshold formatter — different use case, unchanged behavior.)
+  - **Retention cleanup (Admin panel → Actions → Database Maintenance → "History cleanup", owner-only)** — purge old history together with its uploaded files:
+    - Scopes: **Messages only** (every message created in the range, in any chat — chats and members stay), **Tickets only** (support conversations created in the range removed WHOLE — chat + ticket rows + memberships + all their messages/files regardless of message age), **Messages + tickets** (union).
+    - Time ranges: last 3 months / last 6 months / last year / custom from–to dates.
+    - Two-phase safety: **Preview** (counts only — messages, files, total file size, support chats/tickets) must run first; the Purge button unlocks only on a non-empty preview and goes through the typed confirmation ("purge history"), the same gate as the other danger actions.
+    - Server: `adminCleanupPreview`/`adminCleanupExecute` in db.js run inside ONE transaction using pure subquery DELETEs (no giant id lists, keyset-batched file-name collection at 20k rows per SELECT so millions of rows never load at once), then the collector removes the now-unreferenced files from disk, `chat_list_changed` is broadcast so open clients refresh, and an audit-log entry records the deleted counts. Date windows are half-open on the ISO text `created_at` columns (inclusive `from`, exclusive day after `to`) with strict scope/date validation; non-owners get 403, missing/malformed input gets 400. A post-cleanup hint points at the existing Vacuum action to return freed disk space.
+- +7 server tests on a real Postgres database (preview counts per scope, narrow windows, whole-chat ticket deletion with rows outside the range surviving, messages-scope keeping chats, union purge, owner-only 403, confirm-phrase and date/scope validation) and +9 client tests (7 numeral-scaling units, 2 browser tests for the cleanup modal's preview gate and typed-confirmation flow). Server 181 files / 1731 tests green on Postgres 16.2; client 1125 passed — the only 5 failures remain the pre-existing browser-badge flakes, byte-identical on a clean-HEAD stash baseline; lint clean; vite production build clean.
+
+**خلاصهٔ فارسی:**
+
+### افزوده شدن
+
+- 📊 **اعداد مقیاس‌پذیر + پاکسازی تاریخچه — آماده برای میلیون‌ها پیام/گفتگو/فایل.**
+  - **اعداد** — ابزار جدید `formatCompactCount`/`formatFullCount` (`client/src/utils/numerals.js`) سازوکار نمایش همهٔ سطح‌های آماری است: تا ۱۰۰٬۰۰۰ عدد کامل، بعد فشرده («۱۲۳k»، «1.2M»، «2.1B»؛ در فارسی واژهٔ مقیاس فارسی: «1.2 میلیون») و عدد دقیق همیشه با یک هاور/لمس از طریق `title` در دسترس است؛ همراه با نگهبان‌های `tabular-nums` و `min-w-0` تا رشد شمارنده‌ها هرگز از کادر بیرون نزند. اعمال‌شده روی کارت‌های آماری داشبورد ادمین، کارت‌های گزارش بخش، جدول گفتگوهای پنل ادمین (شمارندهٔ اعضا/پیام‌ها)، فوتر صفحه‌بندی پنل، شمارندهٔ اعضای کاوش در سایدبار، مجموع نتایج مودال‌های جستجو/فایل‌های چت و شمارندهٔ اعضای نمایهٔ چت. (بَج پیام خوانده‌نشدهٔ چت از فرمت‌کنندهٔ قبلی خودش با آستانهٔ ۱ هزار استفاده می‌کند — کاربرد متفاوت، رفتار بدون تغییر.)
+  - **پاکسازی تاریخچه (پنل مدیریت ← عملیات ← نگهداری پایگاه داده ← «پاکسازی تاریخچه»، فقط owner)** — حذف تاریخچهٔ قدیمی همراه با فایل‌های بارگذاری‌شده:
+    - محدوده‌ها: **فقط پیام‌ها** (هر پیام ساخته‌شده در بازه در همهٔ گفتگوها — گفتگوها و اعضا می‌مانند)، **فقط تیکت‌ها** (گفتگوهای پشتیبانی ساخته‌شده در بازه به‌طور کامل حذف می‌شوند — چت + ردیف تیکت + عضویت‌ها + تمام پیام‌ها و فایل‌هایشان صرف‌نظر از تاریخ پیام)، **پیام‌ها + تیکت‌ها** (اجتماع دو مورد).
+    - بازه‌های زمانی: ۳ ماه گذشته / ۶ ماه گذشته / یک سال گذشته / بازهٔ دلخواه از تاریخ تا تاریخ.
+    - ایمنی دومرحله‌ای: ابتدا **پیش‌نمایش** (فقط شمارش — پیام‌ها، فایل‌ها، حجم کل، چت‌ها/تیکت‌های پشتیبانی)؛ دکمهٔ پاکسازی فقط با پیش‌نمایش غیرخالی فعال می‌شود و از تأیید تایپی («purge history») مثل بقیهٔ اقدامات خطرناک می‌گذرد.
+    - سرور: `adminCleanupPreview`/`adminCleanupExecute` در db.js داخل یک تراکنش با DELETEهای کاملاً زیرپرسشی اجرا می‌شوند (بدون لیست‌های عظیم id؛ جمع‌آوری نام فایل‌ها با صفحه‌بندی keyset هر ۲۰ هزار ردیف تا میلیون‌ها ردیف یک‌جا در حافظه نیایند)؛ پس از commit، فایل‌های بی‌مرجع از دیسک حذف می‌شوند، رویداد `chat_list_changed` برای تازه‌سازی کلاینت‌های باز پخش می‌شود و یک رکورد در لاگ حسابرسی ثبت می‌شود. پنجرهٔ تاریخ روی ستون‌های متنی ISO نیمه‌باز است (از تاریخ شامل، تا تاریخ غیرشامل) با اعتبارسنجی سخت‌گیرانهٔ محدوده/تاریخ؛ غیر-owner خطای 403 و ورودی نامعتبر 400 می‌گیرد. پس از پاکسازی، راهنمای اجرای «بهینه‌سازی» (Vacuum) برای بازگرداندن فضای دیسک نمایش داده می‌شود.
+- +۷ تست سرور روی پایگاه دادهٔ واقعی PostgreSQL و +۹ تست کلاینت (۷ تست واحد فرمت اعداد، ۲ تست مرورگری برای گیت پیش‌نمایش و تأیید تایپی مودال پاکسازی). سرور ۱۸۱ فایل / ۱۷۳۱ تست سبز روی Postgres 16.2؛ کلاینت ۱۱۲۵ سبز — تنها ۵ شکست، همان خطاهای مرورگریِ از قبل موجود که روی baseline تمیز دقیقاً یکسان‌اند؛ لینت پاک؛ بیلد پروداکشن vite پاک.
+
 ## 1.9.0-dev.2
 
 ### Fixed

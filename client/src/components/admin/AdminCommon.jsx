@@ -12,6 +12,7 @@ import {
 } from "../../icons/lucide.js";
 import { labelCls, PAGE_SIZE_OPTIONS, PAGE_LOCK_THRESHOLD, inputSmCls, searchIconCls } from "./adminShared.js";
 import { hasPersian } from "../../utils/fontUtils.js";
+import { formatCompactCount, formatFullCount } from "../../utils/numerals.js";
 import Tooltip from "../common/Tooltip.jsx";
 import { useOverlayBack } from "../../hooks/chat/useOverlayBack.js";
 import { useI18n } from "../../i18n/index.js";
@@ -185,7 +186,7 @@ export function Pagination({
   onPageSizeChange,
   busy = false,
 }) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const safeTotal    = Math.max(0, Number(total) || 0);
   const safePageSize = Math.max(1, Number(pageSize) || 1);
   const pageCount    = Math.max(1, Math.ceil(safeTotal / safePageSize));
@@ -210,7 +211,13 @@ export function Pagination({
   return (
     <div className="flex items-center justify-between gap-2 px-1 pt-1">
       <p className="text-[11px] text-slate-400 dark:text-slate-500">
-        <span className="font-semibold text-slate-600 dark:text-slate-300">{first}–{last}</span> {t("admin.common.rangeOf", { total: safeTotal })}
+        <span className="font-semibold text-slate-600 dark:text-slate-300">{first}–{last}</span>{" "}
+        <span
+          className="tabular-nums"
+          title={formatFullCount(safeTotal)}
+        >
+          {t("admin.common.rangeOf", { total: formatCompactCount(safeTotal, { lang }) })}
+        </span>
       </p>
       <div className="flex items-center gap-1.5">
         <Tooltip label={t("admin.common.prevPage")}>

@@ -200,6 +200,8 @@ import {
   restoreDatabase,
   adminClearAllMessages,
   adminResetDatabase,
+  adminCleanupPreview,
+  adminCleanupExecute,
   dbGetAllSettings,
   dbSetSetting,
   dbDeleteSetting,
@@ -1244,6 +1246,8 @@ const apiDeps = {
   restoreDatabase,
   adminClearAllMessages,
   adminResetDatabase,
+  adminCleanupPreview,
+  adminCleanupExecute,
   // Settings
   loadSettings,
   getSetting,

@@ -23,6 +23,7 @@ import {
 } from "./adminShared.js";
 import { useI18n } from "../../i18n/index.js";
 import { hasPersian } from "../../utils/fontUtils.js";
+import { formatCompactCount, formatFullCount } from "../../utils/numerals.js";
 
 /**
  * DepartmentReportView — the dedicated per-department performance page the
@@ -310,19 +311,28 @@ const DepartmentReportView = function DepartmentReportView({ departmentId, onBac
 };
 
 function TotalCard({ icon, label, value, tone = "slate" }) {
+  const { lang } = useI18n();
   const toneCls =
     tone === "emerald"
       ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
       : tone === "amber"
         ? "bg-amber-50 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300"
         : "bg-slate-50 text-slate-700 dark:bg-slate-800/60 dark:text-slate-300";
+  // Numeric values get the scale-proof compact form ("1.2M") with the exact
+  // count in the title attribute; string values ("—", seconds) pass through.
+  const isNumeric = typeof value === "number" && Number.isFinite(value);
   return (
-    <div className={"rounded-2xl px-3 py-2.5 " + toneCls}>
+    <div className={"min-w-0 rounded-2xl px-3 py-2.5 " + toneCls}>
       <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wide opacity-80">
         {icon}
         <span className="truncate">{label}</span>
       </div>
-      <p className="mt-1.5 text-lg font-bold leading-none">{value}</p>
+      <p
+        className="mt-1.5 min-w-0 truncate text-lg font-bold leading-none tabular-nums"
+        title={isNumeric ? formatFullCount(value) : undefined}
+      >
+        {isNumeric ? formatCompactCount(value, { lang }) : value}
+      </p>
     </div>
   );
 }

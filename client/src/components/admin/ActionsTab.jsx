@@ -5,6 +5,7 @@ import {
   AlertCircle,
   Brush,
   Check,
+  History,
   HardDriveDownload,
   HardDriveUpload,
   LoaderCircle,
@@ -17,6 +18,7 @@ import {
 import { api } from "./adminShared.js";
 import { TypedConfirmModal, SectionHeading } from "./AdminCommon.jsx";
 import ConfirmModal from "../modals/ConfirmModal.jsx";
+import AdminCleanupModal from "./AdminCleanupModal.jsx";
 import { useI18n } from "../../i18n/index.js";
 
 // ─── Status badge — shown on the right side of an action row ────────────────
@@ -175,6 +177,7 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
   const [serviceAction, setServiceAction] = useState(null);
   const [danger, setDanger] = useState(null);
   const [vacuumConfirmOpen, setVacuumConfirmOpen] = useState(false);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
   const fileRef = useRef(null);
 
   useEffect(
@@ -387,6 +390,17 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
             onClick={() => setVacuumConfirmOpen(true)}
             status={rowStatus.vacuum}
           />
+          {isOwner && (
+            <ActionRow
+              icon={History}
+              iconAnim="icon-anim-wiggle"
+              label={t("admin.actions.cleanup")}
+              description={t("admin.actions.cleanupDesc")}
+              onClick={() => setCleanupOpen(true)}
+              status={rowStatus.cleanup}
+              danger
+            />
+          )}
         </div>
       </div>
 
@@ -458,6 +472,11 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
           )}
         </div>
       </div>
+
+      <AdminCleanupModal
+        open={cleanupOpen}
+        onClose={() => setCleanupOpen(false)}
+      />
 
       <ConfirmModal
         open={vacuumConfirmOpen}
