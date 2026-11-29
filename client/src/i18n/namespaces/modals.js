@@ -184,6 +184,13 @@ export const modals = {
       loadError: "Could not load departments.",
       startError: "Unable to start the conversation.",
       start: "Start conversation",
+      // SupportPickerPage (the full-page picker shown after signup).
+      welcome: "Welcome, {name}!",
+      pickerSubtitle: "Which department can help you today?",
+      messageLabelTo: "Your message to {dept}",
+      noDepartmentsPage:
+        "No departments are available yet. You can start one later from the chat screen via {support}.",
+      skipLater: "I'll do this later",
     },
     whatsNew: {
       title: "What's New",
@@ -436,6 +443,13 @@ export const modals = {
       loadError: "دریافت بخش‌ها ممکن نشد.",
       startError: "شروع گفتگو ممکن نشد.",
       start: "شروع گفتگو",
+      // صفحهٔ انتخاب بخش (بعد از ثبت‌نام).
+      welcome: "خوش آمدید، {name}!",
+      pickerSubtitle: "امروز کدام بخش می‌تواند به شما کمک کند؟",
+      messageLabelTo: "پیام شما به {dept}",
+      noDepartmentsPage:
+        "هنوز بخشی موجود نیست. بعداً می‌توانید از صفحهٔ گفتگو با «{support}» شروع کنید.",
+      skipLater: "بعداً انجام می‌دهم",
     },
     whatsNew: {
       title: "تازه‌ها",

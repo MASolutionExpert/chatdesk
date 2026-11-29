@@ -2,6 +2,20 @@
 
 All notable changes to ChatDesk are documented in this file.
 
+## 1.9.0-dev.2
+
+### Fixed
+
+- 🌐 **The post-signup department picker page (`/departments`, SupportPickerPage) was entirely hard-coded English while the rest of the app is bilingual (fa/en).** New users who had just created an account were greeted with "Welcome…", "Which department can help you today?", "Start conversation", "I'll do this later", plus loading/error/empty states — all untranslated. The page now uses the same tiny i18n core (`useI18n`) as every other screen, sharing the existing `modals.support` dictionary (already used by the Contact-support dialog for the identical flow) so both entry points stay word-for-word consistent. New page-specific keys were added to both the English and Persian dictionaries with identical key shapes: `welcome` ("Welcome, {name}!" / "خوش آمدید، {name}!"), `pickerSubtitle` ("Which department can help you today?" / "امروز کدام بخش می‌تواند به شما کمک کند؟"), `messageLabelTo` ("Your message to {dept}" / "پیام شما به {dept}"), `noDepartmentsPage` (empty state that quotes the translated "Contact support" title) and `skipLater` ("I'll do this later" / "بعداً انجام می‌دهم"). Loading, load-error, submit-error, placeholder and "Start conversation" reuse the existing shared keys. Dynamic headings (welcome name, department name in the message label, empty-state sentence) carry `dir="auto"` so Persian names/departments render correctly inside the LTR layout. No server change, no data change, no route change — the identical flow in the Contact-support modal is untouched.
+- +3 client browser tests (`test/components/pages/SupportPickerPage.i18n.test.jsx`): full English render path, full Persian render path (heading, subtitle, department buttons, per-department message label, placeholder, submit/skip actions) and the translated Persian empty state. Client: 1116 passed — the only 5 failures remain the pre-existing browser-badge flakes, byte-identical on a clean-HEAD stash baseline; lint clean; vite production build clean.
+
+**خلاصهٔ فارسی:**
+
+### رفع اشکال
+
+- 🌐 **صفحهٔ انتخاب بخش بعد از ثبت‌نام (`/departments`، SupportPickerPage) کاملاً انگلیسیِ هاردکد بود در حالی که بقیهٔ برنامه دوزبانه است (fa/en).** کاربر تازه‌وارد با «Welcome…»، «Which department can help you today?»، «Start conversation»، «I'll do this later» و حالت‌های بارگذاری/خطا/خالیِ انگلیسی روبه‌رو می‌شد. این صفحه حالا از همان هستهٔ i18n (`useI18n`) بقیهٔ صفحه‌ها استفاده می‌کند و دیکشنری مشترک و از قبل موجودِ `modals.support` را به اشتراک می‌گذارد — همان دیکشنری که گفتگوی «تماس با پشتیبانی» برای همین جریان به کار می‌برد — تا هر دو مسیر کلمه‌به‌کلمه یکسان بمانند. کلیدهای اختصاصی صفحه به هر دو دیکشنری انگلیسی و فارسی با شکل کلیدهای یکسان اضافه شدند: `welcome` («خوش آمدید، {name}!»)، `pickerSubtitle` («امروز کدام بخش می‌تواند به شما کمک کند؟»)، `messageLabelTo` («پیام شما به {dept}»)، `noDepartmentsPage` (حالت خالی با ارجاع به عنوانِ ترجمه‌شدهٔ «تماس با پشتیبانی») و `skipLater` («بعداً انجام می‌دهم»). متن‌های بارگذاری، خطای دریافت، خطای ارسال، placeholder و «شروع گفتگو» از کلیدهای مشترک موجود استفاده می‌کنند. عنوان‌های پویا (نام کاربر، نام بخش در برچسب پیام و جملهٔ حالت خالی) با `dir="auto"` رندر می‌شوند تا نام‌ها و بخش‌های فارسی در چیدمان LTR درست نمایش داده شوند. بدون تغییر سرور، بدون تغییر داده و بدون تغییر مسیر — همان جریان در گفتگوی «تماس با پشتیبانی» دست‌نخورده است.
+- +۳ تست مرورگری کلاینت (`test/components/pages/SupportPickerPage.i18n.test.jsx`): مسیر کامل انگلیسی، مسیر کامل فارسی (سرصفحه، زیرنویس، دکمه‌های بخش، برچسب پیام اختصاصیِ بخش، placeholder، دکمه‌های ارسال/بعداً) و حالت خالیِ ترجمه‌شدهٔ فارسی. کلاینت: ۱۱۱۶ سبز — تنها ۵ شکست باقی‌مانده همان خطاهای مرورگریِ از قبل موجود است که روی baseline تمیز دقیقاً یکسان‌اند؛ لینت پاک؛ بیلد پروداکشن vite پاک.
+
 ## 1.9.0-dev.1
 
 ### Changed
