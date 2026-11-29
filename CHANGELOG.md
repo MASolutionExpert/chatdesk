@@ -2,6 +2,30 @@
 
 All notable changes to ChatDesk are documented in this file.
 
+## 1.9.0
+
+Stable release — the complete 1.9.0 line (`1.9.0-dev.1` … `1.9.0-dev.5`) promoted after field testing. This section summarizes the series; the per-release sections below carry the full details.
+
+### Highlights
+
+- 🔐 **National-ID (کد ملی) accounts** — regular users register and log in with their 10-digit national ID; Persian (۰-۹) and Arabic-Indic (٠-٩) digits normalize to ASCII on both register and login; the first account on a fresh install (owner) and owner-minted operator accounts keep free-form identifiers. No schema migration; existing chats/tickets/searches untouched.
+- 🗜️ **Media compression finally works on iOS/Safari PWA** — Safari never encodes WebP (silently produces PNG), which made the old transparency guard return original bytes for every PNG source — every iPhone screenshot uploaded at full size. The compressor now probes real WebP support once, measures transparency on real pixels (opaque screenshots compress to JPEG q0.82 like everywhere else), protects animated formats by content (APNG / animated-WebP), applies EXIF orientation and strips EXIF from stored bytes. A server-side sharp-based safety net re-encodes oversized chat images (optional dependency; `IMAGE_COMPRESS` / `IMAGE_COMPRESS_MIN_BYTES` knobs).
+- 🔒 **Fully self-hosted runtime** — no `stun.l.google.com` default (STUN comes from `TURN_STUN_URL` or the `TURN_URL` host); "Check for updates" runs server-side behind an owner-only endpoint (no browser→GitHub calls, no IP leak); fonts bundled woff2 — no CDNs, no analytics, no external icons.
+- 🧠 **The app can now use the server's RAM** — Node caps its JS heap at ~half of physical RAM without `--max-old-space-size` (4 GB server → the dashboard's 2.10 GB). The installer writes explicit ceilings into both systemd units (server 65% / media worker 15% of RAM, clamped 256–1024 MB; ≤1 GB keeps Node's protective defaults; `.env` overrides `CHATDESK_SERVER_MAX_OLD_SPACE_MB` / `CHATDESK_WORKER_MAX_OLD_SPACE_MB` win). Docker parity via cgroup-aware `NODE_OPTIONS`. The dashboard reports `memory.heapLimitSource` and appends "· Node default" / «· پیش‌فرض نود» to the App Memory gauge while a stale install still runs on the invisible cap.
+- 📊 **Scale-proof numbers + retention cleanup** — compact `123k` / `1.2M` formatting on every stat surface with the exact value one hover away and `tabular-nums` guards so counts never spill; owner-only History cleanup purges messages/tickets (with their files) for a chosen time range in one transaction, then garbage-collects unreferenced files from disk.
+- 🌐 **Bilingual department picker** — the post-signup department selection page is fully localized (EN/FA) through the shared i18n core, word-for-word identical to the Contact-support dialog.
+
+**خلاصهٔ فارسی:**
+
+### نکات برجستهٔ نسخهٔ پایدار
+
+- 🔐 **حساب‌ها با کد ملی** — کاربران عادی با کد ملی ۱۰ رقمی ثبت‌نام و ورود می‌کنند؛ ارقام فارسی (۰-۹) و عربی (٠-٩) هنگام ثبت‌نام و ورود خودکار به ASCII نرمال می‌شوند؛ اولین حساب روی نصب تازه (owner) و حساب‌های اپراتورِ ساختهٔ owner شناسهٔ آزاد نگه می‌دارند. بدون مهاجرت دیتابیس؛ چت‌ها/تیکت‌ها/جست‌وجوهای موجود دست‌نخورده‌اند.
+- 🗜️ **فشرده‌سازی مدیا بالاخره در iOS/سافاری PWA کار می‌کند** — سافاری هرگز WebP انکود نمی‌کند (بی‌سروصدا PNG تحویل می‌دهد) و گارد شفافیت قدیمی بایت‌های اصلی هر منبع PNG را دست‌نخورده برمی‌گرداند — یعنی هر اسکرین‌شات آیفون با حجم کامل آپلود می‌شد. فشرده‌ساز حالا پشتیبانی واقعی WebP را یک‌بار می‌آزماید، شفافیت را روی پیکسل‌های واقعی می‌سنجد (اسکرین‌شات مات مثل بقیهٔ مرورگرها به JPEG با کیفیت ۰٫۸۲ فشرده می‌شود)، فرمت‌های متحرک را بر اساس محتوا محافظت می‌کند (APNG / WebP متحرک)، جهت EXIF را اعمال و EXIF را از بایت‌های ذخیره‌شده حذف می‌کند. تور ایمنی سمت سرور با sharp تصاویر چتِ بیش‌ازحد بزرگ را دوباره کدگذاری می‌کند (وابستگی اختیاری؛ کلیدهای `IMAGE_COMPRESS` / `IMAGE_COMPRESS_MIN_BYTES`).
+- 🔒 **اجرای کاملاً self-hosted** — دیگر هیچ پیش‌فرض `stun.l.google.com` وجود ندارد (STUN از `TURN_STUN_URL` یا میزبان `TURN_URL`)؛ «بررسی به‌روزرسانی» سمت سرور و پشت نقطهٔ پایانی فقط‌متعلق‌به-owner اجرا می‌شود (بدون تماس مرورگر→گیت‌هاب، بدون لو رفتن IP)؛ فونت‌ها woff2 باندل‌شده — بدون CDN، بدون آنالیتیکس، بدون آیکون بیرونی.
+- 🧠 **برنامه حالا می‌تواند از رم سرور استفاده کند** — بدون `--max-old-space-size` حجم heap جاوااسکریپت Node روی ~نصف رم فیزیکی محدود می‌شود (سرور ۴ گیگ → همان ۲٫۱۰ گیگ داشبورد). نصب‌کننده سقف‌های صریح را در هر دو یونیت systemd می‌نویسد (سرور ۶۵٪ / ورکر مدیا ۱۵٪ رم، بین ۲۵۶ تا ۱۰۲۴ مگابایت؛ ≤۱ گیگ پیش‌فرض محافظتی Node را نگه می‌دارد؛ بازنویسی‌های `.env` یعنی `CHATDESK_SERVER_MAX_OLD_SPACE_MB` / `CHATDESK_WORKER_MAX_OLD_SPACE_MB` مقدم‌اند). هم‌ترازی داکر با `NODE_OPTIONS` مبتنی بر cgroup. داشبورد `memory.heapLimitSource` را گزارش می‌کند و تا وقتی نصب قدیمی روی سقف نامرئی است «· پیش‌فرض نود» را به زیرنویس گیج «حافظهٔ برنامه» می‌افزاید.
+- 📊 **اعداد مقیاس‌پذیر + پاک‌سازی تاریخچه** — قالب فشردهٔ «۱۲۳k» / «۱٫۲M» روی همهٔ سطوح آماری با مقدار دقیق یک هاور فاصله دارد و گاردهای `tabular-nums` تا شمارنده‌ها هرگز از کادر بیرون نزنند؛ پاک‌سازی تاریخچهٔ فقط‌متعلق‌به-owner، پیام/تیکت (با فایل‌هایشان) را برای بازهٔ زمانی انتخابی در یک تراکنش حذف و سپس فایل‌های بدون ارجاع را از دیسک جمع می‌کند.
+- 🌐 **صفحهٔ انتخاب دپارتمان دوزبانه** — صفحهٔ انتخاب دپارتمان پس از ثبت‌نام از طریق هستهٔ مشترک i18n کاملاً بومی‌سازی شده (EN/FA)، کلمه‌به‌کلمه یکسان با گفت‌وگوی «تماس با پشتیبانی».
+
 ## 1.9.0-dev.5
 
 ### Fixed
