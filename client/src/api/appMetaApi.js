@@ -1,9 +1,4 @@
 import { apiFetch } from "./chatApi.js";
-import {
-  compareVersions,
-  fetchLatestGitHubTag,
-  normalizeVersion,
-} from "../utils/versioning.js";
 
 export const fetchAppInfo = () => apiFetch("/api/app/info");
 
@@ -11,24 +6,19 @@ export const fetchAppInfo = () => apiFetch("/api/app/info");
 // session, so a failed call simply means "this user never sees what's new".
 export const fetchWhatsNew = () => apiFetch("/api/app/whats-new");
 
-export const checkAppVersion = async (appInfo = null) => {
-  const owner = String(appInfo?.repository?.owner || "").trim();
-  const repo = String(appInfo?.repository?.repo || "").trim();
-  const currentVersion = normalizeVersion(appInfo?.version || "");
-  const latestTag = await fetchLatestGitHubTag({
-    owner,
-    repo,
-    // Only offer updates from the channel this install runs on
-    // ("dev" prereleases vs "stable" releases).
-    channel: appInfo?.channel,
-  });
-  const comparison = compareVersions(latestTag.normalizedTag, currentVersion);
-
+// The update check runs entirely on the server (GET /api/app/update-check,
+// owner-only): the browser never talks to api.github.com, so the running app
+// keeps zero third-party dependencies and the instance IP stays private.
+export const checkAppVersion = async () => {
+  const payload = await apiFetch("/api/app/update-check");
   return {
-    currentVersion,
-    latestVersion: latestTag.normalizedTag,
-    latestTag: latestTag.rawTag,
-    status: comparison > 0 ? "update-available" : "up-to-date",
-    repository: appInfo?.repository || null,
+    currentVersion: String(payload?.currentVersion || "").trim(),
+    latestVersion: String(payload?.latestVersion || "").trim(),
+    latestTag: String(payload?.latestTag || "").trim(),
+    status:
+      payload?.status === "update-available"
+        ? "update-available"
+        : "up-to-date",
+    repository: payload?.repository || null,
   };
 };

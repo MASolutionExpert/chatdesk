@@ -21,8 +21,10 @@ WebRTC establishes an encrypted direct peer-to-peer connection between two parti
 Add the following environment variables to your `.env` file:
 
 ```txt
-# WebRTC STUN server URL (default: Google public STUN)
-TURN_STUN_URL="stun:stun.l.google.com:19302"
+# WebRTC STUN server URL — no third-party default. The installer writes the
+# self-hosted coturn address here; when TURN_URL is set but this is not, a
+# stun: entry for the same host is derived automatically.
+TURN_STUN_URL="stun:your-domain.com:3478"
 
 # Optional TURN server settings
 TURN_URL="turn:your-turn-server.example.com:3478"
@@ -55,7 +57,7 @@ Calls can be turned off per server via environment variables (or the admin panel
 
 ### When is a TURN server required?
 
-- **Local / Direct Network:** For most home networks and standard connections, the default STUN server (`stun:stun.l.google.com:19302`) is sufficient.
+- **Local / Direct Network:** For most home networks and standard connections, a STUN server on your own domain (written automatically by the installer when coturn is configured, or via `TURN_URL`/`TURN_STUN_URL`) is sufficient. ChatDesk ships NO third-party STUN fallback — the running app never contacts external services.
 - **Mobile Networks / Restrictive Corporate Firewalls:** If participants are on mobile carrier connections with symmetric NAT or behind corporate firewalls, WebRTC peer-to-peer negotiation may fail without a TURN relay server (such as [Coturn](https://github.com/coturn/coturn)).
 
 ## Setting Up Coturn

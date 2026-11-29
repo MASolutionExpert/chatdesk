@@ -55,13 +55,34 @@ export function createCallManager(deps) {
     }
   }
 
-  const TURN_STUN_URL = env.TURN_STUN_URL || "stun:stun.l.google.com:19302";
+  // Self-hosting rule: the running app must never depend on an external
+  // online service, so there is NO hardcoded third-party STUN fallback
+  // anymore (the old stun.l.google.com default silently sent every call
+  // setup to Google). STUN comes from TURN_STUN_URL — the installer writes
+  // the self-hosted coturn server there — or is derived from the configured
+  // TURN URL's own host. An install with neither simply uses host/mDNS
+  // candidates (same-LAN calls keep working).
+  function deriveStunFromTurnUrl(turnUrl) {
+    const match = /^(?:turns?)(?::\/\/|:)([^/?#]+)/i.exec(String(turnUrl || "").trim());
+    if (!match) return "";
+    let host = match[1];
+    // Strip credentials (turn:user:pass@host:port).
+    const at = host.lastIndexOf("@");
+    if (at !== -1) host = host.slice(at + 1);
+    host = host.replace(/:\d+$/, "");
+    return host ? `stun:${host}` : "";
+  }
+
+  const TURN_STUN_URL = env.TURN_STUN_URL || deriveStunFromTurnUrl(env.TURN_URL);
   const TURN_URL = env.TURN_URL || "";
   const TURN_USERNAME = env.TURN_USERNAME || "";
   const TURN_CREDENTIAL = env.TURN_CREDENTIAL || "";
 
   function getIceServers() {
-    const servers = [{ urls: TURN_STUN_URL }];
+    const servers = [];
+    if (TURN_STUN_URL) {
+      servers.push({ urls: TURN_STUN_URL });
+    }
     if (TURN_URL) {
       servers.push({
         urls: TURN_URL,

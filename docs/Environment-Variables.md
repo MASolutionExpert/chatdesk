@@ -43,6 +43,8 @@ nano .env
 | `FILE_UPLOAD_MAX_TOTAL_SIZE_MB` | `integer` | `75` | Per-message total upload size cap (MB). (`FILE_UPLOAD_MAX_TOTAL_SIZE` is supported as a legacy fallback in bytes.) |
 | `FILE_UPLOAD_MAX_FILES` | `integer` | `10` | Max uploaded files in one message. |
 | `FILE_UPLOAD_TRANSCODE_VIDEOS` | `boolean` | `true` | Convert uploaded videos to H.264/AAC MP4 and keep only the converted file. Requires `ffmpeg`. |
+| `IMAGE_COMPRESS` | `boolean` | `true` | Server-side compression safety net for local chat-media images (the browser already compresses before upload). Re-encodes still-large images (≤2560px, quality 82) with sharp; skips documents and transparent/animated formats keep alpha via WebP. `sharp` is an optional dependency — without it uploads stay byte-identical. |
+| `IMAGE_COMPRESS_MIN_BYTES` | `integer` | `262144` | Only images larger than this many bytes are considered by the server-side compressor. |
 | `STORAGE_DRIVER` | `string` | `local` | Pluggable storage driver (`local` for local disk, `remote` for remote object storage). See [Object Storage](./Object-Storage.md). |
 | `STORAGE_ENDPOINT` | `string` | `""` | S3-compatible service URL (AWS S3, Cloudflare R2, MinIO, ArvanCloud, Wasabi, etc.). |
 | `STORAGE_BUCKET` | `string` | `""` | Storage bucket name. |
@@ -108,7 +110,7 @@ nano .env
 | `CALL` | `boolean` | `true` | Enable or disable calls entirely. When off, the API rejects call starts and call buttons render disabled. |
 | `CALL_VIDEO` | `boolean` | `true` | Enable or disable video calls only. |
 | `CALL_MAX_DURATION` | `integer` | `0` | Automatically end connected calls after this many minutes (1–1440). `0` disables the limit. |
-| `TURN_STUN_URL` | `string` | `stun:stun.l.google.com:19302` | STUN server URL for WebRTC peer-to-peer connection discovery. |
+| `TURN_STUN_URL` | `string` | `""` (derived from `TURN_URL`) | STUN server URL for WebRTC peer-to-peer connection discovery. No third-party default: when unset, a `stun:` entry for the same host as `TURN_URL` is derived (the installer writes the self-hosted coturn address here); with neither set, only host/mDNS candidates are used. |
 | `TURN_URL` | `string` | `""` | Optional TURN relay server URL for environments behind symmetric NATs or restrictive firewalls. |
 | `TURN_USERNAME` | `string` | `""` | TURN authentication username. |
 | `TURN_CREDENTIAL` | `string` | `""` | TURN authentication password/credential. |

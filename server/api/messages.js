@@ -11,6 +11,11 @@ import { resolveWebhookCallbackUrl } from "../lib/webhookUrl.js";
 import { markEncryptedFileRecord } from "../lib/storageEncryption.js";
 import { resolveThumbUrl } from "../lib/thumbUrl.js";
 import { readEnvBool } from "../settings/env.js";
+import {
+  compressStoredImageFile,
+  isServerImageCompressEnabled,
+  serverImageCompressMinBytes,
+} from "../lib/imageCompress.js";
 
 function registerMessageRoutes(app, deps) {
   const {
@@ -1655,6 +1660,45 @@ function registerMessageRoutes(app, deps) {
               }
             }),
           );
+        }
+
+        // ── Server-side image compression (safety net) ──────────────────
+        // The browser already re-encodes chat images before upload, but that
+        // path is best-effort (old cached PWA bundles, decoders that fail on
+        // exotic formats). Local chat-media images that still arrive large
+        // are re-encoded here — sharp is optional; when it is unavailable
+        // this loop is a no-op and uploads stay byte-identical. Documents
+        // and presigned (remote-storage) files are never touched.
+        if (typeof isServerImageCompressEnabled === "function" && isServerImageCompressEnabled()) {
+          const imageMinBytes = serverImageCompressMinBytes();
+          for (const file of normalizedLocalFiles) {
+            if (file.kind !== "media") continue;
+            const mime = String(file.mimeType || "").toLowerCase();
+            if (!mime.startsWith("image/")) continue;
+            if (Number(file.sizeBytes || 0) < imageMinBytes) continue;
+            try {
+              const compressed = await compressStoredImageFile({
+                fs,
+                path,
+                uploadRootDir,
+                storedName: file.storedName,
+                mimeType: mime,
+                minBytes: imageMinBytes,
+              });
+              if (!compressed) continue;
+              debugLog("api:messages/upload:image-compressed", {
+                storedName: file.storedName,
+                newSize: compressed.sizeBytes,
+              });
+              file.storedName = compressed.storedName;
+              file.mimeType = compressed.mimeType;
+              file.sizeBytes = compressed.sizeBytes;
+              file.widthPx = compressed.widthPx;
+              file.heightPx = compressed.heightPx;
+            } catch {
+              // Compression must never fail an upload.
+            }
+          }
         }
 
           normalizedFiles.forEach((file) => {
