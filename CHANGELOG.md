@@ -2,6 +2,32 @@
 
 All notable changes to ChatDesk are documented in this file.
 
+## 1.9.0-dev.1
+
+### Changed
+
+- 🪪 **National-ID (کد ملی) accounts for regular users — the account identifier is now the 10-digit national ID number.** ChatDesk is an organizational messenger & helpdesk: a self-chosen username is forgettable, a national ID is stable and always remembered. Regular users now REGISTER and LOG IN with their national ID, all their chats/tickets are anchored to that number, and admins/operators find any user's chats and tickets by typing the number into the existing search fields (user search and the admin lists already match `users.username`).
+  - **Registration form** — field order unchanged (display name → identifier → password → confirm): the second field is now "کد ملی / National ID" with a 10-digit numeric pattern, numeric mobile keyboard (`inputMode=numeric`), a live `x/10` counter, and Persian (۰-۹) / Arabic-Indic (٠-٩) digits normalize to ASCII while typing.
+  - **Login form** — the identifier field is labeled "کد ملی یا شناسه کاربری / National ID or user ID" (regular users type their NID; owner-minted operator IDs keep working); Persian digits normalize before the request.
+  - **Server rule (`/api/register`)** — every registration AFTER the first account MUST be a 10-digit national ID (400 otherwise); all-same-digit numbers (0000000000/1111111111) rejected. Exceptions keep free-form IDs: the FIRST account on a fresh install (the system owner) and owner-minted operator accounts via the admin panel. A valid NID bypasses the free-form username length/charset rules (the NID format is stricter, and `USERNAME_MAX_CHARS` may be configured below 10). The server normalizes Persian digits too (defense in depth) and both `/api/register` and `/api/login` accept them. Uniqueness of the NID is enforced by the existing username-unique + group-username checks (409).
+  - **Auth page tagline** — "به دسته بپیوندید / Join the flock" replaced with "پیام‌رسان سازمانی / Organizational Messenger" (the user-facing identity of the product).
+  - No schema migration and no data change: the NID simply lives in the existing `users.username` column, so existing users, sessions, chats, tickets and searches keep working untouched. Owner/operator flows (admin panel account creation, operator IDs) are unchanged.
+
+**Verification:** server 180 files / 1724 tests green on real Postgres 16.2 (6 new tests: regular-user NID creation, free-form rejection, all-same-digit rejection, 9/11-digit rejection, Persian-digit normalization for register and login); client 1113 passed — the only 5 failures are the pre-existing browser-badge flakes, byte-identical on a clean-HEAD stash baseline; client vite production build clean.
+
+**خلاصهٔ فارسی:**
+
+### تغییرات
+
+- 🪪 **حساب کاربریِ کاربران معمولی با کد ملی — شناسهٔ حساب حالا عدد کد ملی ۱۰ رقمی است.** نام نمایشی فراموش‌شدنی است اما کد ملی ثابت است؛ کاربران معمولی ثبت‌نام و ورود را با کد ملی انجام می‌دهند، همهٔ چت‌ها/تیکت‌هایشان به همین عدد متصل است و ادمین/اپراتور با تایپ همان عدد در فیلدهای جستجوی موجود به چت‌ها و تیکت‌های آن کاربر می‌رسند (جستجو از قبل روی `users.username` تطبیق می‌کند).
+  - **فرم ثبت‌نام** — ترتیب فیلدها همان است (نام نمایشی → شناسه → گذرواژه → تأیید): فیلد دوم حالا «کد ملی» است با الگوی عددی ۱۰ رقمی، کیبورد عددی موبایل، شمارندهٔ زنده و نرمال‌سازی خودکار ارقام فارسی (۰-۹) و عربی (٠-٩) به ASCII.
+  - **فرم ورود** — برچسب فیلد «کد ملی یا شناسه کاربری» است (کاربر معمولی کد ملی می‌زند؛ شناسه‌های اپراتوری که owner ساخته سر جایشان هستند)؛ ارقام فارسی قبل از ارسال نرمال می‌شوند.
+  - **قاعدهٔ سرور (`/api/register`)** — هر ثبت‌نام بعد از حساب اول باید کد ملی ۱۰ رقمی باشد (خطای 400)؛ ارقام تکراری (۰۰۰۰…/۱۱۱۱…) رد می‌شوند. استثناها با شناسهٔ آزاد می‌مانند: اولین حساب روی نصب تازه (owner) و حساب‌های اپراتوری که owner از پنل می‌سازد. کد ملی معتبر از قواعد طول/کاراکتر نام کاربری عبور می‌کند (سخت‌گیرانه‌تر از هر دو است و ممکن است `USERNAME_MAX_CHARS` زیر ۱۰ تنظیم شده باشد). سرور هم ارقام فارسی را نرمال می‌کند. یکتایی کد ملی با همان چک‌های یکتایی username/گروه تضمین می‌شود (409).
+  - **شعار صفحهٔ ورود** — «به دسته بپیوندید» با «پیام‌رسان سازمانی» جایگزین شد.
+  - بدون مایگریشن و بدون تغییر داده: کد ملی در همان ستون `users.username` ذخیره می‌شود؛ کاربران، نشست‌ها، چت‌ها، تیکت‌ها و جستجوهای موجود دست‌نخورده کار می‌کنند. جریان owner/اپراتور تغییری نکرده.
+
+**راستی‌آزمایی:** سرور ۱۸۰ فایل / ۱۷۲۴ تست سبز روی Postgres واقعی ۱۶٫۲ (۶ تست جدید)؛ کلاینت ۱۱۱۳ سبز — تنها ۵ شکست، همان خطاهای مرورگریِ از قبل موجود که روی baseline تمیز دقیقاً یکسان‌اند؛ بیلد پروداکشن vite پاک.
+
 ## 1.8.0-dev.9
 
 ### Fixed

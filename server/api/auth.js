@@ -1,6 +1,25 @@
 import { userEvents } from "../lib/workers/autoAddWorker.js";
 
 function registerAuthRoutes(app, deps) {
+  // ── National-ID registration rule (1.8.0) ─────────────────────────────────
+  // ChatDesk is an organizational messenger & helpdesk: every REGULAR user
+  // registers and logs in with their 10-digit national ID (کد ملی) as the
+  // account identifier — a national ID is stable and memorable, unlike a
+  // self-chosen username, and admins/operators find a user's chats and
+  // tickets by typing this number into the search fields (search already
+  // matches users.username). Stored users therefore save the numeric NID in
+  // place of a free-form ID. Exceptions keep free-form IDs:
+  //   • the FIRST account on a fresh install (the system owner), and
+  //   • operator accounts minted by the owner through the admin panel.
+  const NATIONAL_ID_REGEX = /^[0-9]{10}$/;
+  const isAllSameDigits = (value) => /^([0-9])\1{9}$/.test(value);
+  // Persian (۰-۹) and Arabic-Indic (٠-٩) digits normalize to ASCII so users
+  // typing on a Persian keyboard still land on the same account.
+  const normalizeDigits = (value) =>
+    String(value || "")
+      .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+      .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+
   const {
     USER_COLORS,
     USERNAME_REGEX,
@@ -68,27 +87,51 @@ function registerAuthRoutes(app, deps) {
         .json({ error: "Nickname and avatar URL must be strings." });
     }
 
-    const trimmed = username.trim().toLowerCase();
+    const trimmed = normalizeDigits(username.trim().toLowerCase());
     const usernameMax = getSetting("USERNAME_MAX_CHARS");
     const nicknameMax = getSetting("NICKNAME_MAX_CHARS");
 
-    if (trimmed.length < 3) {
-      return res
-        .status(400)
-        .json({ error: "Username must be at least 3 characters." });
+    // The first-account check must happen BEFORE the username-format rules:
+    // the owner keeps free-form IDs while every later registration is a
+    // regular user bound to the national-ID rule.
+    let firstUser = false;
+    if (typeof hasAnyUser === "function") {
+      const rawAny = hasAnyUser();
+      firstUser = !(rawAny && typeof rawAny.then === "function" ? await rawAny : rawAny);
     }
-    if (usernameMax && trimmed.length > usernameMax) {
+
+    const isNationalId =
+      NATIONAL_ID_REGEX.test(trimmed) && !isAllSameDigits(trimmed);
+
+    if (!isNationalId && !firstUser) {
       return res.status(400).json({
-        error: `Username must be at most ${usernameMax} characters.`,
+        error:
+          "Regular user accounts must be created with a 10-digit national ID number (کد ملی).",
       });
     }
 
-    if (!USERNAME_REGEX.test(trimmed)) {
-      return res.status(400).json({
-        error:
-          "Username can only include english letters, numbers, dot (.), and underscore (_).",
-      });
+    if (!isNationalId) {
+      if (trimmed.length < 3) {
+        return res
+          .status(400)
+          .json({ error: "Username must be at least 3 characters." });
+      }
+      if (usernameMax && trimmed.length > usernameMax) {
+        return res.status(400).json({
+          error: `Username must be at most ${usernameMax} characters.`,
+        });
+      }
+
+      if (!USERNAME_REGEX.test(trimmed)) {
+        return res.status(400).json({
+          error:
+            "Username can only include english letters, numbers, dot (.), and underscore (_).",
+        });
+      }
     }
+    // A valid national ID bypasses the free-form username length/charset
+    // rules above — the NID format is stricter than both, and USERNAME_MAX
+    // may legitimately be configured below 10 digits.
     if (nickname && String(nickname).trim().length > (nicknameMax || 0)) {
       return res.status(400).json({
         error: `Nickname must be at most ${nicknameMax} characters.`,
@@ -116,16 +159,6 @@ function registerAuthRoutes(app, deps) {
 
     const assignedColor = setUserColor();
     const passwordHash = bcrypt.hashSync(password, 10);
-
-    // First-setup rule: the VERY FIRST user account created on a fresh
-    // installation becomes the system owner (role 'owner') — the permanent,
-    // protected owner of the whole system. Every later registration is a
-    // normal user.
-    let firstUser = false;
-    if (typeof hasAnyUser === "function") {
-      const rawAny = hasAnyUser();
-      firstUser = !(rawAny && typeof rawAny.then === "function" ? await rawAny : rawAny);
-    }
 
     const rawId = createUser(
       trimmed,
@@ -175,7 +208,7 @@ function registerAuthRoutes(app, deps) {
         .json({ error: "Username and password must be strings." });
     }
 
-    const trimmed = username.trim().toLowerCase();
+    const trimmed = normalizeDigits(username.trim().toLowerCase());
     const rawUser = findUserByUsername(trimmed);
     const user = rawUser && typeof rawUser.then === "function" ? await rawUser : rawUser;
 

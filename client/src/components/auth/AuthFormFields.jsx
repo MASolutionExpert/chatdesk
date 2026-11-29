@@ -2,6 +2,10 @@ import { useState } from "react";
 import { Eye, EyeOff, LoaderCircle } from "../../icons/lucide.js";
 import { hasPersian } from "../../utils/fontUtils.js";
 import { USERNAME_INPUT_PATTERN, useNameLimits } from "../../utils/nameLimits.js";
+import {
+  NATIONAL_ID_PATTERN,
+  normalizePersianDigits,
+} from "../../utils/digits.js";
 import { useI18n } from "../../i18n/index.js";
 
 export default function AuthFormFields({
@@ -72,20 +76,29 @@ export default function AuthFormFields({
 
       <label className="block">
         <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 sm:text-sm">
-          {t("modals.auth.username")}
+          {/* Login: regular users type their national ID, operators/owner
+              their minted ID. Signup: the account identifier IS the
+              10-digit national ID (کد ملی) — stable and memorable. */}
+          {isLogin ? t("modals.auth.username") : t("modals.auth.nationalId")}
         </span>
         <div className="relative mt-1 sm:mt-2">
           <input
             name="username"
             type="text"
             required
-            pattern={USERNAME_INPUT_PATTERN}
-            title={t("modals.auth.usernameHint")}
+            pattern={isLogin ? USERNAME_INPUT_PATTERN : NATIONAL_ID_PATTERN}
+            title={isLogin ? t("modals.auth.usernameHint") : t("modals.auth.nationalIdHint")}
             autoCapitalize="none"
-            placeholder="chatdesk.sage"
-            maxLength={USERNAME_MAX}
+            inputMode={isLogin ? "text" : "numeric"}
+            autoComplete={isLogin ? "username" : "off"}
+            placeholder={isLogin ? "chatdesk.sage" : "1234567890"}
+            maxLength={isLogin ? USERNAME_MAX : 10}
             onInput={(event) => {
-              const value = String(event.currentTarget.value || "");
+              // Persian/Arabic-Indic digits normalize to ASCII live so the
+              // counter and the submitted value are always canonical.
+              const raw = String(event.currentTarget.value || "");
+              const value = isLogin ? raw : normalizePersianDigits(raw);
+              if (value !== raw) event.currentTarget.value = value;
               setUsernameLength(value.length);
               setUsernameHasPersian(hasPersian(value));
             }}
@@ -104,7 +117,7 @@ export default function AuthFormFields({
             <span
               className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-slate-400 dark:text-slate-500 sm:text-[11px]"
             >
-              {usernameLength}/{USERNAME_MAX}
+              {usernameLength}/10
             </span>
           ) : null}
         </div>

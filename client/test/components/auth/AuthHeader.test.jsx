@@ -18,7 +18,7 @@ describe("AuthHeader", () => {
       await expect.element(page.getByText("Welcome")).toBeInTheDocument();
     });
 
-    test('shows "Create account" label and "Join the flock" heading when isLogin is false', async () => {
+    test('shows "Create account" label and "Organizational Messenger" heading when isLogin is false', async () => {
       render(
         <AuthHeader
           isLogin={false}
@@ -31,7 +31,7 @@ describe("AuthHeader", () => {
         .element(page.getByText("Create account"))
         .toBeInTheDocument();
       await expect
-        .element(page.getByText("Join the flock"))
+        .element(page.getByText("Organizational Messenger"))
         .toBeInTheDocument();
     });
   });

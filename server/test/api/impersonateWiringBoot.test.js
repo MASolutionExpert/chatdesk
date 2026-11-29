@@ -126,7 +126,7 @@ describe("impersonation production wiring (real server boot)", () => {
     const regB = await fetch(`${BASE}/api/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: "wiringplain", password: "pw-plain-123", nickname: "Plain" }),
+      body: JSON.stringify({ username: "1000000002", password: "pw-plain-123", nickname: "Plain" }),
     });
     expect(regB.status).toBe(200);
     const plainUserId = (await regB.json()).id;

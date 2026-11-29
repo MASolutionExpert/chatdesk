@@ -12,6 +12,7 @@ import {
   getCachedBranding,
 } from './utils/branding.js'
 import { setNameLimits } from './utils/nameLimits.js'
+import { normalizePersianDigits, isValidNationalId } from './utils/digits.js'
 import { setChatPageConfig } from './settings/chatPageConfig.js'
 import InstallBar from './components/pwa/InstallBar.jsx'
 import InstallGuideModal from './components/pwa/InstallGuideModal.jsx'
@@ -940,7 +941,9 @@ export default function App() {
     const form = event.currentTarget
     const formData = new FormData(form)
     const payload = {
-      username: formData.get('username')?.toString() || '',
+      // Persian keyboard digits normalize to ASCII so users typing ۱۲۳…
+      // reach the same account as 123….
+      username: normalizePersianDigits(formData.get('username')?.toString() || '').trim(),
       password: formData.get('password')?.toString() || '',
     }
 
@@ -1010,9 +1013,19 @@ export default function App() {
     }
 
     const payload = {
-      username: formData.get('username')?.toString() || '',
+      // Persian keyboard digits normalize to ASCII; a national ID must be
+      // exactly 10 digits (all-same numbers are rejected). The server
+      // enforces the same rule — this check just gives a translated,
+      // immediate error instead of a round trip.
+      username: normalizePersianDigits(formData.get('username')?.toString() || '').trim(),
       nickname: formData.get('nickname')?.toString() || '',
       password,
+    }
+
+    if (!isValidNationalId(payload.username)) {
+      setAuthStatus(translateKey('auth.errors.nationalIdInvalid'))
+      setAuthLoading(false)
+      return
     }
 
     try {
