@@ -16,6 +16,7 @@ import { registerBrandingRoutes } from "./branding.js";
 import { registerDepartmentRoutes } from "./departments.js";
 import { registerAdminRemoteChannelRoutes } from "./adminRemoteChannel.js";
 import { registerRemoteUploadRoutes } from "./uploadsRemote.js";
+import { registerTicketAiRoutes } from "./ticketAi.js";
 
 function registerApiRoutes(app, deps) {
   registerHealthRoutes(app, deps);
@@ -34,6 +35,7 @@ function registerApiRoutes(app, deps) {
   registerAdminPanelRoutes(app, deps);
   registerBrandingRoutes(app, deps);
   registerDepartmentRoutes(app, deps);
+  registerTicketAiRoutes(app, deps);
   registerAdminRemoteChannelRoutes(app, deps);
   registerAdminRoutes(app, deps);
 }

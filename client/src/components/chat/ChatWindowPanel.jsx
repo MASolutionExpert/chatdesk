@@ -24,7 +24,7 @@ import Avatar from "../common/Avatar.jsx";
 import UserRoleBadge from "../common/UserRoleBadge.jsx";
 import VerifiedBadge from "../common/VerifiedBadge.jsx";
 import ChannelBadge from "../common/ChannelBadge.jsx";
-import { setTicketStatus, fetchReferCandidates, referTicket } from "../../api/chatApi.js";
+import { setTicketStatus, fetchReferCandidates, referTicket, escalateTicketToHuman } from "../../api/chatApi.js";
 import { hasPermission } from "../../utils/permissions.js";
 import Tooltip from "../common/Tooltip.jsx";
 import {
@@ -1060,7 +1060,32 @@ export default function ChatWindowPanel({
       : "open"
     : null;
   const ticketClosed = ticketStatus === "closed";
+  // Ticket AI layer: while the ticket's operator is the synthetic assistant
+  // user (role 'ai'), the customer sees a "request human support" affordance
+  // instead of staff-only referral/close actions.
+  const isAiHandledTicket =
+    String(activeChat?.ticket_operator_role || "").toLowerCase() === "ai";
   const [ticketActionBusy, setTicketActionBusy] = useState(false);
+  const [escalateBusy, setEscalateBusy] = useState(false);
+
+  const handleEscalateToHuman = async () => {
+    if (!activeChatId || escalateBusy) return;
+    setEscalateBusy(true);
+    try {
+      await escalateTicketToHuman({
+        chatId: activeChatId,
+        creator: user?.username,
+      });
+      // The server announces the handoff in-thread (system message +
+      // ticket_updated + chat_list_changed); the parent's realtime handlers
+      // refresh the chat shape. No local mutation needed here.
+    } catch {
+      // Server keeps the authority (403 non-member / 400 closed /
+      // 503 no operator available) — the strip simply stays as-is.
+    } finally {
+      setEscalateBusy(false);
+    }
+  };
 
   const handleTicketAction = async (action) => {
     if (!activeChatId || ticketActionBusy) return;
@@ -1821,9 +1846,24 @@ export default function ChatWindowPanel({
                   className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
                   aria-hidden="true"
                 />
-                {t("common.ticketStatusOpen")}
+                {isAiHandledTicket
+                  ? t("common.ticketStatusAi")
+                  : t("common.ticketStatusOpen")}
               </span>
               <span className="flex shrink-0 items-center gap-1.5">
+                {/* Ticket AI layer: any member (typically the customer) can
+                    hand an AI-handled ticket to the fair operator routing. */}
+                {isAiHandledTicket ? (
+                  <button
+                    type="button"
+                    onClick={handleEscalateToHuman}
+                    disabled={escalateBusy}
+                    data-testid="ticket-escalate-button"
+                    className="rounded-full border border-orange-200 bg-orange-50 px-3 py-1 font-semibold text-orange-600 transition hover:bg-orange-100 disabled:opacity-50 dark:border-orange-500/30 dark:bg-orange-500/10 dark:text-orange-300 dark:hover:bg-orange-500/20"
+                  >
+                    {t("common.ticketRequestHuman")}
+                  </button>
+                ) : null}
                 {/* Permission-gated (1.7.0): the close action needs
                     'ticket.close'; refer needs 'ticket.refer'. */}
                 {canReferTickets ? (

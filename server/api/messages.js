@@ -86,6 +86,9 @@ function registerMessageRoutes(app, deps) {
     markMessageRead,
     // Configurable permission system (1.7.0): registry-driven role checks.
     hasPermission,
+    // Ticket AI layer (qragy-style RAG in front of fair routing). Optional:
+    // absent dep = feature compiled out (tests, minimal embeds).
+    ticketAiService,
   } = deps;
 
   // Permission gate helper (see departments.js): denies with 403 when the
@@ -2276,6 +2279,23 @@ function registerMessageRoutes(app, deps) {
           });
         } catch (_) {}
       })();
+    }
+
+    // Ticket AI layer: when this support thread is AI-handled (its operator
+    // is the synthetic assistant user) and the sender is the customer, let
+    // the RAG assistant draft the reply. Fire-and-forget — the customer's
+    // own message is already persisted and broadcast, and every failure
+    // inside the service degrades to an escalation (or silence), never to a
+    // broken HTTP response.
+    if (
+      ticketAiService &&
+      typeof ticketAiService.onCustomerMessage === "function" &&
+      chat?.channel === "support" &&
+      !result.deduped
+    ) {
+      void ticketAiService
+        .onCustomerMessage({ chatId, chat, user, text: bodyText })
+        .catch(() => {});
     }
   });
 

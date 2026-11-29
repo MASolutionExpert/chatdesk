@@ -15,6 +15,7 @@ import { registerApiRoutes } from "./api/index.js";
 import { ensureValidVapidKeys } from "./lib/vapid.js";
 import { createPermissionService } from "./lib/permissionService.js";
 import { createBrandingService } from "./lib/branding.js";
+import { createTicketAiService } from "./lib/ticketAi.js";
 import { createSseHub } from "./lib/sse.js";
 import { createWebSocketGateway } from "./lib/websocketGateway.js";
 import { createPresenceTracker } from "./lib/presenceTracker.js";
@@ -45,7 +46,7 @@ import { USER_COLORS, setUserColor } from "./settings/colors.js";
 import { readDbConfig, parseEnv } from "./settings/env.js";
 import { createPostgresMaintenance } from "./lib/postgresMaintenance.js";
 import { dbKnex } from "./db/knex.js";
-import { getAll, run } from "./db.js";
+import { getAll, run, getRow } from "./db.js";
 import {
   addAllEligibleChatMembers,
   addChatMember,
@@ -1447,6 +1448,44 @@ const brandingService = createBrandingService({
   brandingDir: path.join(dataDir, "branding"),
 });
 apiDeps.brandingService = brandingService;
+
+// ── Ticket AI layer (qragy-style minimal RAG) ──────────────────────────────
+// One service instance feeds three consumers: the /api/admin/ticket-ai
+// routes (owner configuration + knowledge management), the support-request
+// route (AI-handled ticket creation) and the messages route (the reply
+// hook). Raw SQL helpers are injected so the module stays dependency-free
+// and stub-friendly in tests.
+const ticketAiService = createTicketAiService({
+  dbGetSetting,
+  dbSetSetting,
+  dbGetRow: getRow,
+  dbGetAll: getAll,
+  dbRun: run,
+  findUserByUsername,
+  findUserById,
+  createUser,
+  getTicketByChatId,
+  setTicketOperatorByChatId,
+  pickOperatorForDepartment,
+  getDepartmentById,
+  findChatById,
+  addChatMember,
+  setChatMemberRole,
+  clearChatMemberLeft,
+  unhideChat,
+  convertSupportChatToGroup,
+  listChatMembers,
+  getChatMemberRole,
+  createMessage,
+  listRecentMessages: (chatId, limit) =>
+    getMessages(chatId, { limit: Math.max(2, Number(limit || 8) + 2) }),
+  emitChatEvent,
+  emitSseEvent: sseHub.emitSseEvent,
+  sendPushNotificationToUsers,
+  isUserConnected: (username) => presenceTracker.isConnected(username),
+  writeAdminAuditLog,
+});
+apiDeps.ticketAiService = ticketAiService;
 
 registerApiRoutes(app, apiDeps);
 

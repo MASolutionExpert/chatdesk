@@ -56,6 +56,8 @@ function registerDepartmentRoutes(app, deps) {
     writeAdminAuditLog,
     // Configurable permission system (1.7.0): registry-driven role checks.
     hasPermission,
+    // Ticket AI layer: optional dep (absent = feature compiled out).
+    ticketAiService,
   } = deps;
 
   // Permission gate helper: denies with 403 when the actor's account role
@@ -154,14 +156,33 @@ function registerDepartmentRoutes(app, deps) {
       }
 
       // Fair routing: fewest open conversations first, round-robin on ties.
-      const operator = await awaitMaybe(
-        pickOperatorForDepartment(department.id)
-      );
+      // Ticket AI layer: when the owner enabled the assistant, the thread's
+      // counterpart is the synthetic AI user instead of a human operator —
+      // the fair routing below is deferred to escalation time, so the
+      // operator load stays untouched while the AI handles the ticket.
+      let aiHandled = false;
+      let operator = null;
+      const aiWanted =
+        typeof ticketAiService?.shouldHandleNewTickets === "function"
+          ? await awaitMaybe(ticketAiService.shouldHandleNewTickets())
+          : false;
+      if (aiWanted) {
+        const aiUser = await awaitMaybe(ticketAiService.ensureAiUser());
+        if (aiUser) {
+          operator = aiUser;
+          aiHandled = true;
+        }
+      }
       if (!operator) {
-        return res.status(503).json({
-          error:
-            "No operator is available for this department right now. Please try again later.",
-        });
+        operator = await awaitMaybe(
+          pickOperatorForDepartment(department.id)
+        );
+        if (!operator) {
+          return res.status(503).json({
+            error:
+              "No operator is available for this department right now. Please try again later.",
+          });
+        }
       }
 
       // Reuse only an existing SUPPORT thread for the same customer↔operator
@@ -245,6 +266,15 @@ function registerDepartmentRoutes(app, deps) {
           chatId,
         })
       );
+
+      // Ticket AI layer: greet + answer the first question from the
+      // knowledge base (or escalate). Fire-and-forget — the ticket already
+      // exists and the customer's message is already broadcast.
+      if (aiHandled && typeof ticketAiService.onCustomerMessage === "function") {
+        void ticketAiService
+          .onCustomerMessage({ chatId, user: customer, text, isNewTicket: true })
+          .catch(() => {});
+      }
       if (typeof sendPushNotificationToUsers === "function") {
         void (async () => {
           try {
@@ -264,6 +294,7 @@ function registerDepartmentRoutes(app, deps) {
       return res.status(201).json({
         chatId,
         channel: "support",
+        aiHandled,
         ticket: ticket
           ? { id: ticket.id, status: ticket.status }
           : { id: null, status: "open" },

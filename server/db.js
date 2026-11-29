@@ -2452,6 +2452,9 @@ export function listChatsForUser(userId) {
       "d.name as department_name",
       "d.color as department_color",
       "t.status as ticket_status",
+      // Ticket AI layer: the operator row's role tells the client whether a
+      // thread is still AI-handled (role 'ai') — the escalate affordance.
+      "ticket_operator_user.role as ticket_operator_role",
       "mc.muted",
       dbKnex.raw("COALESCE(rcs.enabled, 0) AS remote_channel_enabled"),
       "last_vm.id as last_message_id",
@@ -2477,6 +2480,7 @@ export function listChatsForUser(userId) {
     .leftJoin("chat_messages as outgoing_vm", "outgoing_vm.id", outgoingMessageIdSubquery)
     .leftJoin("departments as d", "d.id", "mc.department_id")
     .leftJoin("tickets as t", "t.chat_id", "mc.id")
+    .leftJoin("users as ticket_operator_user", "ticket_operator_user.id", "t.operator_id")
     .leftJoin("remote_channel_sources as rcs", function () {
       this.on("rcs.chat_id", "=", "mc.id").andOn("rcs.enabled", "=", dbKnex.raw("1"));
     })
