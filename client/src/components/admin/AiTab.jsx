@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { LoaderCircle, Plus, Send, Sparkles, Trash, Upload } from "../../icons/lucide.js";
+import {
+  CircleCheck,
+  CloseCircle,
+  LoaderCircle,
+  Pencil,
+  Plus,
+  Refresh,
+  Send,
+  Sparkles,
+  Trash,
+  Upload,
+  Zap,
+} from "../../icons/lucide.js";
 import {
   api,
   btnDanger,
@@ -16,14 +28,17 @@ import ConfirmModal from "../modals/ConfirmModal.jsx";
 /**
  * AiTab — owner-only configuration surface for the ticket AI assistant
  * (the minimal RAG layer that answers customers FIRST inside a support
- * ticket, while the fairly-routed operator watches the thread and takes
- * over by replying, on request, or when the assistant cannot answer).
- * Self-fetching: the config/knowledge payloads are small and change
- * only from this tab, so they stay out of the shared admin cache.
+ * ticket, while the fairly-routed operator watches the thread and can take
+ * over at any moment). Self-fetching: the config/knowledge payloads are
+ * small and change only from this tab, so they stay out of the shared
+ * admin cache.
  *
  * Sections: status/enable, assistant behavior (welcome message + limits),
- * BYOK provider (base URL, API key, models), a live pipeline test box, and
- * the knowledge base (Q&A pairs + text file ingestion).
+ * BYOK provider (base URL, API key, chat model, embedding method) with a
+ * REAL staged connection tester, a live pipeline test box, and the
+ * knowledge base (Q&A pairs + text file ingestion) — every entry viewable,
+ * editable and deletable, with a one-click embeddings rebuild when the
+ * embedder changes.
  */
 
 function Toggle({ checked, onChange, disabled = false }) {
@@ -74,7 +89,13 @@ export default function AiTab() {
 
   const [config, setConfig] = useState(null); // editable mirror
   const [meta, setMeta] = useState({ hasApiKey: false, apiKeyHint: "", providerReady: false });
-  const [stats, setStats] = useState({ qaCount: 0, docCount: 0, dimensions: null });
+  const [stats, setStats] = useState({
+    qaCount: 0,
+    docCount: 0,
+    dimensions: null,
+    embedder: null,
+    staleRows: 0,
+  });
 
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [knowledge, setKnowledge] = useState([]);
@@ -86,6 +107,16 @@ export default function AiTab() {
   const [testQuestion, setTestQuestion] = useState("");
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
+  // Provider connection tester (staged checks: connection → auth → chat
+  // model → embeddings). Runs against the values currently in the form.
+  const [testingProvider, setTestingProvider] = useState(false);
+  const [providerTest, setProviderTest] = useState(null);
+  // Knowledge edit modal: holds the FULL row fetched from the server.
+  const [editing, setEditing] = useState(null);
+  const [editDraft, setEditDraft] = useState({ question: "", answer: "", content: "" });
+  const [editLoading, setEditLoading] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [rebuilding, setRebuilding] = useState(false);
   const fileInputRef = useRef(null);
 
   const flash = useCallback((msg, type = "ok") => {
@@ -98,7 +129,7 @@ export default function AiTab() {
     if (!payload) return;
     const { config: cfg, stats: st, ...rest } = payload;
     if (cfg) setConfig(cfg);
-    if (st) setStats(st);
+    if (st) setStats((prev) => ({ ...prev, ...st }));
     if (payload.items) setKnowledge(payload.items);
     // The server's masked config carries hasApiKey/apiKeyHint/providerReady
     // at the config level; the flattened GET payload (legacy shape) carries
@@ -130,7 +161,7 @@ export default function AiTab() {
     try {
       const data = await api.get("/api/admin/ticket-ai/knowledge");
       setKnowledge(data.items || []);
-      if (data.stats) setStats(data.stats);
+      if (data.stats) setStats((prev) => ({ ...prev, ...data.stats }));
     } catch {
       // the config fetch already surfaced connection problems
     }
@@ -159,8 +190,9 @@ export default function AiTab() {
           maxAiMessages: Number(config.maxAiMessages ?? 5),
           apiBaseUrl: config.apiBaseUrl ?? "",
           chatModel: config.chatModel ?? "",
+          embeddingMethod: config.embeddingMethod === "provider" ? "provider" : "builtin",
           embeddingModel: config.embeddingModel ?? "",
-          similarityThreshold: Number(config.similarityThreshold ?? 0.3),
+          similarityThreshold: Number(config.similarityThreshold ?? 0.25),
           contextRows: Number(config.contextRows ?? 4),
           systemPrompt: config.systemPrompt ?? "",
           ...extraPatch,
@@ -181,6 +213,113 @@ export default function AiTab() {
   const toggleEnabled = (next) => {
     patchConfig("enabled", next);
     saveConfig({ enabled: next });
+  };
+
+  // `api.post` returns the raw fetch Response (only api.get parses JSON),
+  // so every handler that READS the body must unwrap it explicitly — the
+  // pipeline-test box used to show a generic green badge because its result
+  // was never parsed (field-reported: “هرچی می‌زنی سبز نشون می‌ده”).
+  const parseJsonResponse = async (res, fallbackMessage) => {
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data?.error || fallbackMessage);
+    return data;
+  };
+
+  const runProviderTest = async () => {
+    setTestingProvider(true);
+    setProviderTest(null);
+    try {
+      const res = await api.post("/api/admin/ticket-ai/test-provider", {
+        apiBaseUrl: config?.apiBaseUrl || "",
+        apiKey: apiKeyDraft.trim() || undefined,
+        chatModel: config?.chatModel || "",
+        embeddingModel: config?.embeddingModel || "",
+        embeddingMethod: config?.embeddingMethod === "provider" ? "provider" : "builtin",
+      });
+      const data = await parseJsonResponse(res, t("admin.ai.providerTestFail"));
+      setProviderTest(data);
+      if (data.allOk) flash(t("admin.ai.providerTestOk"));
+      else flash(t("admin.ai.providerTestFail"), "error");
+    } catch (e) {
+      flash(e?.message || t("admin.ai.providerTestFail"), "error");
+    } finally {
+      setTestingProvider(false);
+    }
+  };
+
+  // ── Knowledge edit ──────────────────────────────────────────────────────
+  const openEdit = async (item) => {
+    setEditing(item); // open the modal immediately with the preview we have
+    setEditLoading(true);
+    try {
+      const data = await api.get(
+        `/api/admin/ticket-ai/knowledge/${encodeURIComponent(item.id)}`,
+      );
+      setEditing(data.item || item);
+      setEditDraft({
+        question: data.item?.question ?? "",
+        answer: data.item?.answer ?? "",
+        content: data.item?.content ?? "",
+      });
+    } catch {
+      // fall back to editing from the (truncated) preview fields
+      setEditDraft({
+        question: item.question ?? "",
+        answer: item.answerPreview ?? "",
+        content: item.contentPreview ?? "",
+      });
+      flash(t("admin.ai.editFullLoadFailed"), "error");
+    } finally {
+      setEditLoading(false);
+    }
+  };
+
+  const saveEdit = async () => {
+    if (!editing) return;
+    if (editing.kind === "qa" && (!editDraft.question.trim() || !editDraft.answer.trim())) {
+      flash(t("admin.ai.qaRequired"), "error");
+      return;
+    }
+    if (editing.kind !== "qa" && !editDraft.content.trim()) {
+      flash(t("admin.ai.editContentRequired"), "error");
+      return;
+    }
+    setSavingEdit(true);
+    try {
+      const body =
+        editing.kind === "qa"
+          ? { question: editDraft.question.trim(), answer: editDraft.answer.trim() }
+          : { content: editDraft.content };
+      const res = await api.put(
+        `/api/admin/ticket-ai/knowledge/${encodeURIComponent(editing.id)}`,
+        body,
+      );
+      const data = await parseJsonResponse(res, t("admin.ai.editFailed"));
+      setEditing(null);
+      await fetchKnowledge();
+      if (data?.item?.embedder) {
+        setStats((prev) => ({ ...prev, embedder: data.item.embedder }));
+      }
+      flash(t("admin.ai.editSaved"));
+    } catch (e) {
+      flash(e?.message || t("admin.ai.editFailed"), "error");
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const rebuildEmbeddings = async () => {
+    setRebuilding(true);
+    try {
+      const res = await api.post("/api/admin/ticket-ai/rebuild-embeddings");
+      const data = await parseJsonResponse(res, t("admin.ai.rebuildFailed"));
+      await fetchKnowledge();
+      flash(t("admin.ai.rebuilt", { count: data?.updated ?? 0 }));
+    } catch (e) {
+      flash(e?.message || t("admin.ai.rebuildFailed"), "error");
+    } finally {
+      setRebuilding(false);
+    }
   };
 
   const addQaPair = async () => {
@@ -260,9 +399,10 @@ export default function AiTab() {
     setTesting(true);
     setTestResult(null);
     try {
-      const data = await api.post("/api/admin/ticket-ai/test", {
+      const res = await api.post("/api/admin/ticket-ai/test", {
         question: testQuestion.trim(),
       });
+      const data = await parseJsonResponse(res, t("admin.ai.testFailed"));
       setTestResult(data);
     } catch (e) {
       flash(e?.message || t("admin.ai.testFailed"), "error");
@@ -290,6 +430,19 @@ export default function AiTab() {
 
   const enabled = Boolean(config?.enabled);
   const dirAuto = (value) => ({ dir: /[\u0600-\u06FF]/.test(String(value || "")) ? "rtl" : "ltr" });
+  const providerTestCheckLabel = {
+    connection: t("admin.ai.checkConnection"),
+    auth: t("admin.ai.checkAuth"),
+    chat_model: t("admin.ai.checkChatModel"),
+    embedding_model: t("admin.ai.checkEmbeddingModel"),
+  };
+  // Honest badges: "answered" is green ONLY when knowledge grounded it.
+  // answered_general (the model improvised from its own knowledge) is
+  // orange — it works, but the knowledge base had nothing to offer.
+  const testBadge =
+    testResult?.escalated || testResult?.reason === "answered_general"
+      ? "orange"
+      : "green";
 
   return (
     <div className="mx-auto flex w-full max-w-4xl flex-col gap-5 pb-10">
@@ -439,19 +592,38 @@ export default function AiTab() {
               />
             </div>
             <div>
-              <label className={labelCls} htmlFor="ai-embedding-model">
-                {t("admin.ai.embeddingModelLabel")}
+              <label className={labelCls} htmlFor="ai-embedding-method">
+                {t("admin.ai.embeddingMethodLabel")}
               </label>
-              <input
-                id="ai-embedding-model"
+              <select
+                id="ai-embedding-method"
                 className={`${inputCls} mt-1.5`}
-                value={config?.embeddingModel ?? ""}
-                onChange={(e) => patchConfig("embeddingModel", e.target.value)}
-                placeholder="text-embedding-3-small"
-                dir="ltr"
-                autoComplete="off"
-              />
+                value={config?.embeddingMethod === "provider" ? "provider" : "builtin"}
+                onChange={(e) => patchConfig("embeddingMethod", e.target.value)}
+              >
+                <option value="builtin">{t("admin.ai.embeddingMethodBuiltin")}</option>
+                <option value="provider">{t("admin.ai.embeddingMethodProvider")}</option>
+              </select>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {t("admin.ai.embeddingMethodHint")}
+              </p>
             </div>
+            {config?.embeddingMethod === "provider" ? (
+              <div>
+                <label className={labelCls} htmlFor="ai-embedding-model">
+                  {t("admin.ai.embeddingModelLabel")}
+                </label>
+                <input
+                  id="ai-embedding-model"
+                  className={`${inputCls} mt-1.5`}
+                  value={config?.embeddingModel ?? ""}
+                  onChange={(e) => patchConfig("embeddingModel", e.target.value)}
+                  placeholder="text-embedding-3-small"
+                  dir="ltr"
+                  autoComplete="off"
+                />
+              </div>
+            ) : null}
             <div>
               <label className={labelCls} htmlFor="ai-threshold">
                 {t("admin.ai.thresholdLabel")}
@@ -463,7 +635,7 @@ export default function AiTab() {
                 max={0.95}
                 step={0.05}
                 className={`${inputCls} mt-1.5`}
-                value={config?.similarityThreshold ?? 0.3}
+                value={config?.similarityThreshold ?? 0.25}
                 onChange={(e) => patchConfig("similarityThreshold", e.target.value)}
               />
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
@@ -485,7 +657,7 @@ export default function AiTab() {
               />
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               className={btnPrimary}
@@ -508,6 +680,62 @@ export default function AiTab() {
               >
                 {t("admin.ai.clearKey")}
               </button>
+            ) : null}
+          </div>
+
+          {/* Provider connection tester — staged, honest per-check results */}
+          <div className="rounded-2xl border border-slate-200 p-4 dark:border-white/10">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                {t("admin.ai.providerTestTitle")}
+              </h4>
+              <button
+                type="button"
+                className={btnSecondary}
+                disabled={testingProvider}
+                onClick={runProviderTest}
+              >
+                {testingProvider ? (
+                  <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Zap size={14} aria-hidden="true" />
+                )}
+                {t("admin.ai.providerTestRun")}
+              </button>
+            </div>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {t("admin.ai.providerTestSubtitle")}
+            </p>
+            {providerTest?.checks?.length ? (
+              <ul className="mt-3 flex flex-col gap-2">
+                {providerTest.checks.map((check) => (
+                  <li
+                    key={check.id}
+                    className="flex items-start gap-2 rounded-xl bg-slate-50 px-3 py-2 dark:bg-slate-900/60"
+                  >
+                    {check.ok ? (
+                      <CircleCheck
+                        size={16}
+                        className="mt-0.5 shrink-0 text-emerald-500"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <CloseCircle size={16} className="mt-0.5 shrink-0 text-rose-500" aria-hidden="true" />
+                    )}
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                        {providerTestCheckLabel[check.id] || check.id}
+                        {typeof check.latencyMs === "number" && check.latencyMs > 0
+                          ? ` · ${t("admin.ai.testLatency", { ms: check.latencyMs })}`
+                          : ""}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400" dir="auto">
+                        {check.detail}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
             ) : null}
           </div>
         </div>
@@ -541,19 +769,21 @@ export default function AiTab() {
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <span
                   className={`rounded-full px-2 py-0.5 font-semibold ${
-                    testResult.escalated
+                    testBadge === "orange"
                       ? "bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
                       : "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
                   }`}
                 >
                   {testResult.escalated
                     ? t("admin.ai.testEscalated")
-                    : t("admin.ai.testAnswered")}
+                    : testResult.reason === "answered_general"
+                      ? t("admin.ai.testAnsweredGeneral")
+                      : t("admin.ai.testAnswered")}
                 </span>
                 <span className="text-slate-500 dark:text-slate-400">
                   {t("admin.ai.testLatency", { ms: testResult.latencyMs ?? 0 })}
                 </span>
-                {typeof testResult.bestScore === "number" ? (
+                {typeof testResult.bestScore === "number" && testResult.sources?.length ? (
                   <span className="text-slate-500 dark:text-slate-400">
                     {t("admin.ai.testBestScore", {
                       score: Number(testResult.bestScore).toFixed(3),
@@ -561,6 +791,14 @@ export default function AiTab() {
                   </span>
                 ) : null}
               </div>
+              {testResult.staleRows > 0 ? (
+                <p
+                  className="mt-2 rounded-xl bg-orange-50 px-3 py-2 text-xs text-orange-700 dark:bg-orange-500/10 dark:text-orange-300"
+                  role="status"
+                >
+                  {t("admin.ai.testStaleRows", { count: testResult.staleRows })}
+                </p>
+              ) : null}
               {testResult.reply ? (
                 <p
                   className="mt-2 whitespace-pre-wrap text-slate-700 dark:text-slate-200"
@@ -573,6 +811,21 @@ export default function AiTab() {
                 <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
                   {t(`admin.ai.testReason.${testResult.reason}`)}
                 </p>
+              ) : null}
+              {testResult.sources?.length ? (
+                <ul className="mt-3 flex flex-col gap-1.5 border-t border-slate-200 pt-3 dark:border-white/10">
+                  {testResult.sources.map((s, i) => (
+                    <li key={i} className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-semibold text-slate-600 dark:text-slate-300">
+                        [[{i + 1}]]
+                      </span>
+                      <span className="min-w-0 flex-1 truncate" {...dirAuto(s.question || s.title)}>
+                        {s.kind === "qa" ? s.question : s.title}
+                      </span>
+                      <span className="shrink-0 tabular-nums">{Number(s.score).toFixed(3)}</span>
+                    </li>
+                  ))}
+                </ul>
               ) : null}
             </div>
           ) : null}
@@ -588,6 +841,31 @@ export default function AiTab() {
         })}
       >
         <div className="flex flex-col gap-5">
+          {/* Stale-embedder warning + rebuild */}
+          {stats.staleRows > 0 ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-orange-200 bg-orange-50 p-4 dark:border-orange-500/30 dark:bg-orange-500/10"
+              role="status"
+            >
+              <p className="text-xs text-orange-700 dark:text-orange-300">
+                {t("admin.ai.staleWarning", { count: stats.staleRows })}
+              </p>
+              <button
+                type="button"
+                className={btnPrimary}
+                disabled={rebuilding}
+                onClick={rebuildEmbeddings}
+              >
+                {rebuilding ? (
+                  <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Refresh size={14} aria-hidden="true" />
+                )}
+                {t("admin.ai.rebuild")}
+              </button>
+            </div>
+          ) : null}
+
           {/* Q&A pair form */}
           <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 p-4 dark:border-white/10">
             <h4 className="text-sm font-semibold text-slate-700 dark:text-slate-200">
@@ -714,14 +992,24 @@ export default function AiTab() {
                         {item.kind === "qa" ? item.answerPreview : item.contentPreview}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      className="shrink-0 rounded-full border border-rose-200 p-1.5 text-rose-500 transition hover:bg-rose-50 dark:border-rose-500/30 dark:text-rose-400 dark:hover:bg-rose-500/10"
-                      aria-label={t("admin.ai.deleteOne")}
-                      onClick={() => setDeleteTarget(item)}
-                    >
-                      <Trash size={14} aria-hidden="true" />
-                    </button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        className="rounded-full border border-slate-200 p-1.5 text-slate-500 transition hover:bg-slate-50 dark:border-white/10 dark:text-slate-400 dark:hover:bg-white/5"
+                        aria-label={t("admin.ai.editOne")}
+                        onClick={() => openEdit(item)}
+                      >
+                        <Pencil size={14} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="rounded-full border border-rose-200 p-1.5 text-rose-500 transition hover:bg-rose-50 dark:border-rose-500/30 dark:text-rose-400 dark:hover:bg-rose-500/10"
+                        aria-label={t("admin.ai.deleteOne")}
+                        onClick={() => setDeleteTarget(item)}
+                      >
+                        <Trash size={14} aria-hidden="true" />
+                      </button>
+                    </div>
                   </li>
                 ))}
               </ul>
@@ -733,6 +1021,122 @@ export default function AiTab() {
           </div>
         </div>
       </Section>
+
+      {/* Knowledge edit modal */}
+      {editing ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("admin.ai.editTitle")}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !savingEdit) setEditing(null);
+          }}
+        >
+          <div className="flex max-h-[85vh] w-full max-w-lg flex-col gap-4 overflow-y-auto rounded-2xl bg-white p-5 shadow-xl dark:bg-slate-900">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                {editing.kind === "qa"
+                  ? t("admin.ai.editTitleQa")
+                  : t("admin.ai.editTitleDoc")}
+              </h4>
+              <button
+                type="button"
+                className="rounded-full p-1.5 text-slate-400 transition hover:bg-slate-100 dark:hover:bg-white/5"
+                aria-label={t("admin.ai.editClose")}
+                onClick={() => setEditing(null)}
+                disabled={savingEdit}
+              >
+                <CloseCircle size={18} aria-hidden="true" />
+              </button>
+            </div>
+            {editLoading ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-sm text-slate-500 dark:text-slate-400">
+                <LoaderCircle size={16} className="animate-spin" aria-hidden="true" />
+                {t("admin.ai.editLoading")}
+              </div>
+            ) : (
+              <>
+                {editing.kind === "qa" ? (
+                  <>
+                    <div>
+                      <label className={labelCls} htmlFor="ai-edit-question">
+                        {t("admin.ai.qaQuestionLabel")}
+                      </label>
+                      <input
+                        id="ai-edit-question"
+                        className={`${inputCls} mt-1.5`}
+                        value={editDraft.question}
+                        onChange={(e) =>
+                          setEditDraft((prev) => ({ ...prev, question: e.target.value }))
+                        }
+                        dir="auto"
+                      />
+                    </div>
+                    <div>
+                      <label className={labelCls} htmlFor="ai-edit-answer">
+                        {t("admin.ai.qaAnswerLabel")}
+                      </label>
+                      <textarea
+                        id="ai-edit-answer"
+                        className={`${inputCls} mt-1.5 min-h-32`}
+                        value={editDraft.answer}
+                        onChange={(e) =>
+                          setEditDraft((prev) => ({ ...prev, answer: e.target.value }))
+                        }
+                        dir="auto"
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div>
+                    <p className="mb-2 text-xs text-slate-500 dark:text-slate-400" {...dirAuto(editing.title)}>
+                      {editing.title}
+                      {editing.chunkIndex != null ? ` · #${editing.chunkIndex + 1}` : ""}
+                    </p>
+                    <label className={labelCls} htmlFor="ai-edit-content">
+                      {t("admin.ai.editContentLabel")}
+                    </label>
+                    <textarea
+                      id="ai-edit-content"
+                      className={`${inputCls} mt-1.5 min-h-40`}
+                      value={editDraft.content}
+                      onChange={(e) =>
+                        setEditDraft((prev) => ({ ...prev, content: e.target.value }))
+                      }
+                      dir="auto"
+                    />
+                  </div>
+                )}
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {t("admin.ai.editReembedHint")}
+                </p>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    className={btnSecondary}
+                    onClick={() => setEditing(null)}
+                    disabled={savingEdit}
+                  >
+                    {t("admin.ai.editClose")}
+                  </button>
+                  <button
+                    type="button"
+                    className={btnPrimary}
+                    onClick={saveEdit}
+                    disabled={savingEdit || editLoading}
+                  >
+                    {savingEdit ? (
+                      <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+                    ) : null}
+                    {t("admin.ai.editSave")}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      ) : null}
 
       <ConfirmModal
         open={clearOpen}

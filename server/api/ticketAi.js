@@ -82,6 +82,7 @@ function registerTicketAiRoutes(app, deps) {
         "maxAiMessages",
         "apiBaseUrl",
         "chatModel",
+        "embeddingMethod",
         "embeddingModel",
         "similarityThreshold",
         "contextRows",
@@ -157,6 +158,32 @@ function registerTicketAiRoutes(app, deps) {
     },
   );
 
+  app.get("/api/admin/ticket-ai/knowledge/:id", validateUuidParams("id"), async (req, res) => {
+    try {
+      const item = await ticketAiService.getKnowledgeItem(req.params.id);
+      if (!item) {
+        return res.status(404).json({ error: "Knowledge entry not found.", code: "not_found" });
+      }
+      return res.json({ item });
+    } catch (e) {
+      return respondError(res, e);
+    }
+  });
+
+  app.put("/api/admin/ticket-ai/knowledge/:id", validateUuidParams("id"), async (req, res) => {
+    try {
+      const body = req.body || {};
+      const item = await ticketAiService.updateKnowledgeItem(req.params.id, {
+        question: "question" in body ? body.question : undefined,
+        answer: "answer" in body ? body.answer : undefined,
+        content: "content" in body ? body.content : undefined,
+      });
+      return res.json({ item });
+    } catch (e) {
+      return respondError(res, e);
+    }
+  });
+
   app.delete("/api/admin/ticket-ai/knowledge/:id", validateUuidParams("id"), async (req, res) => {
     try {
       await ticketAiService.deleteKnowledge(req.params.id);
@@ -170,6 +197,40 @@ function registerTicketAiRoutes(app, deps) {
     try {
       await ticketAiService.clearKnowledge();
       return res.json({ ok: true });
+    } catch (e) {
+      return respondError(res, e);
+    }
+  });
+
+  // ── Admin: embeddings rebuild (stale-row cure after an embedder switch) ──
+
+  app.post("/api/admin/ticket-ai/rebuild-embeddings", async (req, res) => {
+    try {
+      const result = await ticketAiService.rebuildEmbeddings();
+      return res.json(result);
+    } catch (e) {
+      return respondError(res, e);
+    }
+  });
+
+  // ── Admin: BYOK provider tester (connection / auth / model checks) ────────
+  //
+  // Accepts the fields currently typed in the panel (base URL, API key,
+  // models, embedding method) as OVERRIDES so the owner can test a draft
+  // configuration without saving it first; absent fields fall back to the
+  // stored config. Never throws for a bad provider — the checks carry the
+  // results.
+  app.post("/api/admin/ticket-ai/test-provider", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const overrides = {};
+      for (const key of ["apiBaseUrl", "apiKey", "chatModel", "embeddingModel", "embeddingMethod"]) {
+        if (key in body && body[key] !== null && body[key] !== undefined) {
+          overrides[key] = String(body[key]);
+        }
+      }
+      const result = await ticketAiService.testProvider(overrides);
+      return res.json(result);
     } catch (e) {
       return respondError(res, e);
     }

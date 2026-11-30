@@ -73,6 +73,38 @@ function createTestApp(serviceOverrides = {}) {
     ingestFile: vi.fn(async () => ({ inserted: 4, kind: "qa", dimensions: 1536, truncated: false })),
     deleteKnowledge: vi.fn(async () => true),
     clearKnowledge: vi.fn(async () => {}),
+    getKnowledgeItem: vi.fn(async (id) => ({
+      id,
+      kind: "qa",
+      question: "Q?",
+      answer: "A",
+      title: null,
+      content: null,
+      chunkIndex: null,
+      embedder: "builtin",
+      createdAt: "2026-01-01T00:00:00Z",
+    })),
+    updateKnowledgeItem: vi.fn(async (id, patch) => ({
+      id,
+      kind: "qa",
+      question: patch.question ?? "Q?",
+      answer: patch.answer ?? "A",
+      title: null,
+      content: null,
+      chunkIndex: null,
+      embedder: "builtin",
+      createdAt: "2026-01-01T00:00:00Z",
+    })),
+    rebuildEmbeddings: vi.fn(async () => ({ updated: 5, embedder: "builtin" })),
+    testProvider: vi.fn(async () => ({
+      checks: [
+        { id: "connection", ok: true, detail: "Reachable", latencyMs: 3 },
+        { id: "chat_model", ok: true, detail: "pong", latencyMs: 9 },
+        { id: "embedding_model", ok: true, detail: "built-in", latencyMs: 0, skipped: true },
+      ],
+      allOk: true,
+      embeddingMethod: "builtin",
+    })),
     dryRun: vi.fn(async ({}) => ({ escalated: false, reply: "ok", sources: [], latencyMs: 12, reason: "answered" })),
     ...serviceOverrides,
   };
@@ -262,5 +294,92 @@ describe("POST /api/admin/ticket-ai/test", () => {
       .send({});
     expect(res.status).toBe(400);
     expect(res.body.code).toBe("question_required");
+  });
+});
+
+describe("knowledge view/edit + rebuild + provider tester (dev.6)", () => {
+  const validId = "33333333-3333-4333-8333-333333333333";
+
+  test("GET /knowledge/:id returns the full entry", async () => {
+    const { app, ticketAiService } = createTestApp();
+    const res = await request(app)
+      .get(`/api/admin/ticket-ai/knowledge/${validId}`)
+      .set("Cookie", "sid=owner-session");
+    expect(res.status).toBe(200);
+    expect(res.body.item.id).toBe(validId);
+    expect(res.body.item.answer).toBe("A");
+    expect(ticketAiService.getKnowledgeItem).toHaveBeenCalledWith(validId);
+  });
+
+  test("GET /knowledge/:id 404s on a missing entry and 400s on a bad id", async () => {
+    const { app } = createTestApp({
+      getKnowledgeItem: vi.fn(async () => null),
+    });
+    const missing = await request(app)
+      .get(`/api/admin/ticket-ai/knowledge/${validId}`)
+      .set("Cookie", "sid=owner-session");
+    expect(missing.status).toBe(404);
+
+    const badId = await request(app)
+      .get("/api/admin/ticket-ai/knowledge/not-a-uuid")
+      .set("Cookie", "sid=owner-session");
+    expect(badId.status).toBe(400);
+  });
+
+  test("PUT /knowledge/:id passes question/answer/content to the service", async () => {
+    const { app, ticketAiService } = createTestApp();
+    const res = await request(app)
+      .put(`/api/admin/ticket-ai/knowledge/${validId}`)
+      .set("Cookie", "sid=owner-session")
+      .send({ question: "new q", answer: "new a" });
+    expect(res.status).toBe(200);
+    expect(ticketAiService.updateKnowledgeItem).toHaveBeenCalledWith(validId, {
+      question: "new q",
+      answer: "new a",
+      content: undefined,
+    });
+    expect(res.body.item.question).toBe("new q");
+  });
+
+  test("POST /rebuild-embeddings returns the rebuild result", async () => {
+    const { app, ticketAiService } = createTestApp();
+    const res = await request(app)
+      .post("/api/admin/ticket-ai/rebuild-embeddings")
+      .set("Cookie", "sid=owner-session");
+    expect(res.status).toBe(200);
+    expect(res.body.updated).toBe(5);
+    expect(res.body.embedder).toBe("builtin");
+    expect(ticketAiService.rebuildEmbeddings).toHaveBeenCalled();
+  });
+
+  test("POST /test-provider forwards draft overrides and returns the checks", async () => {
+    const { app, ticketAiService } = createTestApp({
+      testProvider: vi.fn(async (overrides) => ({
+        checks: [{ id: "connection", ok: Boolean(overrides.apiBaseUrl), detail: "x", latencyMs: 1 }],
+        allOk: Boolean(overrides.apiBaseUrl),
+      })),
+    });
+    const res = await request(app)
+      .post("/api/admin/ticket-ai/test-provider")
+      .set("Cookie", "sid=owner-session")
+      .send({ apiBaseUrl: "https://draft.example/v1", apiKey: "draft-key" });
+    expect(res.status).toBe(200);
+    expect(ticketAiService.testProvider).toHaveBeenCalledWith({
+      apiBaseUrl: "https://draft.example/v1",
+      apiKey: "draft-key",
+    });
+    expect(res.body.checks[0].ok).toBe(true);
+  });
+
+  test("new admin endpoints stay owner-gated", async () => {
+    const { app } = createTestApp();
+    const anonTest = await request(app)
+      .post("/api/admin/ticket-ai/test-provider")
+      .send({});
+    expect([401, 403]).toContain(anonTest.status);
+    const nonOwnerRebuild = await request(app)
+      .post("/api/admin/ticket-ai/rebuild-embeddings")
+      .set("Cookie", "sid=user-session");
+    expect([401, 403]).toContain(nonOwnerRebuild.status);
   });
 });

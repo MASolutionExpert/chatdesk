@@ -46,7 +46,8 @@ describe("Database Migrations Integration", () => {
   test("migration idempotency: running migrations twice on the same DB instance does not fail", async () => {
     activeDb = await createTestDb();
     const initialVersion = await activeDb.getSchemaVersion();
-    expect(initialVersion).toBe(51);
+    const latestVersion = Math.max(...migrations.map((m) => m.version));
+    expect(initialVersion).toBe(latestVersion);
 
     const sortedMigrations = [...migrations].sort(
       (a, b) => a.version - b.version,
@@ -58,6 +59,6 @@ describe("Database Migrations Integration", () => {
       await flushContext(activeDb.migrationContext);
     }
 
-    expect(await activeDb.getSchemaVersion()).toBe(51);
+    expect(await activeDb.getSchemaVersion()).toBe(latestVersion);
   });
 });

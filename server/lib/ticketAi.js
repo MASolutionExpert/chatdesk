@@ -26,10 +26,17 @@
  *   quota reset).
  *
  * Design laws:
- *   - Zero new npm dependencies: the LLM/embedding providers are called with
- *     raw `fetch()` against an OpenAI-compatible endpoint (BYOK — the owner
- *     pastes base URL + API key + models in the admin panel). Works with
+ *   - Zero new npm dependencies: the LLM provider is called with raw
+ *     `fetch()` against an OpenAI-compatible endpoint (BYOK — the owner
+ *     pastes base URL + API key + chat model in the admin panel). Works with
  *     OpenAI, OpenRouter, Groq, Ollama, LM Studio, vLLM, …
+ *   - EMBEDDINGS ARE BUILT IN: retrieval runs on the local embedder
+ *     (lib/localEmbedder.js — hashing-trick bag-of-n-grams, in-process,
+ *     deterministic, no external service, no embedding cost). An owner who
+ *     PREFERS provider embeddings (e.g. a true semantic model) can switch
+ *     `embeddingMethod` to "provider"; rows are tagged with the embedder
+ *     that produced them (migration 052) and the two never mix — stale rows
+ *     are reported to the panel and can be rebuilt from stored text.
  *   - Minimal CRAG: retrieval similarity gates the answer. If nothing in the
  *     knowledge base is similar enough (or the model itself answers
  *     `[[ESCALATE]]`), the assigned operator takes over instead of the
@@ -51,6 +58,8 @@
 
 // ── Config (app_settings KV blob, same pattern as branding) ────────────────
 
+import { builtinEmbed, BUILTIN_EMBEDDER_TAG } from "./localEmbedder.js";
+
 export const TICKET_AI_CONFIG_KEY = "ticket_ai_config";
 export const AI_USERNAME = "ai-assistant";
 export const AI_ROLE = "ai";
@@ -67,10 +76,17 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   apiBaseUrl: "https://api.openai.com/v1",
   apiKey: "",
   chatModel: "gpt-4o-mini",
+  // "builtin" (default) = the local, dependency-free embedder — no external
+  // embeddings service needed. "provider" = the OpenAI-compatible /embeddings
+  // endpoint below, for owners who want a true semantic embedding model.
+  embeddingMethod: "builtin",
   embeddingModel: "text-embedding-3-small",
   // Minimum cosine similarity for a knowledge row to be used as context
-  // (0..1). Below it the assistant escalates instead of guessing.
-  similarityThreshold: 0.3,
+  // (0..1). Below it the row is simply left out of the context — the
+  // question still reaches the model (dev.5). The built-in lexical embedder
+  // typically scores shared-keyword questions around 0.15–0.4, so 0.25 is a
+  // sane default; provider embeddings usually want ~0.3+.
+  similarityThreshold: 0.25,
   // Number of knowledge rows injected into the prompt.
   contextRows: 4,
   // Extra owner-written instructions appended to the system prompt.
@@ -97,6 +113,7 @@ function sanitizeConfig(raw) {
     .slice(0, 500);
   cfg.apiKey = String(src.apiKey ?? "").slice(0, 500);
   cfg.chatModel = String(src.chatModel ?? cfg.chatModel).trim().slice(0, 200);
+  cfg.embeddingMethod = src.embeddingMethod === "provider" ? "provider" : "builtin";
   cfg.embeddingModel = String(src.embeddingModel ?? cfg.embeddingModel).trim().slice(0, 200);
   cfg.similarityThreshold = clampNumber(src.similarityThreshold, 0, 0.95, cfg.similarityThreshold);
   cfg.contextRows = clampNumber(src.contextRows, 1, 12, cfg.contextRows);
@@ -105,7 +122,22 @@ function sanitizeConfig(raw) {
 }
 
 function isConfigured(cfg) {
-  return Boolean(cfg.apiBaseUrl && cfg.apiKey && cfg.chatModel && cfg.embeddingModel);
+  // The CHAT provider is always required. The embeddings endpoint is only
+  // required when the owner opted out of the built-in local embedder —
+  // with "builtin" the knowledge base needs nothing external.
+  if (!cfg.apiBaseUrl || !cfg.apiKey || !cfg.chatModel) return false;
+  if (cfg.embeddingMethod === "provider") return Boolean(cfg.embeddingModel);
+  return true;
+}
+
+// Identity of the embedder that produced/will produce a vector. Retrieval
+// never mixes vectors across embedders (dimensions and semantics differ);
+// rows tagged differently are reported as stale and can be rebuilt from
+// their stored text.
+export function embedderTag(cfg) {
+  return cfg.embeddingMethod === "provider"
+    ? `provider:${cfg.embeddingModel}`
+    : BUILTIN_EMBEDDER_TAG;
 }
 
 export function createTicketAiService(deps) {
@@ -251,7 +283,7 @@ export function createTicketAiService(deps) {
   async function listKnowledge(limit = 500) {
     const rows = await awaitMaybe(
       dbGetAll(
-        `SELECT id, kind, question, answer, title, content, chunk_index, dimensions, created_at
+        `SELECT id, kind, question, answer, title, content, chunk_index, dimensions, embedder, created_at
          FROM ai_knowledge ORDER BY created_at DESC, id DESC LIMIT ?`,
         [Math.max(1, Math.min(2000, Number(limit) || 500))],
       ),
@@ -265,17 +297,50 @@ export function createTicketAiService(deps) {
       contentPreview: r.content ? String(r.content).slice(0, 300) : null,
       chunkIndex: r.chunk_index ?? null,
       dimensions: r.dimensions ?? null,
+      embedder: r.embedder || null,
       createdAt: r.created_at,
     }));
   }
 
-  async function insertKnowledgeRow({ kind, question, answer, title, content, chunkIndex, embedding }) {
+  async function getKnowledgeItem(id) {
+    const row = await awaitMaybe(
+      dbGetRow(
+        `SELECT id, kind, question, answer, title, content, chunk_index, dimensions, embedder, created_at
+         FROM ai_knowledge WHERE id = ?`,
+        [String(id || "")],
+      ),
+    );
+    if (!row) return null;
+    return {
+      id: row.id,
+      kind: row.kind,
+      question: row.question || null,
+      answer: row.answer || null,
+      title: row.title || null,
+      content: row.content || null,
+      chunkIndex: row.chunk_index ?? null,
+      dimensions: row.dimensions ?? null,
+      embedder: row.embedder || null,
+      createdAt: row.created_at,
+    };
+  }
+
+  async function insertKnowledgeRow({
+    kind,
+    question,
+    answer,
+    title,
+    content,
+    chunkIndex,
+    embedding,
+    embedder,
+  }) {
     const id = generateId();
     await awaitMaybe(
       dbRun(
         `INSERT INTO ai_knowledge
-           (id, kind, question, answer, title, content, chunk_index, embedding, dimensions, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP::text)`,
+           (id, kind, question, answer, title, content, chunk_index, embedding, dimensions, embedder, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP::text)`,
         [
           id,
           kind,
@@ -286,6 +351,7 @@ export function createTicketAiService(deps) {
           chunkIndex ?? null,
           JSON.stringify(embedding),
           Array.isArray(embedding) ? embedding.length : null,
+          embedder || null,
         ],
       ),
     );
@@ -303,8 +369,18 @@ export function createTicketAiService(deps) {
   }
 
   // ── Embeddings + cosine ranking (the whole "vector DB") ──────────────────
-
+  //
+  // Two embedders behind one function:
+  //   - "builtin": the local hashing-trick vectorizer (lib/localEmbedder.js)
+  //     — synchronous, in-process, deterministic, ZERO external calls. This
+  //     is the default, so retrieval and knowledge ingestion work with
+  //     nothing but the chat model configured.
+  //   - "provider": the BYOK OpenAI-compatible /embeddings endpoint, for
+  //     owners who prefer a true semantic embedding model.
   async function embedTexts(texts, cfg) {
+    if (cfg.embeddingMethod !== "provider") {
+      return (texts || []).map((t) => builtinEmbed(t));
+    }
     const url = `${cfg.apiBaseUrl}/embeddings`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 30000);
@@ -364,18 +440,23 @@ export function createTicketAiService(deps) {
   }
 
   async function retrieve(question, cfg) {
+    const tag = embedderTag(cfg);
     const rows = await awaitMaybe(
-      dbGetAll("SELECT id, kind, question, answer, title, content, embedding FROM ai_knowledge"),
+      dbGetAll("SELECT id, kind, question, answer, title, content, embedding, embedder FROM ai_knowledge"),
     );
-    const candidates = (rows || []).filter((r) => {
-      try {
-        return Array.isArray(JSON.parse(r.embedding || "null"));
-      } catch {
-        return false;
-      }
-    });
+    // Rows whose vector came from a DIFFERENT embedder (e.g. provider
+    // embeddings from before a switch to the built-in one) must never be
+    // compared against the current query vector — dimensions and semantics
+    // would make the cosine meaningless. They are counted and surfaced to
+    // the panel as stale, with a one-click rebuild available.
+    const staleRows = (rows || []).filter((r) => (r.embedder || "provider") !== tag).length;
+    const candidates = (rows || []).filter((r) => (r.embedder || "provider") === tag);
     if (!candidates.length) {
-      return { hits: [], emptyKnowledgeBase: true };
+      return {
+        hits: [],
+        emptyKnowledgeBase: !(rows || []).length,
+        staleRows,
+      };
     }
 
     // The retrieval text for a QA pair is its question plus answer prefix —
@@ -401,6 +482,7 @@ export function createTicketAiService(deps) {
       emptyKnowledgeBase: false,
       hits: top.filter((h) => h.score >= cfg.similarityThreshold),
       bestScore: hits.length ? hits[0].score : 0,
+      staleRows,
     };
   }
 
@@ -412,10 +494,15 @@ export function createTicketAiService(deps) {
       hasKnowledge
         ? "Answer ONLY from the SUPPORT KNOWLEDGE section below — never invent facts, never give procedural guesses."
         : "No knowledge-base entry matched this question — answer from your own general support knowledge, plainly and safely; never invent account-specific facts (orders, payments, balances, credentials).",
-      "If you cannot answer, OR the user explicitly asks for a human operator/support agent, OR the issue is account-specific (personal data, billing disputes, complaints, access problems), respond with exactly " +
+      // Hand-off is a LAST resort, not a reflex: broadly-worded triggers
+      // ("account-specific", "complaints") made the assistant duck almost
+      // every real support question (field-reported). The model escalates
+      // ONLY when the customer explicitly asks for a human or it genuinely
+      // has no useful answer; otherwise it always tries to help.
+      "Respond with exactly " +
         ESCALATE_MARKER +
-        " as the FIRST line, followed by one short polite sentence in the user's language saying a human support operator will take over.",
-      "Otherwise answer directly in the same language the user wrote in (Persian users get Persian answers). Be concise and helpful.",
+        " as the FIRST line ONLY if the user explicitly asks to talk to a human operator/support agent, or you truly cannot give any useful answer to their message. When you do, follow it with one short polite sentence in the user's language saying a human support operator will take over.",
+      "In every other case answer directly, in the same language the user wrote in (Persian users get Persian answers). Be concise and helpful; if you are missing a detail, say what you do know and ask a clarifying question instead of escalating.",
       cfg.systemPrompt ? `\nAdditional instructions from the support team:\n${cfg.systemPrompt}` : "",
     ]
       .join("\n")
@@ -726,6 +813,11 @@ export function createTicketAiService(deps) {
         score: Number(h.score.toFixed(4)),
       })),
       bestScore: retrieval.bestScore ?? 0,
+      // Embedder provenance for the panel: which engine embedded the query,
+      // and how many knowledge rows are stranded under a DIFFERENT embedder
+      // (invisible to retrieval until rebuilt).
+      embedder: embedderTag(cfg),
+      staleRows: retrieval.staleRows ?? 0,
       latencyMs: Date.now() - startedAt,
       reason: escalated ? "model_escalated" : hits.length ? "answered" : "answered_general",
     };
@@ -1078,7 +1170,10 @@ export function createTicketAiService(deps) {
    */
   async function ingestFile({ filename, buffer, mimeType }) {
     const cfg = await loadConfig();
-    if (!isConfigured(cfg)) {
+    // Only the "provider" embedding path needs the BYOK endpoint; the
+    // built-in embedder works with nothing configured at all — owners can
+    // build their knowledge base BEFORE choosing a chat provider.
+    if (cfg.embeddingMethod === "provider" && !isConfigured(cfg)) {
       const e = new Error("AI provider must be configured before ingesting knowledge (an embedding model is required).");
       e.status = 400;
       throw e;
@@ -1154,6 +1249,7 @@ export function createTicketAiService(deps) {
           answer: qaPairs[i].answer,
           title: name,
           embedding: vectors[i],
+          embedder: embedderTag(cfg),
         });
         inserted += 1;
       }
@@ -1170,6 +1266,7 @@ export function createTicketAiService(deps) {
             content: chunks[i],
             chunkIndex: i,
             embedding: vectors[i],
+            embedder: embedderTag(cfg),
           });
           inserted += 1;
         }
@@ -1186,7 +1283,7 @@ export function createTicketAiService(deps) {
 
   async function ingestQaPair({ question, answer }) {
     const cfg = await loadConfig();
-    if (!isConfigured(cfg)) {
+    if (cfg.embeddingMethod === "provider" && !isConfigured(cfg)) {
       const e = new Error("AI provider must be configured before adding knowledge (an embedding model is required).");
       e.status = 400;
       throw e;
@@ -1199,8 +1296,258 @@ export function createTicketAiService(deps) {
       throw e;
     }
     const [vector] = await embedTexts([`${q}\n${a.slice(0, 400)}`], cfg);
-    const id = await insertKnowledgeRow({ kind: "qa", question: q, answer: a, embedding: vector });
+    const id = await insertKnowledgeRow({
+      kind: "qa",
+      question: q,
+      answer: a,
+      embedding: vector,
+      embedder: embedderTag(cfg),
+    });
     return { id, dimensions: vector.length };
+  }
+
+  // ── Knowledge management: view/edit/rebuild ──────────────────────────────
+
+  /**
+   * Edit an existing knowledge row in place. A QA pair updates its
+   * question/answer; a doc chunk updates its content. Either way the row is
+   * RE-EMBEDDED with the current embedder (and re-tagged), so edits are
+   * immediately reflected in retrieval — no delete + re-upload dance.
+   */
+  async function updateKnowledgeItem(id, { question, answer, content } = {}) {
+    const cfg = await loadConfig();
+    if (cfg.embeddingMethod === "provider" && !isConfigured(cfg)) {
+      const e = new Error("AI provider must be configured before editing knowledge (an embedding model is required).");
+      e.status = 400;
+      throw e;
+    }
+    const row = await getKnowledgeItem(id);
+    if (!row) {
+      const e = new Error("Knowledge entry not found.");
+      e.status = 404;
+      throw e;
+    }
+    let text;
+    if (row.kind === "qa") {
+      const q = String(question ?? row.question ?? "").trim().slice(0, 2000);
+      const a = String(answer ?? row.answer ?? "").trim().slice(0, 8000);
+      if (!q || !a) {
+        const e = new Error("Both question and answer are required.");
+        e.status = 400;
+        throw e;
+      }
+      await awaitMaybe(
+        dbRun("UPDATE ai_knowledge SET question = ?, answer = ? WHERE id = ?", [q, a, row.id]),
+      );
+      text = `${q}\n${a.slice(0, 400)}`;
+    } else {
+      const c = String(content ?? row.content ?? "").slice(0, 20000);
+      if (!c.trim()) {
+        const e = new Error("Content is required.");
+        e.status = 400;
+        throw e;
+      }
+      await awaitMaybe(dbRun("UPDATE ai_knowledge SET content = ? WHERE id = ?", [c, row.id]));
+      text = `${row.title || ""}\n${c}`;
+    }
+    const [vector] = await embedTexts([text], cfg);
+    await awaitMaybe(
+      dbRun(
+        "UPDATE ai_knowledge SET embedding = ?, dimensions = ?, embedder = ? WHERE id = ?",
+        [JSON.stringify(vector), Array.isArray(vector) ? vector.length : null, embedderTag(cfg), row.id],
+      ),
+    );
+    return getKnowledgeItem(id);
+  }
+
+  /**
+   * Re-embed EVERY knowledge row with the CURRENT embedder, straight from
+   * the stored question/answer/content text. This is the one-click cure for
+   * stale rows (embedder switch, provider-model change, dimension
+   * mismatch): no re-upload needed.
+   */
+  async function rebuildEmbeddings() {
+    const cfg = await loadConfig();
+    if (cfg.embeddingMethod === "provider" && !isConfigured(cfg)) {
+      const e = new Error("AI provider must be configured before rebuilding embeddings (an embedding model is required).");
+      e.status = 400;
+      throw e;
+    }
+    const rows = await awaitMaybe(
+      dbGetAll("SELECT id, kind, question, answer, title, content FROM ai_knowledge"),
+    );
+    const tag = embedderTag(cfg);
+    const BATCH = 32;
+    let updated = 0;
+    for (let i = 0; i < (rows || []).length; i += BATCH) {
+      const batch = rows.slice(i, i + BATCH);
+      const texts = batch.map((r) =>
+        r.kind === "qa"
+          ? `${r.question || ""}\n${(r.answer || "").slice(0, 400)}`
+          : `${r.title || ""}\n${r.content || ""}`,
+      );
+      const vectors = await embedTexts(texts, cfg);
+      for (let j = 0; j < batch.length; j += 1) {
+        await awaitMaybe(
+          dbRun(
+            "UPDATE ai_knowledge SET embedding = ?, dimensions = ?, embedder = ? WHERE id = ?",
+            [
+              JSON.stringify(vectors[j]),
+              Array.isArray(vectors[j]) ? vectors[j].length : null,
+              tag,
+              batch[j].id,
+            ],
+          ),
+        );
+        updated += 1;
+      }
+    }
+    info(`knowledge re-embedded with ${tag}: ${updated} rows`);
+    return { updated, embedder: tag };
+  }
+
+  // ── BYOK provider tester ─────────────────────────────────────────────────
+  //
+  // The owner asked for a REAL pre-flight check ("جای دیگر دیدم که تست رو
+  // میزنی و ارتباط با سرور هوش مصنوعی و سلامت توکن و درستی مدل رو بررسی
+  // فنی میکنه") — not a always-green box. This runs four staged checks
+  // against the provider and reports each one honestly:
+  //   1. connection  — is the base URL reachable at all?
+  //   2. auth        — does the API key authenticate? (GET /models)
+  //   3. chat model  — does the configured chat model actually complete?
+  //   4. embeddings  — does the embeddings endpoint work? (provider method
+  //                    only; the built-in embedder is reported as a pass.)
+  //
+  // Accepts OVERRIDES (base URL / key / models typed but not yet saved) so
+  // the owner can test exactly what is in the form before committing it.
+  async function testProvider(overrides = {}) {
+    const saved = await loadConfig();
+    const cfg = sanitizeConfig({
+      ...saved,
+      ...overrides,
+      // Absent/blank key in the override = keep the stored key (the panel
+      // only sends the field when the owner typed a new one).
+      apiKey: overrides.apiKey ? String(overrides.apiKey) : saved.apiKey,
+    });
+    const checks = [];
+    const push = (id, ok, detail, latencyMs, extra = {}) =>
+      checks.push({ id, ok: Boolean(ok), detail: String(detail || ""), latencyMs, ...extra });
+
+    // A provider that was never even filled in: report clearly, don't fetch.
+    if (!cfg.apiBaseUrl) {
+      push("connection", false, "No base URL configured.");
+      return { checks, allOk: false, embeddingMethod: cfg.embeddingMethod };
+    }
+
+    // 1+2. Connection + auth in one probe: GET /models authenticates AND
+    // (on most OpenAI-compatible servers) lists the available models.
+    const t0 = Date.now();
+    let modelIds = null;
+    let reachable = false;
+    // "ok" | "rejected" | "unknown" — plenty of OpenAI-compatible servers
+    // don't implement /models, in which case the real chat-model call below
+    // is the honest auth verdict.
+    let authState = "unknown";
+    let detail = "";
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20000);
+      let response;
+      try {
+        response = await doFetch(`${cfg.apiBaseUrl}/models`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${cfg.apiKey}` },
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      reachable = true;
+      if (response.status === 401 || response.status === 403) {
+        authState = "rejected";
+        detail = `Reachable, but the API key was rejected (HTTP ${response.status}).`;
+      } else if (response.status >= 200 && response.status < 300) {
+        authState = "ok";
+        const payload = await response.json().catch(() => ({}));
+        modelIds = (payload?.data || [])
+          .map((m) => m?.id)
+          .filter((v) => typeof v === "string");
+        detail = modelIds?.length
+          ? `Reachable, key accepted — ${modelIds.length} models listed.`
+          : "Reachable, key accepted.";
+      } else {
+        detail = `Reachable, but GET /models answered HTTP ${response.status} (some servers don't implement it — the chat check below decides).`;
+      }
+    } catch (e) {
+      detail =
+        e?.name === "AbortError"
+          ? "Connection timed out after 20s."
+          : `Connection failed: ${e?.message || e}`;
+    }
+    push("connection", reachable, detail, Date.now() - t0);
+    // Only emit an auth row when /models gave a DEFINITIVE answer; an
+    // inconclusive probe stays silent and the chat check decides.
+    if (authState !== "unknown") {
+      push("auth", authState === "ok", detail, Date.now() - t0);
+    }
+
+    if (!reachable) {
+      return { checks, allOk: false, embeddingMethod: cfg.embeddingMethod };
+    }
+
+    // 3. Chat model: a real 1-token completion — the only honest proof the
+    // model name is valid AND the key may use it.
+    const t1 = Date.now();
+    try {
+      await chatCompletion(
+        [
+          { role: "system", content: "You are a connection test. Reply with the single word: pong." },
+          { role: "user", content: "ping" },
+        ],
+        { ...cfg, chatModel: cfg.chatModel },
+      );
+      const listed = modelIds ? modelIds.includes(cfg.chatModel) : null;
+      push(
+        "chat_model",
+        true,
+        `Model "${cfg.chatModel}" completed a test reply.` +
+          (listed === false ? " (Not in the server's model list — verify the spelling.)" : ""),
+        Date.now() - t1,
+        { model: cfg.chatModel },
+      );
+    } catch (e) {
+      push("chat_model", false, `Model "${cfg.chatModel}" failed: ${e?.message || e}`, Date.now() - t1, {
+        model: cfg.chatModel,
+      });
+    }
+
+    // 4. Embeddings: only meaningful for the provider path. With the
+    // built-in embedder the knowledge base needs no endpoint at all.
+    if (cfg.embeddingMethod === "provider") {
+      const t2 = Date.now();
+      try {
+        await embedTexts(["connection test"], cfg);
+        push("embedding_model", true, `Embedding model "${cfg.embeddingModel}" returned a vector.`, Date.now() - t2, {
+          model: cfg.embeddingModel,
+        });
+      } catch (e) {
+        push("embedding_model", false, `Embedding model "${cfg.embeddingModel}" failed: ${e?.message || e}`, Date.now() - t2, {
+          model: cfg.embeddingModel,
+        });
+      }
+    } else {
+      push("embedding_model", true, "Built-in local embedder — no external endpoint needed.", 0, {
+        model: "builtin",
+        skipped: true,
+      });
+    }
+
+    return {
+      checks,
+      allOk: checks.every((c) => c.ok),
+      embeddingMethod: cfg.embeddingMethod,
+      chatModel: cfg.chatModel,
+    };
   }
 
   // ── Feature gate used by the support-request route ───────────────────────
@@ -1214,11 +1561,26 @@ export function createTicketAiService(deps) {
   }
 
   async function knowledgeStats() {
+    const cfg = await loadConfig();
     const [qa, docs] = await Promise.all([countKnowledge("qa"), countKnowledge("doc")]);
     const dimRow = await awaitMaybe(
       dbGetRow("SELECT MAX(dimensions) AS d FROM ai_knowledge"),
     );
-    return { qaCount: qa, docCount: docs, dimensions: dimRow?.d ? Number(dimRow.d) : null };
+    // Rows embedded by a DIFFERENT embedder than the currently selected one
+    // (provider model switch, provider↔builtin switch, or rows created
+    // before migration 052): invisible to retrieval until rebuilt.
+    const staleRow = await awaitMaybe(
+      dbGetRow("SELECT COUNT(*) AS n FROM ai_knowledge WHERE embedder IS NULL OR embedder <> ?", [
+        embedderTag(cfg),
+      ]),
+    );
+    return {
+      qaCount: qa,
+      docCount: docs,
+      dimensions: dimRow?.d ? Number(dimRow.d) : null,
+      embedder: embedderTag(cfg),
+      staleRows: Number(staleRow?.n || 0),
+    };
   }
 
   return {
@@ -1234,15 +1596,19 @@ export function createTicketAiService(deps) {
     stopAiSession,
     // knowledge
     listKnowledge,
+    getKnowledgeItem,
+    updateKnowledgeItem,
     ingestFile,
     ingestQaPair,
     deleteKnowledge,
     clearKnowledge,
+    rebuildEmbeddings,
     knowledgeStats,
     // pipeline
     onCustomerMessage,
     onStaffMessage,
     dryRun,
+    testProvider,
     escalateToOperator,
     shouldHandleNewTickets,
   };

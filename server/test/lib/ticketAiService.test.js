@@ -53,8 +53,12 @@ function makeDeps(overrides = {}) {
       kv.set(key, value);
       return true;
     },
-    dbGetRow: async (sql) => {
+    dbGetRow: async (sql, params = []) => {
       if (/MAX\(dimensions\)/.test(sql)) return { d: null };
+      if (/FROM ai_knowledge WHERE id/.test(sql)) {
+        const row = knowledge.find((k) => k.id === String(params[0]));
+        return row ? { ...row, embedding: JSON.stringify(row.embedding) } : null;
+      }
       return null;
     },
     dbGetAll: async (sql) => {
@@ -74,7 +78,29 @@ function makeDeps(overrides = {}) {
           content: params[5],
           chunk_index: params[6],
           embedding: JSON.parse(params[7] || "[]"),
+          embedder: params[9] ?? null,
         });
+        return 1;
+      }
+      if (/UPDATE ai_knowledge SET question/.test(sql)) {
+        const row = knowledge.find((k) => k.id === params[2]);
+        if (row) {
+          row.question = params[0];
+          row.answer = params[1];
+        }
+        return 1;
+      }
+      if (/UPDATE ai_knowledge SET content/.test(sql) && !/embedder/.test(sql)) {
+        const row = knowledge.find((k) => k.id === params[1]);
+        if (row) row.content = params[0];
+        return 1;
+      }
+      if (/UPDATE ai_knowledge SET embedding/.test(sql)) {
+        const row = knowledge.find((k) => k.id === params[3]);
+        if (row) {
+          row.embedding = JSON.parse(params[0] || "[]");
+          row.embedder = params[2] ?? null;
+        }
         return 1;
       }
       if (/DELETE FROM ai_knowledge WHERE id/.test(sql)) {
@@ -192,6 +218,63 @@ async function configuredService({ overrides = {}, fetchOpts } = {}) {
   return { svc, kv, knowledge, users, calls };
 }
 
+// dev.6 helpers ─ the staged provider tester needs a fetch mock whose
+// per-endpoint statuses are scriptable (reachable-but-bad-key, wrong model
+// name, dead embeddings endpoint, …).
+function providerTestHarness() {
+  return {
+    async makeService({ modelsStatus = 200, chatStatus = 200, embeddingStatus = 200 } = {}) {
+      const { createTicketAiService } = await import("../../lib/ticketAi.js");
+      const { deps } = makeDeps();
+      const fetchMock = vi.fn(async (url, options = {}) => {
+        if (String(url).endsWith("/models")) {
+          return {
+            ok: modelsStatus >= 200 && modelsStatus < 300,
+            status: modelsStatus,
+            json: async () => ({ data: [{ id: "test-chat" }] }),
+          };
+        }
+        if (String(url).endsWith("/chat/completions")) {
+          return {
+            ok: chatStatus >= 200 && chatStatus < 300,
+            status: chatStatus,
+            json: async () =>
+              chatStatus < 300
+                ? { choices: [{ message: { content: "pong" } }] }
+                : { error: { message: "model not found" } },
+          };
+        }
+        if (String(url).endsWith("/embeddings")) {
+          return {
+            ok: embeddingStatus >= 200 && embeddingStatus < 300,
+            status: embeddingStatus,
+            json: async () =>
+              embeddingStatus < 300
+                ? { data: [{ index: 0, embedding: [1, 0, 0] }] }
+                : { error: { message: "embed denied" } },
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      });
+      const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+      await svc.saveConfig({
+        enabled: true,
+        apiBaseUrl: "https://llm.example/v1",
+        apiKey: "sk-test-1234",
+        chatModel: "test-chat",
+        embeddingModel: "test-embed",
+      });
+      return svc;
+    },
+  };
+}
+
+async function createServiceWithFetch(fetchImpl) {
+  const { createTicketAiService } = await import("../../lib/ticketAi.js");
+  const { deps } = makeDeps();
+  return createTicketAiService({ ...deps, fetchImpl });
+}
+
 describe("ticket AI service — config", () => {
   test("masks the API key in the admin view but keeps providerReady", async () => {
     const { svc } = await configuredService();
@@ -276,10 +359,25 @@ describe("ticket AI service — knowledge ingestion", () => {
     expect(knowledge[1].question).toBe("Payment declined");
   });
 
-  test("unconfigured provider blocks ingestion with a clear error", async () => {
+  test("ingestion works with NO provider at all — the built-in local embedder", async () => {
+    // dev.6: embeddings are built in. A knowledge base can be built before
+    // any BYOK provider exists; the local embedder tags rows "builtin".
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, knowledge } = makeDeps();
+    const fetchMock = makeFetch();
+    const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    const result = await svc.ingestQaPair({ question: "q", answer: "a" });
+    expect(result.dimensions).toBe(512);
+    expect(knowledge[0].embedder).toBe("builtin");
+    // Zero provider calls were made for embedding.
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("provider-embedding method still requires a configured provider for ingestion", async () => {
     const { createTicketAiService } = await import("../../lib/ticketAi.js");
     const { deps } = makeDeps();
     const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ embeddingMethod: "provider" });
     await expect(
       svc.ingestQaPair({ question: "q", answer: "a" }),
     ).rejects.toThrow(/provider must be configured/i);
@@ -738,5 +836,175 @@ describe("ticket AI service — session lifecycle + hand-off", () => {
     // no session, no welcome, no hand-off noise
     expect(calls.aiState).toBeNull();
     expect(calls.messages).toHaveLength(0);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// dev.6 — built-in local embeddings, stale-row isolation, rebuild, knowledge
+// editing, and the staged BYOK provider tester.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("ticket AI service — built-in local embeddings (dev.6)", () => {
+  test("retrieval hits a builtin-embedded row and grounds the answer WITHOUT any provider embeddings call", async () => {
+    const { svc, knowledge, calls } = await configuredService();
+    await svc.ingestQaPair({
+      question: "چطور رمز عبورم را ریست کنم؟",
+      answer: "روی دکمه فراموشی رمز کلیک کنید.",
+    });
+    expect(knowledge[0].embedder).toBe("builtin");
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "رمز عبورم را ریست کنم",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.reason).toBe("answered");
+    // the answer names the KB answer the model was given
+    const aiMessage = calls.messages.at(-1);
+    expect(aiMessage.userId).toBe("ai-user");
+  });
+
+  test("stale rows (different embedder tag) are invisible to retrieval but reported", async () => {
+    const { svc, knowledge } = await configuredService();
+    // A row from the OLD provider-embeddings world (as migration 052 backfills).
+    knowledge.push({
+      id: "legacy-1",
+      kind: "qa",
+      question: "legacy row",
+      answer: "legacy answer",
+      title: null,
+      content: null,
+      chunk_index: null,
+      embedding: [1, 0, 0],
+      embedder: "provider",
+    });
+    const result = await svc.dryRun("anything at all");
+    expect(result.staleRows).toBe(1);
+    expect(result.sources).toHaveLength(0);
+    expect(result.reason).toBe("answered_general");
+  });
+
+  test("rebuildEmbeddings re-embeds every row with the current embedder", async () => {
+    const { svc, knowledge } = await configuredService();
+    knowledge.push({
+      id: "legacy-1",
+      kind: "qa",
+      question: "چطور رمز عبورم را ریست کنم؟",
+      answer: "روی دکمه فراموشی رمز کلیک کنید.",
+      title: null,
+      content: null,
+      chunk_index: null,
+      embedding: [1, 0, 0],
+      embedder: "provider",
+    });
+    const result = await svc.rebuildEmbeddings();
+    expect(result.updated).toBe(1);
+    expect(result.embedder).toBe("builtin");
+    expect(knowledge[0].embedder).toBe("builtin");
+    expect(knowledge[0].embedding).toHaveLength(512);
+    // After the rebuild the row participates in retrieval.
+    const dry = await svc.dryRun("چطور رمز عبورم را ریست کنم");
+    expect(dry.sources.length).toBe(1);
+  });
+
+  test("updateKnowledgeItem edits a QA pair and re-embeds it", async () => {
+    const { svc, knowledge } = await configuredService();
+    const { id } = await svc.ingestQaPair({ question: "old question", answer: "old answer" });
+    const updated = await svc.updateKnowledgeItem(id, {
+      question: "new question about invoices",
+      answer: "new answer",
+    });
+    expect(updated.question).toBe("new question about invoices");
+    expect(updated.answer).toBe("new answer");
+    expect(knowledge[0].question).toBe("new question about invoices");
+    expect(knowledge[0].embedder).toBe("builtin");
+    // The re-embedded row matches the new question in retrieval.
+    const dry = await svc.dryRun("new question about invoices");
+    expect(dry.sources.some((s) => s.question === "new question about invoices")).toBe(true);
+  });
+
+  test("updateKnowledgeItem 404s on a missing id and rejects blank QA fields", async () => {
+    const { svc } = await configuredService();
+    await expect(svc.updateKnowledgeItem("nope")).rejects.toMatchObject({ status: 404 });
+    const { id } = await svc.ingestQaPair({ question: "q", answer: "a" });
+    await expect(svc.updateKnowledgeItem(id, { answer: "" })).rejects.toMatchObject({ status: 400 });
+  });
+});
+
+describe("ticket AI service — BYOK provider tester (dev.6)", () => {
+  test("all-green provider: connection, auth, chat model pass; builtin embeddings reported", async () => {
+    const { makeService } = providerTestHarness();
+    const svc = await makeService({ modelsStatus: 200, chatStatus: 200 });
+    const result = await svc.testProvider();
+    expect(result.allOk).toBe(true);
+    const ids = result.checks.map((c) => c.id);
+    expect(ids).toContain("connection");
+    expect(ids).toContain("auth");
+    expect(ids).toContain("chat_model");
+    expect(ids).toContain("embedding_model");
+    const embeddingCheck = result.checks.find((c) => c.id === "embedding_model");
+    expect(embeddingCheck.skipped).toBe(true);
+  });
+
+  test("a server without /models: auth is inconclusive (no row) — the chat call is the verdict", async () => {
+    const { svc } = await configuredService(); // makeFetch answers 404 on /models
+    const result = await svc.testProvider();
+    expect(result.checks.find((c) => c.id === "auth")).toBeUndefined();
+    expect(result.checks.find((c) => c.id === "chat_model").ok).toBe(true);
+    expect(result.allOk).toBe(true);
+  });
+
+  test("unreachable provider: connection fails and later checks are skipped", async () => {
+    const failing = async () => {
+      throw new Error("ECONNREFUSED");
+    };
+    const broken = await createServiceWithFetch(failing);
+    const result = await broken.testProvider();
+    expect(result.allOk).toBe(false);
+    expect(result.checks).toHaveLength(1);
+    expect(result.checks[0].id).toBe("connection");
+    expect(result.checks[0].ok).toBe(false);
+    expect(result.checks[0].detail).toContain("ECONNREFUSED");
+  });
+
+  test("bad API key: reachable but auth fails, reported honestly", async () => {
+    const { makeService } = providerTestHarness();
+    const svc = await makeService({ modelsStatus: 401 });
+    const result = await svc.testProvider();
+    expect(result.allOk).toBe(false);
+    const auth = result.checks.find((c) => c.id === "auth");
+    expect(auth.ok).toBe(false);
+    expect(auth.detail).toContain("401");
+  });
+
+  test("wrong chat model name: connection + auth pass, chat model fails", async () => {
+    const { makeService } = providerTestHarness();
+    const svc = await makeService({ modelsStatus: 200, chatStatus: 404 });
+    const result = await svc.testProvider();
+    const auth = result.checks.find((c) => c.id === "auth");
+    const chat = result.checks.find((c) => c.id === "chat_model");
+    expect(auth.ok).toBe(true);
+    expect(chat.ok).toBe(false);
+  });
+
+  test("provider embedding method tests the embeddings endpoint", async () => {
+    const { makeService } = providerTestHarness();
+    const svc = await makeService({ modelsStatus: 200, chatStatus: 200, embeddingStatus: 500 });
+    await svc.saveConfig({ embeddingMethod: "provider" });
+    const result = await svc.testProvider();
+    const emb = result.checks.find((c) => c.id === "embedding_model");
+    expect(emb.ok).toBe(false);
+    expect(emb.detail).toContain("embed denied");
+  });
+
+  test("no base URL: an honest connection failure without any fetch", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const fetchMock = makeFetch();
+    const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    const result = await svc.testProvider({ apiBaseUrl: "" });
+    expect(result.allOk).toBe(false);
+    expect(result.checks[0].id).toBe("connection");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

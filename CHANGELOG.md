@@ -1,3 +1,41 @@
+## 1.9.1-dev.6
+
+### Added
+
+- 🧠 **Built-in local embeddings — the RAG layer no longer needs an external embeddings service at all.** Field report: the owner could only ever provide an API key/base URL/chat model and rightly demanded that the embedding machinery "must exist inside the project, not on an external service". A dependency-free local embedder (`server/lib/localEmbedder.js`) is now the default: light Persian-aware normalization (Arabic→Persian letter folding, diacritics stripped, ZWNJ as separator), word tokens (weight 2) + character trigrams (weight 1) hashed FNV-1a into a 512-dim vector, sublinear TF, L2-normalized — cosine-ranked exactly like before, but in-process, deterministic, offline, zero cost. Owners who specifically want a semantic embedding model can still switch `embeddingMethod` to "provider". The knowledge base can now be built BEFORE any provider is configured, and knowledge ingestion no longer blocks on provider credentials.
+- 🧪 **A real staged provider connection tester** in the admin panel («تست اتصال»): checks AI-server reachability, API-key health (via /models), chat-model correctness (an actual 1-token completion) and — with provider embeddings — the embeddings model, reporting each check with its own pass/fail, detail and latency. Runs against the values currently in the form, so a draft can be tested before saving. A server without /models doesn't produce a fake auth verdict — the chat call decides.
+- ✏️ **Knowledge entries are now fully managed**: every entry (Q&A pair or document chunk) can be viewed, EDITED and deleted from the panel; saving an edit re-embeds the row with the current embedder so the change is immediately live in retrieval. A one-click «Rebuild embeddings» action re-embeds the whole knowledge base from stored text (no re-upload) — the cure after switching embedder or embedding model.
+
+### Fixed
+
+- 🟢 **The pipeline test box is honest now.** Field report: "هرچی می‌زنی سبز نشون می‌ده" (whatever you run, it shows green). Root cause: the panel read the raw fetch Response as if it were parsed JSON, so the real verdict never reached the UI and a generic green "Answers" badge was all it could show. Every POST/PUT body is parsed now; "answered" (grounded in knowledge) is green, "answered without knowledge" is orange, escalations orange-red, and the answer's knowledge sources with their similarity scores are listed.
+- 🪤 **Stale embeddings can never silently poison retrieval.** Every knowledge row is tagged (migration 052) with the embedder that produced it (`builtin` / `provider:<model>`); retrieval never mixes vectors across embedders, stranded rows are counted in the stats and surfaced as a warning banner + in test results, and the rebuild action converts them.
+- 🤖 **The assistant stops ducking every question.** The system prompt's escalation triggers were so broad ("account-specific issues, complaints, access problems…") that models handed almost any real support question to an operator. Escalation is now a LAST resort: only when the customer explicitly asks for a human, or the model genuinely has no useful answer; otherwise it answers (asking a clarifying question when details are missing).
+
+### Changed
+
+- 📖 Admin-panel copy updated (EN + FA): embedding-method selector with honest guidance, similarity-threshold hints per method, tester labels, stale-row warnings.
+- Tests: new suites for the local embedder (Persian folding, morphology, determinism), builtin-embedding retrieval, stale-row isolation, rebuild, knowledge editing and the staged provider tester (7 scripted provider scenarios); migration 052 real-PG suite; AiTab browser tests for the tester panel, stale banner + rebuild and the edit modal — server 191 files / 1852 tests green on Postgres 16.2; client 1143 passed (only the 5 pre-existing browser-badge flakes); worker 7 files / 38 green; client lint clean (2 pre-existing warnings); vite production build clean.
+
+**خلاصهٔ فارسی:**
+
+### افزوده‌شدن
+
+- 🧠 **embedding داخلی و محلی — لایهٔ RAG دیگر به هیچ سرویس خارجی برای embedding نیاز ندارد.** گزارش میدانی: کاربر فقط می‌توانست کلید API و آدرس و مدل گفت‌وگو بدهد و درست مطالبه می‌کرد که «embedding و این لازمه‌های RAG باید داخل خود پروژه باشد نه روی سرویس خارجی». حالا یک embedder محلی بدون هیچ وابستگی (`server/lib/localEmbedder.js`) پیش‌فرض است: نرمال‌سازی فارسی‌آگاه (یکسان‌سازی ی/ك عربی با ی/ک فارسی، حذف اعراب، نیم‌فاصله به‌عنوان جداکننده)، توکن واژه (وزن ۲) + تری‌گرام حرفی (وزن ۱) با هش FNV-1a در بردار ۵۱۲بعدی، TF زیرخطی و نرمال‌سازی L2 — رتبه‌بندی کسینوسی مثل قبل، اما داخل خود سرور، قطعی، آفلاین و بدون هزینه. هر کس واقعاً مدل embedding معنایی می‌خواهد می‌تواند `embeddingMethod` را روی «سرویس‌دهنده» بگذارد. مخزن دانش حتی قبل از پیکربندی سرویس‌دهنده هم قابل ساخت است و درج دانش دیگر به اعتبارنامه گره ندارد.
+- 🧪 **آزمایشگر واقعی و مرحله‌به‌مرحلهٔ اتصال سرویس‌دهنده** در پنل مدیریت («تست اتصال»): بررسی دسترس‌پذیری سرور هوش مصنوعی، سلامت توکن (با /models)، درستی مدل گفت‌وگو (یک completion واقعی) و — در حالت embedding سرویس‌دهنده — مدل embeddings؛ هر آزمایش با نتیجهٔ موفق/ناموفق، جزئیات و زمان خودش گزارش می‌شود. آزمایش روی مقادیر همین فرم اجرا می‌شود، یعنی می‌توانید قبل از ذخیره، پیش‌نویس را تست کنید. سروری که /models ندارد حکم جعلی سلامت توکن نمی‌گیرد — فراخوان واقعی مدل داور است.
+- ✏️ **مدخل‌های دانش حالا کاملاً مدیریت‌شدنی‌اند**: هر مدخل (پرسش‌وپاسخ یا قطعهٔ سند) در پنل دیده‌شدنی، ویرایش‌شدنی و حذف‌شدنی است؛ ذخیرهٔ ویرایش، مدخل را با embedder فعلی دوباره embed می‌کند و تغییر بلافاصله در بازیابی اثر می‌گذارد. دکمهٔ «بازسازی embeddingها» با یک کلیک همهٔ مخزن دانش را از متن ذخیره‌شده دوباره embed می‌کند (بدون بارگذاری مجدد) — درمان تغییر embedder یا مدل embedding.
+
+### رفع اشکال
+
+- 🟢 **جعبهٔ آزمایش خط پردازش صادق شد.** گزارش میدانی: «هرچی می‌زنی سبز نشون می‌ده». ریشه: پنل، پاسخ خام fetch را انگار JSON تجزیه‌شده می‌خواند؛ نتیجهٔ واقعی هرگز به رابط نمی‌رسید و فقط یک نشان سبز عمومیِ «پاسخ می‌دهد» نمایش داده می‌شد. حالا همهٔ بدنه‌های POST/PUT تجزیه می‌شوند؛ «پاسخ مستند به مخزن دانش» سبز است، «پاسخ بدون دانش» نارنجی، ارجاع نارنجی‌قرمز، و منابع دانشی پاسخ با امتیاز شباهت‌شان فهرست می‌شوند.
+- 🪤 **embeddingهای کهنه هرگز بی‌سروصدا بازیابی را مسموم نمی‌کنند.** هر ردیف دانش برچسبِ embedder سازنده‌اش را دارد (مهاجرت ۰۵۲: `builtin` / `provider:<model>`)؛ بازیابی هرگز بردارِ دو embedder متفاوت را با هم مقایسه نمی‌کند، ردیف‌های بی‌سرپناه در آمار شمرده می‌شوند، به‌شکل هشدار و در نتیجهٔ آزمایش ظاهر می‌شوند و با «بازسازی» تبدیل می‌شوند.
+- 🤖 **دستیار دیگر از زیر هر سؤالی طفره نمی‌رود.** محرک‌های ارجاع در پرامپت سیستم آن‌قدر کلی بود («مسائل مربوط به حساب، شکایت، مشکل دسترسی…») که مدل تقریباً هر سؤال واقعیِ پشتیبانی را به اپراتور می‌سپرد. ارجاع حالا آخرین راه است: فقط وقتی مشتری صریحاً انسان بخواهد یا مدل واقعاً هیچ پاسخ مفیدی نداشته باشد؛ در غیر این صورت پاسخ می‌دهد (و برای جزئیات نقص، سؤال شفاف‌سازی می‌پرسد).
+
+### تغییرات
+
+- 📖 متن‌های پنل مدیریت به‌روز شد (انگلیسی + فارسی): انتخابگر روش embedding با راهنمای صادقانه، راهنمای حداقل شباهت برای هر روش، برچسب‌های آزمایشگر، هشدار ردیف‌های کهنه.
+- تست‌ها: مجموعه‌های تازه برای embedder محلی (یکسان‌سازی فارسی، ریخت‌شناسی، قطعیت)، بازیابی با embedding داخلی، جداسازی ردیف کهنه، بازسازی، ویرایش دانش و آزمایشگر مرحله‌ای سرویس‌دهنده (۷ سناریو)، مجموعهٔ واقعی PG برای مهاجرت ۰۵۲ و تست‌های مرورگری AiTab برای پنل آزمایشگر، هشدار کهنه + بازسازی و مودال ویرایش — سرور ۱۹۱ فایل / ۱۸۵۲ تست سبز روی Postgres 16.2؛ کلاینت ۱۱۴۳ سبز (فقط ۵ فلِیک مرورگریِ از قبل موجود)؛ ورکر ۷ فایل / ۳۸ سبز؛ لینت کلاینت پاک (۲ هشدارِ از قبل موجود)؛ بیلد پروداکشن vite پاک.
+
 ## 1.9.1-dev.5
 
 ### Fixed
