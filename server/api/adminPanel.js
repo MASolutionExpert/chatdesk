@@ -1622,8 +1622,8 @@ function registerAdminPanelRoutes(app, deps) {
     const limit   = Number(req.query.limit  || 200);
     const offset  = Number(req.query.offset || 0);
     const search  = String(req.query.search || "").trim();
-    const sortBy  = ["id", "name", "type", "group_visibility", "created_at", "member_count", "message_count"].includes(req.query.sortBy)
-      ? req.query.sortBy : "id";
+    const sortBy  = ["id", "name", "type", "group_visibility", "created_at", "member_count", "message_count", "last_message_at"].includes(req.query.sortBy)
+      ? req.query.sortBy : "last_message_at";
     const sortDir = String(req.query.sortDir || "").toLowerCase() === "asc" ? "ASC" : "DESC";
     const typeFilter = ["group", "channel", "dm", "support"].includes(req.query.type) ? req.query.type : null;
     const visibilityFilter = ["public", "private"].includes(req.query.visibility) ? req.query.visibility : null;

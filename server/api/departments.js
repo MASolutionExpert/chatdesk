@@ -721,6 +721,12 @@ function registerDepartmentRoutes(app, deps) {
       await awaitMaybe(addChatMember(req.params.chatId, target.id, "member"));
       await awaitMaybe(setChatMemberRole(req.params.chatId, target.id, "owner"));
       await awaitMaybe(setTicketOperatorByChatId(req.params.chatId, target.id));
+      // Ticket AI layer: a referral ends the AI session for good — the
+      // assistant is not a member of the referral group, so the customer
+      // talks to the staff directly from here on. Fire-and-forget.
+      if (typeof ticketAiService?.stopAiSession === "function") {
+        void ticketAiService.stopAiSession(req.params.chatId).catch(() => {});
+      }
 
       // In-thread system message so both sides see the handoff in context.
       const referralName = target.nickname || target.username;

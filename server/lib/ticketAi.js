@@ -132,6 +132,7 @@ export function createTicketAiService(deps) {
     pickOperatorForDepartment,
     getDepartmentById,
     // Chat plumbing (db.js)
+    findChatById,
     listChatMembers,
     // Messaging (db.js + publication stack)
     createMessage,
@@ -588,7 +589,7 @@ export function createTicketAiService(deps) {
       // notification contract the operator relies on.
       const referralName = operator.nickname || operator.username;
       const handoffNote =
-        `پاسخ‌گویی این گفت‌وگو اکنون بر عهدهٔ همکار ما «${referralName}» است؛ به‌زودی پاسخ شما را دریافت می‌کنید.\n—\n` +
+        `گفت‌وگوی شما اکنون به همکار ما «${referralName}» سپرده شد؛ به‌زودی پاسخ خود را دریافت می‌کنید.\n—\n` +
         `Your conversation is now with our colleague "${referralName}" — they will reply to you shortly.`;
       const messageId = await awaitMaybe(
         postAiMessage(chatId, aiUser, handoffNote),
@@ -743,6 +744,23 @@ export function createTicketAiService(deps) {
   }
 
   /**
+   * The assistant lives ONLY in the ticket window (the DM-shaped support
+   * thread). A REFERRED ticket is a support GROUP — the assistant must never
+   * speak there. Belt-and-braces on top of the refer route's stopAiSession:
+   * even if a session somehow survived the referral, both entry points
+   * refuse to answer inside the group shape.
+   */
+  async function isReferredGroup(chatId) {
+    if (typeof findChatById !== "function") return false;
+    const chat = await awaitMaybe(findChatById(chatId));
+    return Boolean(
+      chat &&
+        String(chat.type || "").toLowerCase() === "group" &&
+        String(chat.channel || "").toLowerCase() === "support",
+    );
+  }
+
+  /**
    * Begin (or restart) an AI session on a ticket: flip ai_active on, reset
    * the per-session reply counter, and post the welcome message. The
    * welcome NEVER consumes AI tokens — it is posted straight from the
@@ -757,6 +775,12 @@ export function createTicketAiService(deps) {
       if (!ticket) return { started: false, reason: "not_a_ticket" };
       if (String(ticket.status || "").toLowerCase() === "closed") {
         return { started: false, reason: "ticket_closed" };
+      }
+      if (await isReferredGroup(chatId)) {
+        // A referred (group-shaped) ticket never re-opens an AI session —
+        // the assistant is not a member of the referral group.
+        await awaitMaybe(setTicketAiStateByChatId(chatId, false));
+        return { started: false, reason: "referred_group" };
       }
       await awaitMaybe(setTicketAiStateByChatId(chatId, true));
       const aiUser = await ensureAiUser();
@@ -831,6 +855,12 @@ export function createTicketAiService(deps) {
       if (!state.ticket) return { handled: false, reason: "not_a_ticket" };
       if (String(state.ticket?.status || "").toLowerCase() === "closed") {
         return { handled: false, reason: "ticket_closed" };
+      }
+      if (await isReferredGroup(chatId)) {
+        // Referred group: the customer talks to the staff directly — the
+        // assistant never answers here, and a stale session is shut down.
+        if (state.active) await awaitMaybe(setTicketAiStateByChatId(chatId, false));
+        return { handled: false, reason: "referred_group" };
       }
       // Only plain customers drive the assistant; staff messages never do.
       const senderRole = String(user?.role || "").toLowerCase();

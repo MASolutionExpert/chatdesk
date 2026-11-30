@@ -1,3 +1,29 @@
+## 1.9.1-dev.4
+
+### Fixed
+
+- 🗣️ **The human-support hand-off note now reads naturally in Persian.** When a customer presses «درخواست پشتیبانی انسانی», the assistant's in-thread note is rewritten: «گفت‌وگوی شما اکنون به همکار ما «فلانی» سپرده شد؛ به‌زودی پاسخ خود را دریافت می‌کنید.» — the English half is unchanged ("Your conversation is now with our colleague «Bob» — they will reply to you shortly.").
+- 🚫 **The AI is now GUARANTEED absent from referral groups.** The assistant was already exclusive to the ticket window (messenger chats and ordinary groups never had it), but a referral left the AI session flag on — so the assistant could still answer inside the referral group. Two layers close that hole: the refer route ends the AI session (`stopAiSession`) the moment the referral lands, and the service itself refuses to start or answer a session on a referred (support-group-shaped) ticket — any stale session is shut down on sight.
+- 🔁 **"Contact support" after a referral always opens a NEW ticket** — the referred thread is a group and support-request reuse only matches DM-shaped threads, so the customer pressing «تماس با پشتیبانی» again gets a fresh, fairly-routed ticket (verified behavior, now pinned by tests).
+
+### Changed
+
+- 📊 **The admin chats list is ordered newest-activity-first.** The admin panel's Conversations tab now sorts by **last activity** by default: the conversation that just received a message sits at the top and the list descends by time to the oldest at the bottom (previously the default sort was chat id — the list read as jumbled). Messageless chats sink last regardless of direction (`NULLS LAST`, chat id as tiebreak). A sortable **"Last activity"** column was added to the desktop table and the mobile cards, served by a new `last_message_at` field (whitelisted server-side).
+- Tests: refer-route test pins that a referral ends the AI session; service tests pin the referred-group guard on `startAiSession`/`onCustomerMessage` (stale session deactivated, nothing posted) + the DM-shaped ticket still starts + the rewritten hand-off note wording; a real-Postgres ordering suite pins `last_message_at` DESC/ASC (newest first, messageless last, deleted messages stop counting as activity) — server 189 files / 1818 tests green on Postgres 16.2; client 1140 passed (only the 5 pre-existing browser-badge flakes); worker 7 files / 38 green; client lint clean (2 pre-existing warnings); vite production build clean.
+
+**خلاصهٔ فارسی:**
+
+### رفع اشکال
+
+- 🗣️ **نامهٔ تحویلِ پشتیبانی انسانی حالا در فارسی روان است.** وقتی مشتری «درخواست پشتیبانی انسانی» می‌زند، پیامِ دستیار در گفت‌وگو بازنویسی شد: «گفت‌وگوی شما اکنون به همکار ما «فلانی» سپرده شد؛ به‌زودی پاسخ خود را دریافت می‌کنید.» — بخش انگلیسی بدون تغییر است.
+- 🚫 **حضور هوش مصنوعی در گروه‌های ارجاعی از این به بعد تضمین‌شده صفر است.** دستیار همیشه فقط در پنجرهٔ تیکت بود (گفت‌وگوهای مسنجری و گروه‌های عادی هرگز هوش مصنوعی نداشتند)، اما پرچم نشست هوش مصنوعی هنگام ارجاع روشن می‌ماند — پس دستیار می‌توانست داخل گروه ارجاعی هم جواب بدهد. این حفره با دو لایه بسته شد: مسیر ارجاع همان لحظه نشست هوش مصنوعی را می‌بندد (`stopAiSession`) و خود سرویس نیز روی تیکتِ ارجاع‌شده (شکل گروهی) از شروع یا پاسخ‌دادن نشست خودداری می‌کند و هر نشستِ جامانده را در همان نگاه خاموش می‌کند.
+- 🔁 **«تماس با پشتیبانی» بعد از ارجاع همیشه یک تیکتِ تازه باز می‌کند** — رشتهٔ ارجاع‌شده گروه شده و بازیابیِ درخواستِ پشتیبانی فقط رشته‌های دو-نفره را می‌یابد؛ پس مشتری با زدن دوبارهٔ دکمه، تیکتِ تازه با تخصیصِ عادلانه می‌گیرد (رفتار تأییدشده، اکنون با تست هم پین شد).
+
+### تغییرات
+
+- 📊 **فهرست گفتگوهای پنل مدیریت بر اساس آخرین فعالیت، جدیدترین‌اول مرتب می‌شود.** بخش «گفتگوها» در پنل مدیریت به‌طور پیش‌فرض بر اساس **آخرین فعالیت** مرتب می‌شود: گفت‌وگویی که همین حالا پیام گرفته بالای فهرست است و فهرست به‌ترتیب زمان به سمت قدیمی‌ترین‌ها در پایین می‌رود (قبلاً مرتب‌سازی پیش‌فرض شناسهٔ چت بود و فهرست درهم می‌افتاد). گفت‌وگوهای بدون پیام در هر دو جهت تهِ فهرست می‌روند (`NULLS LAST`، گره‌گشا شناسهٔ چت). ستون قابل‌مرتب‌سازیِ **«آخرین فعالیت»** به جدول دسکتاپ و کارت‌های موبایل اضافه شد که از فیلد جدید `last_message_at` سرو می‌شود.
+- تست‌ها: تستِ مسیر ارجاع پین می‌کند که ارجاع نشست هوش مصنوعی را می‌بندد؛ تست‌های سرویس نگهبانِ گروهِ ارجاعی را روی `startAiSession`/`onCustomerMessage` پین می‌کنند (نشستِ جامانده خاموش می‌شود، هیچ پیامی پست نمی‌شود) + تیکتِ دو-نفره هنوز نشست شروع می‌کند + متن بازنویسی‌شدهٔ نامهٔ تحویل؛ یک مجموعهٔ مرتب‌سازی روی Postgres واقعی رفتار `last_message_at` در DESC/ASC را پین می‌کند (جدیدترین اول، بدون‌پیام‌ها آخر، پیامِ حذف‌شده دیگر فعالیت حساب نمی‌شود) — سرور ۱۸۹ فایل / ۱۸۱۸ تست سبز روی Postgres 16.2؛ کلاینت ۱۱۴۰ سبز (فقط ۵ فلِیک مرورگریِ از قبل موجود)؛ ورکر ۷ فایل / ۳۸ سبز؛ لینت کلاینت پاک (۲ هشدارِ از قبل موجود)؛ بیلد پروداکشن vite پاک.
+
 ## 1.9.1-dev.3
 
 ### Fixed

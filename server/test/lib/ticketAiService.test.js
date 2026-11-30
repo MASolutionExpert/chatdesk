@@ -533,6 +533,56 @@ describe("ticket AI service — session lifecycle + hand-off", () => {
     expect(calls.aiState).toBeNull();
   });
 
+  test("startAiSession refuses a referred (group-shaped) ticket", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    // A referred ticket is a support GROUP — the assistant is not a member.
+    deps.findChatById = async () => ({ id: "chat-1", type: "group", channel: "support" });
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ enabled: true });
+    const result = await svc.startAiSession({ chatId: "chat-1" });
+    expect(result.started).toBe(false);
+    expect(result.reason).toBe("referred_group");
+    // any stale session is shut down, no welcome is posted
+    expect(calls.aiState?.active).toBe(false);
+    expect(calls.messages).toHaveLength(0);
+  });
+
+  test("startAiSession still works on the DM-shaped ticket (group guard is support-only)", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    deps.findChatById = async () => ({ id: "chat-1", type: "dm", channel: "support" });
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ enabled: true });
+    const result = await svc.startAiSession({ chatId: "chat-1" });
+    expect(result.started).toBe(true);
+  });
+
+  test("onCustomerMessage never answers inside a referred group and shuts a stale session down", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    // ticket fixture starts aiActive: true — a session that survived the
+    // referral must be deactivated, and no answer/welcome may be posted.
+    deps.findChatById = async () => ({ id: "chat-1", type: "group", channel: "support" });
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test-1234",
+      chatModel: "test-chat",
+      embeddingModel: "test-embed",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "hello",
+    });
+    expect(result.handled).toBe(false);
+    expect(result.reason).toBe("referred_group");
+    expect(calls.aiState?.active).toBe(false);
+    expect(calls.messages).toHaveLength(0);
+  });
+
   test("escalateToOperator deactivates and pings the ASSIGNED operator (no re-routing)", async () => {
     const { svc, calls } = await configuredService();
     const result = await svc.escalateToOperator("chat-1", { source: "customer_request" });
@@ -545,6 +595,10 @@ describe("ticket AI service — session lifecycle + hand-off", () => {
     expect(calls.membersAdded).toHaveLength(0);
     // In-thread handoff note (normal message) + ticket_updated broadcast + operator push.
     expect(calls.messages.some((m) => !m.system && m.body.includes("Bob"))).toBe(true);
+    // Field-requested Persian wording: "به‌زودی پاسخ خود را دریافت می‌کنید".
+    const handoffNote = calls.messages.find((m) => !m.system && m.body.includes("Bob"));
+    expect(handoffNote.body).toContain("به‌زودی پاسخ خود را دریافت می‌کنید");
+    expect(handoffNote.body).toContain('Your conversation is now with our colleague "Bob"');
     expect(calls.events.some((e) => e.type === "ticket_updated" && e.referred)).toBe(true);
     expect(calls.pushed).toContain("bob");
     // the audit trail records the hand-off

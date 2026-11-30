@@ -1473,6 +1473,7 @@ const ticketAiService = createTicketAiService({
   pickOperatorForDepartment,
   getDepartmentById,
   listChatMembers,
+  findChatById,
   createMessage,
   listRecentMessages: (chatId, limit) =>
     getMessages(chatId, { limit: Math.max(2, Number(limit || 8) + 2) }),

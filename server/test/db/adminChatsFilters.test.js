@@ -29,11 +29,16 @@ const {
   createChat,
   createUser,
   addChatMember,
+  createMessage,
   run,
   getRow,
 } = await import("../../db.js");
 
 const STAMP = Date.now();
+
+async function setMessageCreatedAt(messageId, value) {
+  await run("UPDATE chat_messages SET created_at = ? WHERE id = ?", [value, messageId]);
+}
 
 async function setCreatedAt(chatId, value) {
   await run("UPDATE chats SET created_at = ? WHERE id = ?", [value, chatId]);
@@ -174,5 +179,57 @@ describe("adminListChats — createdFrom / createdTo window", () => {
     const b = await getRow("SELECT created_at FROM chats WHERE id = ?", [isoRowId]);
     expect(String(a.created_at)).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
     expect(String(b.created_at)).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+  });
+});
+
+describe("adminListChats — last activity ordering", () => {
+  test("sortBy=last_message_at DESC puts the newest activity first and sinks messageless chats last", async () => {
+    const user = { id: await createUser(`adm_chats_activity_u_${STAMP}`, "password123") };
+
+    const oldActive = await createChat("dm", "dm", { channel: "direct" });
+    await addChatMember(oldActive, user.id, "member");
+    const freshActive = await createChat("dm", "dm", { channel: "direct" });
+    await addChatMember(freshActive, user.id, "member");
+    const silent = await createChat("dm", "dm", { channel: "direct" });
+    await addChatMember(silent, user.id, "member");
+
+    const mOld = await createMessage(oldActive, user.id, "older message");
+    const mFresh = await createMessage(freshActive, user.id, "newer message");
+    // Stamps are second-resolution — pin them so the ordering is exact.
+    await setMessageCreatedAt(mOld, "2025-01-01 10:00:00");
+    await setMessageCreatedAt(mFresh, "2025-01-02 10:00:00");
+
+    const res = await adminListChats({ sortBy: "last_message_at", sortDir: "DESC", limit: 500 });
+    const ids = (res.chats || []).map((c) => String(c.id));
+    const posOld = ids.indexOf(String(oldActive));
+    const posFresh = ids.indexOf(String(freshActive));
+    const posSilent = ids.indexOf(String(silent));
+
+    // newest activity at the top, older below
+    expect(posFresh).toBeLessThan(posOld);
+    // messageless chats sink below every chat that has activity (NULLS LAST)
+    expect(posOld).toBeLessThan(posSilent);
+    expect(posFresh).toBeLessThan(posSilent);
+
+    // the payload carries the last-activity stamp for the admin UI
+    const freshRow = (res.chats || []).find((c) => String(c.id) === String(freshActive));
+    expect(freshRow.last_message_at).toBeTruthy();
+    const silentRow = (res.chats || []).find((c) => String(c.id) === String(silent));
+    expect(silentRow.last_message_at ?? null).toBeNull();
+  });
+
+  test("sortBy=last_message_at ASC keeps messageless chats at the bottom too", async () => {
+    const user = { id: await createUser(`adm_chats_activity_v_${STAMP}`, "password123") };
+    const active = await createChat("dm", "dm", { channel: "direct" });
+    await addChatMember(active, user.id, "member");
+    const silent = await createChat("dm", "dm", { channel: "direct" });
+    await addChatMember(silent, user.id, "member");
+
+    await createMessage(active, user.id, "the only active chat");
+
+    const res = await adminListChats({ sortBy: "last_message_at", sortDir: "ASC", limit: 500 });
+    const ids = (res.chats || []).map((c) => String(c.id));
+    // ASC: the active chat comes before the messageless ones (NULLS LAST).
+    expect(ids.indexOf(String(active))).toBeLessThan(ids.indexOf(String(silent)));
   });
 });

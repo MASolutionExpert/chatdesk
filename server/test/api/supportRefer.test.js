@@ -329,6 +329,36 @@ describe("ticket referral at the API layer", () => {
 
   // ─── refer: happy paths ────────────────────────────────────────────────────
 
+  test("referring a ticket ends the AI session — the assistant is not a member of the referral group", async () => {
+    const stopCalls = [];
+    const { app } = createTestApp({
+      chat: dmTicketChat,
+      members: defaultMembers,
+      memberRoles: defaultMemberRoles,
+      ticket: openTicket,
+      deps: {
+        ticketAiService: {
+          stopAiSession: async (chatId) => {
+            stopCalls.push(chatId);
+            return { stopped: true };
+          },
+        },
+      },
+    });
+    const cookie = await loginCookie(app, "bob");
+
+    const res = await request(app)
+      .post(`/api/support/tickets/${ticketChatId}/refer`)
+      .set("Cookie", cookie)
+      .send({ creator: "bob", operatorUsername: "carol" });
+
+    expect(res.status).toBe(200);
+    // The AI session was shut down for this ticket — the customer talks to
+    // the staff directly from here on, and the AI never answers in the
+    // referral group.
+    expect(stopCalls).toEqual([ticketChatId]);
+  });
+
   test("referring a DM-shaped ticket converts it into a shared support group", async () => {
     const { app, calls, chatState, ticketState } = createTestApp({
       chat: dmTicketChat,

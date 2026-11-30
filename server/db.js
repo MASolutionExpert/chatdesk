@@ -4365,7 +4365,7 @@ export function adminListChats({
 }) {
   const safeLimit  = Math.max(1, Math.min(500, Number(limit) || 200));
   const safeOffset = Math.max(0, Number(offset) || 0);
-  const safeSortBy  = ["id", "name", "type", "group_visibility", "created_at", "member_count", "message_count"].includes(sortBy) ? sortBy : "id";
+  const safeSortBy  = ["id", "name", "type", "group_visibility", "created_at", "member_count", "message_count", "last_message_at"].includes(sortBy) ? sortBy : "id";
   const safeSortDir = sortDir === "ASC" ? "ASC" : "DESC";
 
   // DM chats have no meaningful name of their own; expose the member
@@ -4382,6 +4382,10 @@ export function adminListChats({
       participantsExpr,
       dbKnex.raw("(SELECT COUNT(*) FROM chat_members WHERE chat_id = c.id) AS member_count"),
       dbKnex.raw("(SELECT COUNT(*) FROM chat_messages WHERE chat_id = c.id) AS message_count"),
+      // Last activity = the newest message timestamp in the conversation
+      // (NULL when the chat has no messages yet) — lets the admin panel
+      // order the list "newest activity first".
+      dbKnex.raw("(SELECT MAX(created_at) FROM chat_messages WHERE chat_id = c.id) AS last_message_at"),
       "owner.id as owner_id", "owner.username as owner_username", "owner.nickname as owner_nickname",
       "owner.avatar_url as owner_avatar_url", "owner.color as owner_color",
       "owner.verified as owner_verified", "owner.role as owner_role",
@@ -4462,6 +4466,12 @@ export function adminListChats({
     // Case-insensitive sort via LOWER() (Postgres has no COLLATE NOCASE).
     const sortExpr = `LOWER(c.${safeSortBy}) ${safeSortDir}`;
     qb = qb.orderByRaw(sortExpr);
+  } else if (safeSortBy === "last_message_at") {
+    // Newest activity first on DESC — a conversation that just received a
+    // message rises to the top. Messageless chats sink to the bottom
+    // regardless of direction (NULLS LAST), and id is the stable tiebreak.
+    qb = qb.orderByRaw(`last_message_at ${safeSortDir} NULLS LAST`)
+      .orderBy("c.id", safeSortDir === "ASC" ? "ASC" : "DESC");
   } else {
     qb = qb.orderBy(`c.${safeSortBy}`, safeSortDir);
   }
