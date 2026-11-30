@@ -48,6 +48,7 @@ import { migration047RoleAdminToOperator } from "./047-role-admin-to-operator.js
 import { migration048RolePermissions } from "./048-role-permissions.js";
 import { migration049PushMessagePreviewRestore } from "./049-push-message-preview-restore.js";
 import { migration050AiKnowledge } from "./050-ai-knowledge.js";
+import { migration051TicketAiState } from "./051-ticket-ai-state.js";
 
 export const migrations = [
   migration001InitialSchema,
@@ -100,4 +101,5 @@ export const migrations = [
   migration048RolePermissions,
   migration049PushMessagePreviewRestore,
   migration050AiKnowledge,
+  migration051TicketAiState,
 ];

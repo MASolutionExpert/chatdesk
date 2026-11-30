@@ -2,6 +2,30 @@
 
 All notable changes to ChatDesk are documented in this file.
 
+## 1.9.1-dev.2
+
+### Changed
+
+- 🔄 **Ticket AI workflow reworked: the operator is assigned from the very first message, and the assistant is only the FIRST responder.** Fair routing (`pickOperatorForDepartment`) runs exactly as before at ticket creation — the assigned operator is a chat member from the first message, watches the whole customer↔AI conversation live (messenger page, same thread), and sees the full history; their workload counting is untouched. The AI layer no longer defers routing or converts threads.
+  - **AI session state moves onto the ticket row** (migration `051-ticket-ai-state`: `tickets.ai_active` + `tickets.ai_replies`). The session ends — and the assistant steps down immediately — when the **assigned operator replies** (their message IS the handover), the customer presses **"Request human support"** (the assigned operator is notified exactly like any other new message: unread badge + push, no re-routing, no group conversion), nothing clears the similarity gate / the model answers `[[ESCALATE]]` / the provider fails (hand-off to the assigned operator; fair routing is only a fallback if that account was deleted), the per-session quota runs out, or the ticket is referred/closed.
+  - **The welcome message never consumes AI tokens**: posted straight from the configuration with no LLM call, excluded from the quota (which now counts real answers via `tickets.ai_replies`).
+  - **Closed-then-reopened tickets repeat the whole flow**: a fresh session (welcome again) with a reset quota.
+  - **Customer-facing signal**: chat-list payloads now carry `ticket_ai_active` (the responder flag) instead of deriving "AI is answering" from the operator's role — the ticket strip still shows "AI assistant is answering" + the request-human-support button while the session is live.
+  - Admin tab copy updated (welcome hint, per-session quota wording, EN+FA); Helpdesk docs (EN+FA) rewritten for the revised flow.
+- Tests: service units rewritten for the session state machine (welcome token-free, quota per session, operator-reply step-down, assigned-operator hand-off with deleted-operator fallback, reopen semantics), support-request route tests (fair routing kept, fresh session on new/reopen, disabled fallback), migration 051 real-PG tests — server 189 files / 1811 tests green on Postgres 16.2; client 1140 passed (only the 5 pre-existing browser-badge flakes); lint clean; vite production build clean.
+
+**خلاصهٔ فارسی:**
+
+### تغییر
+
+- 🔄 **گردش کار هوش مصنوعی تیکت بازطراحی شد: اپراتور از همان اولین پیام تخصیص می‌یابد و هوش مصنوعی فقط «اولین پاسخ‌دهنده» است.** مسیریابی عادلانه دقیقاً مثل قبل هنگام ساخت تیکت اجرا می‌شود — اپراتورِ تخصیص‌یافته از اولین پیام عضو چت است، کل گفت‌وگوی مشتری↔هوش مصنوعی را زنده و در همان صفحهٔ پیام‌رسان می‌بیند و تاریخچهٔ کامل را دارد؛ شمارش بار کاری‌اش هم دست‌نخورده است. لایهٔ هوش مصنوعی دیگر مسیریابی را به تعویق نمی‌اندازد و ترد را تبدیل نمی‌کند.
+  - **وضعیت نشست هوش مصنوعی روی ردیف تیکت می‌نشیند** (مایگریشن `051-ticket-ai-state`: `tickets.ai_active` + `tickets.ai_replies`). نشست لحظه‌ای که هر یک از این‌ها رخ دهد پایان می‌یابد و دستیار فوراً کنار می‌رود: **پاسخ اپراتورِ همان تیکت** (پاسخ اپراتور خودِ تحویل کار است)، زدن دکمهٔ **«درخواست پشتیبانی انسانی»** توسط مشتری (اپراتورِ همان تیکت دقیقاً مثل هر پیام تازهٔ دیگری نوتیفیکیشن می‌گیرد — بدون مسیریابی مجدد، بدون تبدیل گروه)، رد نشدن گیت شباهت / پاسخ `[[ESCALATE]]` مدل / خطای سرویس‌دهنده (تحویل به اپراتورِ همان تیکت؛ مسیریابی عادلانه فقط در صورت حذف‌شدن آن حساب، fallback است)، اتمام سقف نشست، یا ارجاع/بستن تیکت.
+  - **پیام خوشامد هرگز توکن هوش مصنوعی مصرف نمی‌کند**: مستقیم از پیکربندی و بدون فراخوانی LLM ارسال می‌شود و در سقف حساب نمی‌شود (سقف اکنون پاسخ‌های واقعی را با `tickets.ai_replies` می‌شمارد).
+  - **تیکتِ بسته و بازگشایی‌شده کل چرخه را تکرار می‌کند**: نشست تازه (خوشامد دوباره) با سقف صفرشده.
+  - **سیگنال سمت مشتری**: payload فهرست گفت‌وگوها اکنون `ticket_ai_active` (پرچم پاسخ‌دهنده) را می‌برد نه نقش اپراتور — نوار تیکت همچنان «دستیار هوشمند در حال پاسخ‌گویی است» + دکمهٔ درخواست پشتیبانی انسانی را در حین نشست نشان می‌دهد.
+  - متن تب مدیریت به‌روز شد (راهنمای خوشامد، واژگان سقفِ هر نشست، EN+FA)؛ مستندات Helpdesk (EN+FA) برای جریان جدید بازنویسی شد.
+- تست‌ها: واحدهای سرویس برای ماشین حالت نشست بازنویسی شدند (خوشامد بدون توکن، سقفِ هر نشست، کناررفتن با پاسخ اپراتور، تحویل به اپراتورِ همان تیکت با fallback اپراتور حذف‌شده، معنای بازگشایی)، تست‌های مسیر درخواست پشتیبانی (حفظ مسیریابی عادلانه، نشست تازه در ساخت/بازگشایی، fallback خاموش)، تست‌های مایگریشن 051 روی Postgres واقعی — سرور ۱۸۹ فایل / ۱۸۱۱ تست سبز روی Postgres 16.2؛ کلاینت ۱۱۴۰ سبز (فقط ۵ فلِیک مرورگریِ از قبل موجود)؛ لینت پاک؛ بیلد پروداکشن vite پاک.
+
 ## 1.9.1-dev.1
 
 ### Added

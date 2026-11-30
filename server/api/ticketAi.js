@@ -10,7 +10,10 @@
  *      session) registered by registerAdminPanelRoutes, which runs BEFORE
  *      this module in registerApiRoutes.
  *   2. /api/support/tickets/:chatId/escalate — any ticket member (typically
- *      the customer) hands an AI-handled ticket to the fair operator routing.
+ *      the customer) ends the AI session and hands the ticket to its
+ *      ASSIGNED operator (fair routing assigned them at creation; this
+ *      endpoint just flips tickets.ai_active and notifies them exactly
+ *      like any other new message).
  */
 
 import multer from "multer";
@@ -189,7 +192,7 @@ function registerTicketAiRoutes(app, deps) {
     }
   });
 
-  // ── Customer/staff: hand an AI-handled ticket to a human operator ────────
+  // ── Customer/staff: end the AI session, notify the assigned operator ─────
 
   app.post(
     "/api/support/tickets/:chatId/escalate",

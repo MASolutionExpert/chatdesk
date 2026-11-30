@@ -1,15 +1,29 @@
 /**
  * Ticket AI service — a minimal, low-resource RAG layer (qragy-inspired)
- * that sits IN FRONT of the fair operator routing for support tickets.
+ * that answers FIRST inside support tickets, while the fair operator
+ * routing stays completely untouched.
  *
  * Flow (when enabled by the owner):
- *   customer opens a ticket → the chat's counterpart is the synthetic
- *   `ai-assistant` user (role 'ai') instead of an operator → the customer's
- *   messages are answered by the AI from the owner-curated knowledge base
- *   (Q&A pairs + uploaded text documents) → escalation to a REAL operator
- *   through the EXISTING fair routing (`pickOperatorForDepartment`) happens
- *   only when the AI cannot answer, the customer explicitly asks for a
- *   human, or the per-ticket AI message quota runs out.
+ *   customer opens a ticket → the ticket is assigned to a HUMAN operator
+ *   through the SAME fair routing as always (`pickOperatorForDepartment`),
+ *   and the operator is a chat member from the first message — present,
+ *   watching the thread live, free to take over whenever they want, and
+ *   seeing the whole customer↔AI history. But the operator does not answer
+ *   first: the assistant (synthetic `ai-assistant` user, role 'ai', violet
+ *   badge) posts the token-free system welcome message and then answers the
+ *   customer from the owner-curated knowledge base (Q&A pairs + uploaded
+ *   text documents).
+ *
+ *   The AI session ends (ai_active → 0) the moment any of these happens:
+ *     - the assigned OPERATOR REPLIES (their message is the handover —
+ *       the assistant steps down immediately),
+ *     - the customer presses "Request human support",
+ *     - the assistant cannot answer from the knowledge base (similarity
+ *       gate / model `[[ESCALATE]]` / provider failure),
+ *     - the per-session AI reply quota (`maxAiMessages`) runs out, or
+ *     - the ticket is referred or closed.
+ *   A closed-then-reopened ticket starts a FRESH AI session (welcome again,
+ *   quota reset).
  *
  * Design laws:
  *   - Zero new npm dependencies: the LLM/embedding providers are called with
@@ -18,15 +32,21 @@
  *     OpenAI, OpenRouter, Groq, Ollama, LM Studio, vLLM, …
  *   - Minimal CRAG: retrieval similarity gates the answer. If nothing in the
  *     knowledge base is similar enough (or the model itself answers
- *     `[[ESCALATE]]`), the ticket is handed to the fair operator routing
- *     instead of hallucinating an answer.
- *   - The ticket and messenger cores stay untouched: this module never
- *     rewrites their logic, it only consumes their exported helpers and is
- *     itself consumed through ONE hook call in the two message entry points
- *     (`POST /api/messages` and `POST /api/support/request`).
+ *     `[[ESCALATE]]`), the assigned operator takes over instead of the
+ *     assistant hallucinating an answer.
+ *   - The welcome message NEVER consumes AI tokens: it is posted directly
+ *     from the configuration without any LLM call, and it is excluded from
+ *     the quota (which counts real answers via `tickets.ai_replies`).
+ *   - The ticket and messenger cores stay untouched: the fair routing, the
+ *     ticket lifecycle and the message pipeline behave exactly as before;
+ *     this module only reads tickets, flips its own state columns
+ *     (`tickets.ai_active` / `tickets.ai_replies`, migration 051) and posts
+ *     messages through the existing createMessage stack.
  *   - AI identity is a real `users` row (role 'ai', username `ai-assistant`)
- *     so the entire existing stack — message joins, badges, SSE membership
- *     fan-out, encryption — keeps working unchanged.
+ *     but NOT a chat member — the thread stays the classic customer↔operator
+ *     DM, the customer's counterpart is their operator, and the assistant's
+ *     messages render through the existing user-join stack with the violet
+ *     bot badge.
  */
 
 // ── Config (app_settings KV blob, same pattern as branding) ────────────────
@@ -103,18 +123,16 @@ export function createTicketAiService(deps) {
     createUser,
     // Tickets + fair routing (db.js)
     getTicketByChatId,
+    setTicketAiStateByChatId,
+    incrementTicketAiReplies,
+    // Fair routing is only a FALLBACK here: it runs at ticket creation
+    // (departments route), never inside this service. It is consulted when
+    // the assigned operator account no longer exists at hand-off time.
     setTicketOperatorByChatId,
     pickOperatorForDepartment,
     getDepartmentById,
     // Chat plumbing (db.js)
-    findChatById,
-    addChatMember,
-    setChatMemberRole,
-    clearChatMemberLeft,
-    unhideChat,
-    convertSupportChatToGroup,
     listChatMembers,
-    getChatMemberRole,
     // Messaging (db.js + publication stack)
     createMessage,
     listRecentMessages,
@@ -205,14 +223,13 @@ export function createTicketAiService(deps) {
     return await awaitMaybe(findUserByUsername(AI_USERNAME));
   }
 
-  async function isAiHandled(chatId) {
+  // Session state of a ticket: `active` is the AI responder flag
+  // (tickets.ai_active, migration 051) — NOT who owns the ticket. The
+  // ticket's operator is always the human assigned by fair routing.
+  async function getAiState(chatId) {
     const ticket = await awaitMaybe(getTicketByChatId(chatId));
-    if (!ticket) return { handled: false, ticket: null };
-    const operatorId = ticket.operator_id ? String(ticket.operator_id) : null;
-    if (!operatorId) return { handled: false, ticket };
-    const op = await awaitMaybe(findUserById(operatorId));
-    const handled = Boolean(op && String(op.role || "").toLowerCase() === AI_ROLE);
-    return { handled, ticket, operator: op };
+    if (!ticket) return { active: false, ticket: null };
+    return { active: Boolean(ticket.aiActive), ticket };
   }
 
   // ── Knowledge store ───────────────────────────────────────────────────────
@@ -451,16 +468,6 @@ export function createTicketAiService(deps) {
 
   // ── Outbound AI messages ─────────────────────────────────────────────────
 
-  async function countAiMessages(chatId, aiUser) {
-    const row = await awaitMaybe(
-      dbGetRow("SELECT COUNT(*) AS n FROM chat_messages WHERE chat_id = ? AND user_id = ?", [
-        String(chatId),
-        String(aiUser.id),
-      ]),
-    );
-    return Number(row?.n || 0);
-  }
-
   async function postAiMessage(chatId, aiUser, text) {
     const messageId = await awaitMaybe(createMessage(chatId, aiUser.id, text));
     await awaitMaybe(
@@ -497,10 +504,19 @@ export function createTicketAiService(deps) {
     return messageId;
   }
 
-  // ── Escalation to the fair operator routing ──────────────────────────────
-
+  // ── Hand-off to the assigned human operator ─────────────────────────────
+  //
+  // The operator is ALREADY assigned (fair routing ran at ticket creation)
+  // and is already a chat member watching the thread. Hand-off therefore
+  // means: end the AI session (ai_active → 0), announce it in-thread with
+  // the existing referral renderer, and ping the operator exactly like any
+  // other new message in one of their chats (unread badge + push). The
+  // customer keeps their counterpart — no group conversion, no re-routing.
+  //
+  // Only fallback: if the assigned operator account no longer exists
+  // (deleted mid-conversation), fair routing picks a replacement.
   async function escalateToOperator(chatId, { source } = {}) {
-    const state = await isAiHandled(chatId);
+    const state = await getAiState(chatId);
     const ticket = state.ticket;
     if (!ticket) {
       return { escalated: false, reason: "not_a_ticket" };
@@ -508,97 +524,114 @@ export function createTicketAiService(deps) {
     if (String(ticket.status || "").toLowerCase() === "closed") {
       return { escalated: false, reason: "ticket_closed" };
     }
-    if (!state.handled) {
-      return { escalated: false, reason: "already_human", operator: state.operator };
+    if (!state.active) {
+      return {
+        escalated: false,
+        reason: "already_human",
+        operator: await awaitMaybe(findUserById(ticket.operatorId)),
+      };
     }
+
+    // Deactivate FIRST — one hand-off even under concurrent triggers.
+    await awaitMaybe(setTicketAiStateByChatId(chatId, false));
 
     const aiUser = await ensureAiUser();
-    const department = await awaitMaybe(getDepartmentById(ticket.department_id));
-    const operator = await awaitMaybe(pickOperatorForDepartment(ticket.department_id));
-    if (!operator) {
-      return { escalated: false, reason: "no_operator_available" };
-    }
 
-    // Mirror the referral flow: DM-shaped thread becomes a shared support
-    // group owned by the operator (the customer must never own a staff
-    // thread); the AI stays in as a plain member so the context survives.
-    let converted = false;
-    const chat = await awaitMaybe(findChatById(chatId));
-    if (chat && String(chat.type || "").toLowerCase() === "dm") {
-      const creatorName = ticket.customer_id
-        ? (await awaitMaybe(findUserById(ticket.customer_id)))?.username
-        : null;
-      const groupName = creatorName
-        ? `پشتیبانی (${creatorName})`
-        : department?.name || "Support";
-      await awaitMaybe(convertSupportChatToGroup(chatId, { name: groupName }));
-      const members = (await awaitMaybe(listChatMembers(chatId))) || [];
-      for (const member of members) {
-        if (member?.id) {
-          await awaitMaybe(setChatMemberRole(chatId, member.id, "member"));
-        }
+    // Resolve the operator who receives the ticket. Normally this is the
+    // operator fair routing assigned at creation; fall back to routing
+    // only if that account vanished.
+    let operator = await awaitMaybe(findUserById(ticket.operatorId));
+    if (
+      !operator ||
+      String(operator.role || "").toLowerCase() === AI_ROLE
+    ) {
+      const department = await awaitMaybe(getDepartmentById(ticket.departmentId));
+      operator = await awaitMaybe(pickOperatorForDepartment(ticket.departmentId));
+      if (operator) {
+        await awaitMaybe(setTicketOperatorByChatId(chatId, operator.id));
+      } else {
+        err(
+          `ticket ${chatId}: no operator available at hand-off (${source || "auto"}) — messages stay in the thread`,
+        );
       }
-      converted = true;
     }
 
-    await awaitMaybe(clearChatMemberLeft(chatId, operator.id));
-    await awaitMaybe(unhideChat(operator.id, chatId));
-    await awaitMaybe(addChatMember(chatId, operator.id, "member"));
-    await awaitMaybe(setChatMemberRole(chatId, operator.id, "owner"));
-    await awaitMaybe(setTicketOperatorByChatId(chatId, operator.id));
-
-    // In-thread system message: reuses the existing referral renderer
-    // (`[[system:referred:<name>]]`) so both sides see the handoff in
-    // context with zero new client code.
-    const referralName = operator.nickname || operator.username;
-    const messageId = await awaitMaybe(
-      createMessage(chatId, aiUser.id, `[[system:referred:${referralName}]]`, null, null, null, {
-        allowPlaintextSystemMessage: true,
-      }),
-    );
-    await awaitMaybe(
-      emitChatEvent(chatId, {
-        type: "chat_message",
-        chatId,
-        messageId,
-        username: aiUser.username,
-        userId: aiUser.id,
-        body: `[[system:referred:${referralName}]]`,
-        chatChannel: "support",
-      }),
-    );
-    await awaitMaybe(
-      emitChatEvent(chatId, {
-        type: "ticket_updated",
-        chatId,
-        chatChannel: "support",
-        status: ticket.status || "open",
-        referred: true,
-        byUserId: aiUser.id,
-        username: aiUser.username,
-        toUsername: operator.username,
-      }),
-    );
-    await awaitMaybe(
-      emitChatEvent(chatId, { type: "chat_list_changed", chatId }),
-    );
-    if (typeof emitSseEvent === "function") {
-      await awaitMaybe(emitSseEvent(operator.username, { type: "chat_list_changed", chatId }));
-    }
-    if (typeof sendPushNotificationToUsers === "function") {
-      void (async () => {
-        try {
-          await awaitMaybe(
-            sendPushNotificationToUsers([operator.username], {
-              title: "ChatDesk",
-              body: "An AI-handled ticket was escalated to you",
-              data: { chatId },
-            }),
-          );
-        } catch {
-          // push is best-effort
-        }
-      })();
+    if (operator) {
+      // In-thread system message: reuses the existing referral renderer
+      // (`[[system:referred:<name>]]`) so both sides see the handoff in
+      // context with zero new client code.
+      const referralName = operator.nickname || operator.username;
+      const messageId = await awaitMaybe(
+        createMessage(chatId, aiUser.id, `[[system:referred:${referralName}]]`, null, null, null, {
+          allowPlaintextSystemMessage: true,
+        }),
+      );
+      await awaitMaybe(
+        emitChatEvent(chatId, {
+          type: "chat_message",
+          chatId,
+          messageId,
+          username: aiUser.username,
+          userId: aiUser.id,
+          body: `[[system:referred:${referralName}]]`,
+          chatChannel: "support",
+        }),
+      );
+      // The operator is notified exactly like before: unread message in
+      // their chat page + chat-list ping + push.
+      await awaitMaybe(
+        emitChatEvent(chatId, {
+          type: "ticket_updated",
+          chatId,
+          chatChannel: "support",
+          status: ticket.status || "open",
+          referred: true,
+          byUserId: aiUser.id,
+          username: aiUser.username,
+          toUsername: operator.username,
+        }),
+      );
+      await awaitMaybe(
+        emitChatEvent(chatId, { type: "chat_list_changed", chatId }),
+      );
+      if (typeof emitSseEvent === "function") {
+        await awaitMaybe(emitSseEvent(operator.username, { type: "chat_list_changed", chatId }));
+      }
+      if (typeof sendPushNotificationToUsers === "function") {
+        void (async () => {
+          try {
+            await awaitMaybe(
+              sendPushNotificationToUsers([operator.username], {
+                title: "ChatDesk",
+                body: "An AI-assisted ticket was handed over to you",
+                data: { chatId },
+              }),
+            );
+          } catch {
+            // push is best-effort
+          }
+        })();
+      }
+    } else {
+      // No operator at all: still flip the list so the customer sees the
+      // session ended, but nothing to announce to.
+      await awaitMaybe(
+        emitChatEvent(chatId, { type: "chat_list_changed", chatId }),
+      );
+      // Never leave the customer hanging: say the thread is waiting for a
+      // human instead of going silent.
+      try {
+        const messageId = await awaitMaybe(
+          postAiMessage(
+            chatId,
+            aiUser,
+            "در حال حاضر اپراتوری در دسترس نیست؛ پیام شما در تیکت ثبت شده و به‌محض حضور اپراتور بررسی می‌شود.\n—\nNo operator is available right now; your message is recorded in the ticket and will be reviewed as soon as an operator is available.",
+          ),
+        );
+        void messageId;
+      } catch {
+        // best-effort
+      }
     }
 
     try {
@@ -608,19 +641,26 @@ export function createTicketAiService(deps) {
         action: "ticket.ai_escalate",
         targetType: "chat",
         targetLabel: String(chatId),
-        details: { chatId, source: source || "auto", operator: operator.username, converted },
+        details: {
+          chatId,
+          source: source || "auto",
+          operator: operator ? operator.username : null,
+        },
       });
       if (auditResult && typeof auditResult.catch === "function") auditResult.catch(() => {});
     } catch {
       // audit is best-effort
     }
 
-    info(`ticket ${chatId} escalated to ${operator.username} (${source || "auto"})`);
+    info(
+      `ticket ${chatId} handed to ${operator ? operator.username : "(no operator)"} (${source || "auto"})`,
+    );
     return {
       escalated: true,
-      converted,
-      operator: { id: operator.id, username: operator.username, nickname: operator.nickname },
-      ticket: { status: ticket.status || "open", operatorId: operator.id },
+      operator: operator
+        ? { id: operator.id, username: operator.username, nickname: operator.nickname }
+        : null,
+      ticket: { status: ticket.status || "open", operatorId: ticket.operatorId },
     };
   }
 
@@ -687,18 +727,92 @@ export function createTicketAiService(deps) {
   }
 
   /**
-   * The single hook called by BOTH message entry points after a customer
-   * message is persisted and broadcast. Never throws into the caller: every
-   * failure degrades to either a posted apology + escalation or silence
-   * (the customer can always press "request human support").
+   * Begin (or restart) an AI session on a ticket: flip ai_active on, reset
+   * the per-session reply counter, and post the welcome message. The
+   * welcome NEVER consumes AI tokens — it is posted straight from the
+   * configuration with no LLM call — and it never counts against the
+   * quota, which only counts real answers (tickets.ai_replies).
    */
-  async function onCustomerMessage({ chatId, user, text, isNewTicket = false }) {
+  async function startAiSession({ chatId, postWelcome = true } = {}) {
+    try {
+      const cfg = await loadConfig();
+      if (!cfg.enabled) return { started: false, reason: "disabled" };
+      const ticket = await awaitMaybe(getTicketByChatId(chatId));
+      if (!ticket) return { started: false, reason: "not_a_ticket" };
+      if (String(ticket.status || "").toLowerCase() === "closed") {
+        return { started: false, reason: "ticket_closed" };
+      }
+      await awaitMaybe(setTicketAiStateByChatId(chatId, true));
+      const aiUser = await ensureAiUser();
+      if (postWelcome && cfg.welcomeMessage && cfg.welcomeMessage.trim()) {
+        await postAiMessage(chatId, aiUser, cfg.welcomeMessage.trim());
+      }
+      info(`ticket ${chatId}: AI session started`);
+      return { started: true, reason: "started" };
+    } catch (e) {
+      err("startAiSession failed", e?.message || e);
+      return { started: false, reason: "error", error: e?.message || String(e) };
+    }
+  }
+
+  /** End the AI session without any announcement (operator replied, referral, close). */
+  async function stopAiSession(chatId) {
+    try {
+      await awaitMaybe(setTicketAiStateByChatId(chatId, false));
+      return { stopped: true };
+    } catch (e) {
+      err("stopAiSession failed", e?.message || e);
+      return { stopped: false, reason: "error" };
+    }
+  }
+
+  /**
+   * Hook called by the message entry point AFTER a STAFF message is
+   * persisted and broadcast. A human reply in the thread IS the handover:
+   * the operator took the mic, so the assistant steps down immediately.
+   * Never throws into the caller.
+   */
+  async function onStaffMessage({ chatId, user }) {
+    try {
+      const cfg = await loadConfig();
+      if (!cfg.enabled) return { deactivated: false, reason: "disabled" };
+      const senderRole = String(user?.role || "").toLowerCase();
+      // Only human staff replies take over; the assistant never talks to
+      // itself, and customer messages go through onCustomerMessage.
+      if (!senderRole || senderRole === AI_ROLE || senderRole === "user") {
+        return { deactivated: false, reason: "sender_not_staff" };
+      }
+      const state = await getAiState(chatId);
+      if (!state.active) return { deactivated: false, reason: "not_ai_active" };
+      if (String(state.ticket?.status || "").toLowerCase() === "closed") {
+        await awaitMaybe(setTicketAiStateByChatId(chatId, false));
+        return { deactivated: true, reason: "ticket_closed" };
+      }
+      await awaitMaybe(setTicketAiStateByChatId(chatId, false));
+      info(`ticket ${chatId}: operator ${user?.username} replied — AI session ended`);
+      return { deactivated: true, reason: "operator_replied" };
+    } catch (e) {
+      err("onStaffMessage failed", e?.message || e);
+      return { deactivated: false, reason: "error", error: e?.message || String(e) };
+    }
+  }
+
+  /**
+   * The single hook called by BOTH message entry points after a CUSTOMER
+   * message is persisted and broadcast. `startSession` is passed by the
+   * support-request route when this message created the ticket or reopened
+   * a closed one — the flow then repeats from the welcome message.
+   * Never throws into the caller: every failure degrades to either a
+   * hand-off to the assigned operator or silence (the customer can always
+   * press "request human support").
+   */
+  async function onCustomerMessage({ chatId, user, text, startSession = false }) {
     try {
       const cfg = await loadConfig();
       if (!cfg.enabled) return { handled: false, reason: "disabled" };
 
-      const state = await isAiHandled(chatId);
-      if (!state.handled) return { handled: false, reason: "not_ai_handled" };
+      const state = await getAiState(chatId);
+      if (!state.ticket) return { handled: false, reason: "not_a_ticket" };
       if (String(state.ticket?.status || "").toLowerCase() === "closed") {
         return { handled: false, reason: "ticket_closed" };
       }
@@ -707,25 +821,33 @@ export function createTicketAiService(deps) {
       if (senderRole === AI_ROLE || senderRole === "owner" || senderRole === "operator") {
         return { handled: false, reason: "sender_not_customer" };
       }
+      if (!state.active && !startSession) {
+        return { handled: false, reason: "not_ai_active" };
+      }
 
       const aiUser = await ensureAiUser();
 
-      // First message of a brand-new AI ticket: greet first.
-      if (isNewTicket && cfg.welcomeMessage && cfg.welcomeMessage.trim()) {
-        await postAiMessage(chatId, aiUser, cfg.welcomeMessage.trim());
+      if (startSession) {
+        await awaitMaybe(setTicketAiStateByChatId(chatId, true));
+        // Token-free welcome: posted from config, no LLM call, no quota.
+        if (cfg.welcomeMessage && cfg.welcomeMessage.trim()) {
+          await postAiMessage(chatId, aiUser, cfg.welcomeMessage.trim());
+        }
       }
 
-      // Quota: after N AI replies the conversation moves to a human.
-      const aiCount = await countAiMessages(chatId, aiUser);
+      // Quota: after N AI answers in this session the operator takes over.
       const quota = Number(cfg.maxAiMessages || 0);
-      if (quota > 0 && aiCount >= quota) {
+      // A fresh session just reset the counter — its quota starts at zero
+      // regardless of what any previous session consumed.
+      const used = startSession ? 0 : Number(state.ticket.aiReplies || 0);
+      if (quota > 0 && used >= quota) {
         await postAiMessage(
           chatId,
           aiUser,
-          "شما به سقف گفت‌وگو با دستیار هوشمند رسیده‌اید؛ درخواست شما به اپراتور انسانی ارجاع می‌شود.\n—\nYou have reached the AI assistant conversation limit; your request is being transferred to a human operator.",
+          "شما به سقف گفت‌وگو با دستیار هوشمند رسیده‌اید؛ درخواست شما به اپراتور انسانی ارجاع می‌شود.\n—\nYou have reached the AI assistant conversation limit; your request is being transferred to your operator.",
         );
-        const escalation = await escalateToOperator(chatId, { source: "quota" });
-        return { handled: true, escalated: escalation.escalated, reason: "quota_reached" };
+        const handoff = await escalateToOperator(chatId, { source: "quota" });
+        return { handled: true, escalated: handoff.escalated, reason: "quota_reached" };
       }
 
       const question = String(text || "").slice(0, 4000);
@@ -733,15 +855,8 @@ export function createTicketAiService(deps) {
 
       if (!isConfigured(cfg)) {
         // Half-configured deployment: never leave the customer hanging.
-        const escalation = await escalateToOperator(chatId, { source: "unconfigured" });
-        if (!escalation.escalated && escalation.reason === "no_operator_available") {
-          await postAiMessage(
-            chatId,
-            aiUser,
-            "در حال حاضر اپراتوری در دسترس نیست؛ لطفاً چند دقیقه دیگر دوباره درخواست دهید.\n—\nNo operator is available right now; please try again in a few minutes.",
-          );
-        }
-        return { handled: true, escalated: escalation.escalated, reason: "unconfigured" };
+        const handoff = await escalateToOperator(chatId, { source: "unconfigured" });
+        return { handled: true, escalated: handoff.escalated, reason: "unconfigured" };
       }
 
       // CRAG-lite retrieval gate.
@@ -749,7 +864,7 @@ export function createTicketAiService(deps) {
       try {
         retrieval = await retrieve(question, cfg);
       } catch (e) {
-        err("retrieval failed — escalating", e?.message || e);
+        err("retrieval failed — handing off", e?.message || e);
         retrieval = { hits: [], emptyKnowledgeBase: false, bestScore: 0, error: true };
       }
 
@@ -774,7 +889,7 @@ export function createTicketAiService(deps) {
           );
           usedModel = true;
         } catch (e) {
-          err("LLM call failed — escalating", e?.message || e);
+          err("LLM call failed — handing off", e?.message || e);
         }
       }
 
@@ -792,25 +907,20 @@ export function createTicketAiService(deps) {
 
       if (usedModel && reply && !shouldEscalate) {
         await postAiMessage(chatId, aiUser, reply);
+        await awaitMaybe(incrementTicketAiReplies(chatId));
         return { handled: true, escalated: false, reason: "answered" };
       }
 
       if (usedModel && escalatedReply && reply) {
         await postAiMessage(chatId, aiUser, reply);
       }
-      const escalation = await escalateToOperator(chatId, {
+      const handoff = await escalateToOperator(chatId, {
         source: escalatedReply ? "model" : "no_answer",
       });
-      if (!escalation.escalated && escalation.reason === "no_operator_available") {
-        await postAiMessage(
-          chatId,
-          aiUser,
-          "در حال حاضر اپراتوری در دسترس نیست؛ لطفاً چند دقیقه دیگر دوباره درخواست دهید.\n—\nNo operator is available right now; please try again in a few minutes.",
-        );
-      }
       return {
         handled: true,
-        escalated: escalation.escalated,
+        escalated: handoff.escalated,
+        operatorAvailable: handoff.operator ? true : false,
         reason: escalatedReply ? "model_escalated" : "no_answer",
       };
     } catch (e) {
@@ -1054,9 +1164,11 @@ export function createTicketAiService(deps) {
     saveConfig,
     maskConfig,
     invalidateConfigCache,
-    // AI identity
+    // AI identity + session state
     ensureAiUser,
-    isAiHandled,
+    getAiState,
+    startAiSession,
+    stopAiSession,
     // knowledge
     listKnowledge,
     ingestFile,
@@ -1066,6 +1178,7 @@ export function createTicketAiService(deps) {
     knowledgeStats,
     // pipeline
     onCustomerMessage,
+    onStaffMessage,
     dryRun,
     escalateToOperator,
     shouldHandleNewTickets,

@@ -72,7 +72,7 @@ describe("AiTab", () => {
     render(<AiTab />);
 
     await expect
-      .element(page.getByText("The assistant is answering new tickets"))
+      .element(page.getByText("The assistant answers first in new and reopened tickets"))
       .toBeInTheDocument();
     await expect
       .element(page.getByText("AI provider (BYOK)"))

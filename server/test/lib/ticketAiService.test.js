@@ -19,14 +19,32 @@ function makeDeps(overrides = {}) {
     // assistant user before any ticket message flows.
     ["ai-user", { id: "ai-user", username: "ai-assistant", nickname: "AI Assistant", role: "ai" }],
     ["customer-1", { id: "customer-1", username: "alice", nickname: "Alice", role: "user" }],
+    // The HUMAN operator: fair routing assigns them at ticket creation and
+    // they stay the ticket's operator for the whole AI session.
+    ["op-1", { id: "op-1", username: "bob", nickname: "Bob", role: "operator" }],
   ]);
+  // The ticket fixture mirrors migration 051: the operator is human, the
+  // AI session is active, no replies consumed yet.
+  let ticket = {
+    id: "t1",
+    chatId: "chat-1",
+    departmentId: 7,
+    customerId: "customer-1",
+    operatorId: "op-1",
+    status: "open",
+    aiActive: true,
+    aiReplies: 0,
+  };
   const calls = {
     messages: [],
     events: [],
+    pushed: [],
     operatorAssigned: null,
     membersAdded: [],
     rolesSet: [],
     converted: null,
+    aiState: null, // { activated, active } — last AI-state flip
+    replyCounted: 0,
   };
 
   const deps = {
@@ -35,15 +53,8 @@ function makeDeps(overrides = {}) {
       kv.set(key, value);
       return true;
     },
-    dbGetRow: async (sql, params = []) => {
-      if (/COUNT\(\*\) AS n FROM chat_messages/.test(sql)) {
-        const chatId = params[0];
-        const userId = params[1];
-        const n = calls.messages.filter(
-          (m) => m.chatId === chatId && m.userId === userId && !m.system,
-        ).length;
-        return { n };
-      }
+    dbGetRow: async (sql) => {
+      if (/MAX\(dimensions\)/.test(sql)) return { d: null };
       return null;
     },
     dbGetAll: async (sql) => {
@@ -85,16 +96,21 @@ function makeDeps(overrides = {}) {
       users.set(id, { id, username, nickname: "AI Assistant", role: "ai" });
       return id;
     },
-    getTicketByChatId: async () => ({
-      id: "t1",
-      chat_id: "chat-1",
-      department_id: 7,
-      customer_id: "customer-1",
-      operator_id: "ai-user",
-      status: "open",
-    }),
+    getTicketByChatId: async () => ticket,
+    // migration 051 state columns — tracked for assertions
+    setTicketAiStateByChatId: async (chatId, active) => {
+      ticket = { ...ticket, aiActive: Boolean(active), ...(active ? { aiReplies: 0 } : {}) };
+      calls.aiState = { chatId, activated: Boolean(active), active: Boolean(active) };
+      return true;
+    },
+    incrementTicketAiReplies: async (chatId) => {
+      ticket = { ...ticket, aiReplies: Number(ticket.aiReplies || 0) + 1 };
+      calls.replyCounted += 1;
+      return true;
+    },
     setTicketOperatorByChatId: async (chatId, operatorId) => {
       calls.operatorAssigned = { chatId, operatorId };
+      ticket = { ...ticket, operatorId: String(operatorId) };
       return true;
     },
     pickOperatorForDepartment: async () => ({
@@ -103,26 +119,10 @@ function makeDeps(overrides = {}) {
       nickname: "Bob",
     }),
     getDepartmentById: async () => ({ id: 7, name: "Support" }),
-    findChatById: async () => ({ id: "chat-1", channel: "support", type: "dm" }),
-    addChatMember: async (chatId, userId, role) => {
-      calls.membersAdded.push({ chatId, userId, role });
-      return 1;
-    },
-    setChatMemberRole: async (chatId, userId, role) => {
-      calls.rolesSet.push({ chatId, userId, role });
-      return 1;
-    },
-    clearChatMemberLeft: async () => 1,
-    unhideChat: async () => 1,
-    convertSupportChatToGroup: async (chatId, opts) => {
-      calls.converted = { chatId, ...opts };
-      return true;
-    },
     listChatMembers: async () => [
       { id: "customer-1", username: "alice" },
-      { id: "ai-user", username: "ai-assistant" },
+      { id: "op-1", username: "bob" },
     ],
-    getChatMemberRole: async () => "member",
     createMessage: async (chatId, userId, body, _r, _e, _c, opts) => {
       const system = Boolean(opts?.allowPlaintextSystemMessage);
       calls.messages.push({ chatId, userId, body, system });
@@ -133,12 +133,15 @@ function makeDeps(overrides = {}) {
       calls.events.push(payload);
     },
     emitSseEvent: async () => {},
-    sendPushNotificationToUsers: async () => {},
+    sendPushNotificationToUsers: async (recipients, payload) => {
+      for (const r of recipients) calls.pushed.push(r);
+      return payload;
+    },
     isUserConnected: () => false,
     writeAdminAuditLog: vi.fn(),
     fetchImpl: overrides.fetchImpl,
   };
-  return { deps, kv, knowledge, users, calls };
+  return { deps, kv, knowledge, users, calls, getTicket: () => ticket };
 }
 
 // A canned OpenAI-compatible fetch: /embeddings returns deterministic unit-ish
@@ -297,13 +300,66 @@ describe("ticket AI service — the RAG pipeline", () => {
     });
     expect(result.handled).toBe(true);
     expect(result.escalated).toBe(false);
-    // welcome is skipped for non-new tickets; the answer is posted by the AI user
+    expect(result.reason).toBe("answered");
+    // The answer is posted by the AI user, and the session counter advanced.
     const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
     expect(aiMessages.length).toBeGreaterThanOrEqual(1);
     expect(aiMessages[aiMessages.length - 1].body).toContain("knowledge base");
+    expect(calls.replyCounted).toBe(1);
+    // The ticket stays AI-active and the assigned operator is untouched.
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    expect(calls.operatorAssigned).toBeNull();
   });
 
-  test("escalates when nothing in the KB is similar enough", async () => {
+  test("a fresh session greets with the token-free welcome message", async () => {
+    const { svc, calls } = await configuredService();
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+      startSession: true,
+    });
+    expect(result.handled).toBe(true);
+    // The welcome is the FIRST AI message and contains no escalation notice.
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages[0].body).toContain("دستیار هوشمند");
+    expect(aiMessages[1].body).toContain("knowledge base");
+    // Session activation resets the per-session reply counter.
+    expect(calls.aiState?.activated).toBe(true);
+    expect(calls.replyCounted).toBe(1);
+  });
+
+  test("the welcome message never consumes the AI quota", async () => {
+    const { svc, calls } = await configuredService();
+    await svc.saveConfig({ maxAiMessages: 1 });
+    // Fresh session: welcome posted, then quota 1/1 allows exactly one answer.
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const first = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+      startSession: true,
+    });
+    expect(first.escalated).toBe(false);
+    expect(calls.replyCounted).toBe(1);
+    // The second customer message exceeds the session quota → hand-off.
+    const second = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "one more question",
+    });
+    expect(second.reason).toBe("quota_reached");
+    expect(second.escalated).toBe(true);
+  });
+
+  test("hands off to the ASSIGNED operator when nothing in the KB is similar enough", async () => {
     const { svc, calls } = await configuredService();
     await svc.ingestQaPair({
       question: "How do I get a refund?",
@@ -315,10 +371,17 @@ describe("ticket AI service — the RAG pipeline", () => {
       text: "My account is locked and I need help with login", // 'login' vector mismatch vs refund=1 → low score
     });
     expect(result.escalated).toBe(true);
-    expect(calls.operatorAssigned?.operatorId).toBe("op-1");
+    // No re-routing happened: the pre-assigned operator receives the thread.
+    expect(calls.operatorAssigned).toBeNull();
+    expect(calls.aiState?.active).toBe(false);
+    // the handoff system message reuses the referral renderer
+    expect(calls.messages.some((m) => m.system && m.body.startsWith("[[system:referred:"))).toBe(true);
+    // the operator is pinged exactly like any new message (unread + push)
+    expect(calls.events.some((e) => e.type === "ticket_updated" && e.referred)).toBe(true);
+    expect(calls.pushed).toContain("bob");
   });
 
-  test("escalates on an empty knowledge base", async () => {
+  test("hands off on an empty knowledge base", async () => {
     const { svc, calls } = await configuredService();
     const result = await svc.onCustomerMessage({
       chatId: "chat-1",
@@ -326,40 +389,35 @@ describe("ticket AI service — the RAG pipeline", () => {
       text: "anything",
     });
     expect(result.escalated).toBe(true);
-    expect(calls.operatorAssigned?.operatorId).toBe("op-1");
-    // the handoff system message reuses the referral renderer
+    expect(calls.aiState?.active).toBe(false);
     expect(calls.messages.some((m) => m.system && m.body.startsWith("[[system:referred:"))).toBe(true);
   });
 
-  test("escalates when the embedding endpoint fails (fail-open to a human)", async () => {
+  test("hands off when the embedding endpoint fails (fail-open to a human)", async () => {
     const failing = vi.fn(async () => {
       throw new Error("network down");
     });
-    const { svc, calls } = await configuredService({
-      overrides: {},
-      fetchOpts: {},
-    });
-    // Replace the fetch with a throwing one through a second service instance
     const { createTicketAiService } = await import("../../lib/ticketAi.js");
-    const { deps, calls: calls2 } = makeDeps();
-    const svc2 = createTicketAiService({ ...deps, fetchImpl: failing });
-    await svc2.saveConfig({
+    const { deps, calls } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: failing });
+    await svc.saveConfig({
       enabled: true,
       apiBaseUrl: "https://llm.example/v1",
       apiKey: "sk-test-1234",
       chatModel: "test-chat",
       embeddingModel: "test-embed",
     });
-    const result = await svc2.onCustomerMessage({
+    const result = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
       text: "How do I get a refund?",
     });
     expect(result.escalated).toBe(true);
-    expect(calls2.operatorAssigned?.operatorId).toBe("op-1");
+    expect(calls.aiState?.active).toBe(false);
+    expect(calls.operatorAssigned).toBeNull();
   });
 
-  test("the model's [[ESCALATE]] marker hands the ticket to an operator", async () => {
+  test("the model's [[ESCALATE]] marker hands the ticket to the assigned operator", async () => {
     const { svc, calls } = await configuredService({
       fetchOpts: {
         reply: "[[ESCALATE]]\nیک اپراتور انسانی به زودی به شما پاسخ خواهد داد.",
@@ -378,61 +436,53 @@ describe("ticket AI service — the RAG pipeline", () => {
     expect(result.reason).toBe("model_escalated");
     const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
     expect(aiMessages.some((m) => m.body.includes("اپراتور انسانی"))).toBe(true);
-    expect(calls.operatorAssigned?.operatorId).toBe("op-1");
+    expect(calls.aiState?.active).toBe(false);
   });
 
-  test("the quota converts the conversation to a human automatically", async () => {
+  test("an operator reply ends the AI session immediately", async () => {
     const { svc, calls } = await configuredService();
-    await svc.saveConfig({ maxAiMessages: 1 });
-    // One AI message already posted earlier (simulates a previous reply).
-    calls.messages.push({ chatId: "chat-1", userId: "ai-user", body: "earlier reply", system: false });
-    const result = await svc.onCustomerMessage({
+    const result = await svc.onStaffMessage({
+      chatId: "chat-1",
+      user: { id: "op-1", username: "bob", role: "operator" },
+    });
+    expect(result.deactivated).toBe(true);
+    expect(result.reason).toBe("operator_replied");
+    expect(calls.aiState?.active).toBe(false);
+    // No notice, no messages: the operator's own reply IS the handover.
+    expect(calls.messages).toHaveLength(0);
+  });
+
+  test("customer messages never end the session through the staff hook", async () => {
+    const { svc, calls } = await configuredService();
+    const result = await svc.onStaffMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
-      text: "one more question",
     });
-    expect(result.reason).toBe("quota_reached");
-    expect(calls.operatorAssigned?.operatorId).toBe("op-1");
+    expect(result.deactivated).toBe(false);
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
   });
 
-  test("ignores messages on human-handled tickets and non-customer senders", async () => {
+  test("ignores customer messages once the session ended (human handling)", async () => {
     const { createTicketAiService } = await import("../../lib/ticketAi.js");
-    const { deps, calls, users } = makeDeps();
+    const { deps } = makeDeps();
     deps.getTicketByChatId = async () => ({
       id: "t1",
-      operator_id: "op-1",
+      chatId: "chat-1",
+      departmentId: 7,
+      operatorId: "op-1",
       status: "open",
+      aiActive: false,
+      aiReplies: 0,
     });
-    deps.findUserById = async (id) =>
-      id === "op-1" ? { id, username: "bob", role: "operator" } : null;
     const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
     await svc.saveConfig({ enabled: true });
-
     const human = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
       text: "hello",
     });
     expect(human.handled).toBe(false);
-    expect(human.reason).toBe("not_ai_handled");
-
-    // AI-handled ticket + staff sender → the assistant stays silent for staff.
-    // NOTE: the service destructures its deps at creation time, so the
-    // overridden ticket/user lookups need a fresh instance.
-    deps.findUserById = async (id) => users.get(String(id)) || null;
-    deps.getTicketByChatId = async () => ({
-      id: "t1",
-      operator_id: "ai-user",
-      status: "open",
-    });
-    const staffSvc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
-    const staff = await staffSvc.onCustomerMessage({
-      chatId: "chat-1",
-      user: { id: "op-1", username: "bob", role: "operator" },
-      text: "hello",
-    });
-    expect(staff.handled).toBe(false);
-    expect(staff.reason).toBe("sender_not_customer");
+    expect(human.reason).toBe("not_ai_active");
   });
 
   test("disabled config short-circuits the pipeline", async () => {
@@ -449,38 +499,75 @@ describe("ticket AI service — the RAG pipeline", () => {
   });
 });
 
-describe("ticket AI service — escalation", () => {
-  test("mirrors the referral flow: DM→group, operator becomes owner, AI stays", async () => {
+describe("ticket AI service — session lifecycle + hand-off", () => {
+  test("startAiSession activates the ticket and posts the welcome", async () => {
+    const { svc, calls } = await configuredService();
+    const result = await svc.startAiSession({ chatId: "chat-1" });
+    expect(result.started).toBe(true);
+    expect(calls.aiState?.activated).toBe(true);
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user");
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toContain("دستیار هوشمند");
+    // No LLM call happened for the welcome — the fetch mock was never used.
+  });
+
+  test("startAiSession refuses closed tickets", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    deps.getTicketByChatId = async () => ({
+      id: "t1", chatId: "chat-1", departmentId: 7,
+      operatorId: "op-1", status: "closed", aiActive: false, aiReplies: 0,
+    });
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ enabled: true });
+    const result = await svc.startAiSession({ chatId: "chat-1" });
+    expect(result.started).toBe(false);
+    expect(result.reason).toBe("ticket_closed");
+    expect(calls.aiState).toBeNull();
+  });
+
+  test("escalateToOperator deactivates and pings the ASSIGNED operator (no re-routing)", async () => {
     const { svc, calls } = await configuredService();
     const result = await svc.escalateToOperator("chat-1", { source: "customer_request" });
     expect(result.escalated).toBe(true);
-    expect(result.converted).toBe(true);
-    expect(calls.converted?.name).toContain("پشتیبانی");
-    expect(calls.membersAdded).toContainEqual({
-      chatId: "chat-1",
-      userId: "op-1",
-      role: "member",
-    });
-    expect(calls.rolesSet).toContainEqual({
-      chatId: "chat-1",
-      userId: "op-1",
-      role: "owner",
-    });
-    // ticket_updated broadcast flips the client badges
+    expect(result.operator.username).toBe("bob");
+    // The ticket's operator assignment was NEVER touched.
+    expect(calls.operatorAssigned).toBeNull();
+    expect(calls.aiState?.active).toBe(false);
+    expect(calls.converted).toBeNull();
+    expect(calls.membersAdded).toHaveLength(0);
+    // In-thread referral notice + ticket_updated broadcast + operator push.
+    expect(calls.messages.some((m) => m.system && m.body.startsWith("[[system:referred:"))).toBe(true);
     expect(calls.events.some((e) => e.type === "ticket_updated" && e.referred)).toBe(true);
-    // the audit trail records the AI escalation
+    expect(calls.pushed).toContain("bob");
+    // the audit trail records the hand-off
     expect(calls.writeAdminAuditLog || true).toBeTruthy();
   });
 
-  test("no operator available leaves the ticket AI-handled (retryable)", async () => {
+  test("escalateToOperator falls back to fair routing only when the assigned operator vanished", async () => {
     const { createTicketAiService } = await import("../../lib/ticketAi.js");
-    const { deps, calls, users } = makeDeps();
-    deps.pickOperatorForDepartment = async () => null;
+    const { deps, calls } = makeDeps();
+    deps.findUserById = async (id) => (id === "op-1" ? null : null); // operator deleted
     const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
     const result = await svc.escalateToOperator("chat-1", { source: "auto" });
+    expect(result.escalated).toBe(true);
+    expect(result.operator.username).toBe("bob");
+    expect(calls.operatorAssigned).toEqual({ chatId: "chat-1", operatorId: "op-1" });
+    expect(calls.aiState?.active).toBe(false);
+  });
+
+  test("escalateToOperator reports already-human tickets without touching anything", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    deps.getTicketByChatId = async () => ({
+      id: "t1", chatId: "chat-1", departmentId: 7,
+      operatorId: "op-1", status: "open", aiActive: false, aiReplies: 0,
+    });
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    const result = await svc.escalateToOperator("chat-1", { source: "customer_request" });
     expect(result.escalated).toBe(false);
-    expect(result.reason).toBe("no_operator_available");
-    expect(calls.operatorAssigned).toBeNull();
+    expect(result.reason).toBe("already_human");
+    expect(calls.messages).toHaveLength(0);
   });
 
   test("dryRun reports empty KB / below-threshold / answered without posting", async () => {

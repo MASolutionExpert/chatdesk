@@ -1060,11 +1060,13 @@ export default function ChatWindowPanel({
       : "open"
     : null;
   const ticketClosed = ticketStatus === "closed";
-  // Ticket AI layer: while the ticket's operator is the synthetic assistant
-  // user (role 'ai'), the customer sees a "request human support" affordance
-  // instead of staff-only referral/close actions.
+  // Ticket AI layer (migration 051): the responder flag lives on the ticket
+  // row — 1 while the assistant answers, 0 once a human took over. While it
+  // is on, the customer sees the "AI assistant is answering" status plus the
+  // "request human support" affordance instead of staff-only actions.
   const isAiHandledTicket =
-    String(activeChat?.ticket_operator_role || "").toLowerCase() === "ai";
+    Number(activeChat?.ticket_ai_active) === 1 ||
+    activeChat?.ticket_ai_active === true;
   const [ticketActionBusy, setTicketActionBusy] = useState(false);
   const [escalateBusy, setEscalateBusy] = useState(false);
 

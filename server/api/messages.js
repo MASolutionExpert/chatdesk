@@ -2281,12 +2281,11 @@ function registerMessageRoutes(app, deps) {
       })();
     }
 
-    // Ticket AI layer: when this support thread is AI-handled (its operator
-    // is the synthetic assistant user) and the sender is the customer, let
-    // the RAG assistant draft the reply. Fire-and-forget — the customer's
-    // own message is already persisted and broadcast, and every failure
-    // inside the service degrades to an escalation (or silence), never to a
-    // broken HTTP response.
+    // Ticket AI layer: when this support thread's AI session is active and
+    // the sender is the customer, let the RAG assistant draft the reply.
+    // Fire-and-forget — the customer's own message is already persisted and
+    // broadcast, and every failure inside the service degrades to a hand-off
+    // (or silence), never to a broken HTTP response.
     if (
       ticketAiService &&
       typeof ticketAiService.onCustomerMessage === "function" &&
@@ -2295,6 +2294,20 @@ function registerMessageRoutes(app, deps) {
     ) {
       void ticketAiService
         .onCustomerMessage({ chatId, chat, user, text: bodyText })
+        .catch(() => {});
+    }
+    // Ticket AI layer: a HUMAN staff reply in the thread IS the handover —
+    // the operator took the mic, so the assistant steps down immediately.
+    // The customer (and the operator) keep seeing the whole customer↔AI
+    // history above. Fire-and-forget, never blocks the response.
+    if (
+      ticketAiService &&
+      typeof ticketAiService.onStaffMessage === "function" &&
+      chat?.channel === "support" &&
+      !result.deduped
+    ) {
+      void ticketAiService
+        .onStaffMessage({ chatId, chat, user })
         .catch(() => {});
     }
   });

@@ -182,13 +182,14 @@ describe("POST /api/support/tickets/:chatId/escalate", () => {
 });
 
 describe("POST /api/support/request with the AI layer enabled", () => {
-  // The AI branch of the support-request route: the ticket's operator is the
-  // synthetic assistant user, the fair routing is deferred to escalation.
-  test("assigns the AI user as operator and fires the assistant hook", async () => {
-    const aiUserId = "44444444-4444-4444-8444-444444444444";
+  // The AI branch of the support-request route (revised workflow): fair
+  // routing runs EXACTLY as before (the operator is assigned at creation
+  // and is the customer's counterpart), and the assistant only takes the
+  // FIRST answering turn via startSession.
+  test("keeps the fair operator routing and fires the assistant session hook", async () => {
+    const operatorId = "22222222-2222-4222-b222-222222222222";
     const onCustomerMessage = vi.fn().mockResolvedValue({ handled: true });
     const deptId = 7;
-    const operatorId = "22222222-2222-4222-b222-222222222222";
 
     const sessionStore = makeSessionStore();
     const userStore = makeUserStore([
@@ -205,7 +206,7 @@ describe("POST /api/support/request with the AI layer enabled", () => {
         department_id: null,
       },
       {
-        id: "55555555-5555-4555-8555-555555555555",
+        id: operatorId,
         username: "bob",
         password_hash: bcrypt.hashSync("secret123", 4),
         nickname: "Bob",
@@ -228,10 +229,12 @@ describe("POST /api/support/request with the AI layer enabled", () => {
           { id: deptId, name: "Support", color: "#10b981", active: true },
         ],
         getDepartmentById: () => ({ id: deptId, name: "Support", active: true }),
-        // Never picked while AI handles the ticket.
-        pickOperatorForDepartment: () => {
-          throw new Error("fair routing must be deferred while AI handles the ticket");
-        },
+        // Fair routing runs as always — the AI layer never defers it.
+        pickOperatorForDepartment: () => ({
+          id: operatorId,
+          username: "bob",
+          nickname: "Bob",
+        }),
         findDmChat: () => null,
         createChat: () => chatId,
         addChatMember: (cId, userId, role) => {
@@ -253,12 +256,6 @@ describe("POST /api/support/request with the AI layer enabled", () => {
         sendPushNotificationToUsers: async () => {},
         ticketAiService: {
           shouldHandleNewTickets: async () => true,
-          ensureAiUser: async () => ({
-            id: aiUserId,
-            username: "ai-assistant",
-            nickname: "AI Assistant",
-            role: "ai",
-          }),
           onCustomerMessage,
         },
       },
@@ -271,22 +268,116 @@ describe("POST /api/support/request with the AI layer enabled", () => {
 
     expect(res.status).toBe(201);
     expect(res.body.aiHandled).toBe(true);
-    expect(res.body.operator.username).toBe("ai-assistant");
-    // The AI user became the chat counterpart + ticket operator.
+    expect(res.body.startSession).toBe(true);
+    // The customer's counterpart is the fairly-routed HUMAN operator.
+    expect(res.body.operator.username).toBe("bob");
     expect(calls.addChatMember).toContainEqual({
       cId: chatId,
-      userId: aiUserId,
+      userId: operatorId,
       role: "member",
     });
-    expect(calls.createTicketRow[0].operatorId).toBe(aiUserId);
-    // The assistant hook fired for the first message.
+    // The ticket belongs to the human operator from the very first message.
+    expect(calls.createTicketRow[0].operatorId).toBe(operatorId);
+    // The assistant hook fired for the first message as a fresh session.
     await new Promise((r) => setTimeout(r, 10));
     expect(onCustomerMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         chatId,
         text: "Where is my invoice?",
-        isNewTicket: true,
+        startSession: true,
       }),
+    );
+  });
+
+  test("reopening a closed thread repeats the AI flow with a fresh session", async () => {
+    const operatorId = "22222222-2222-4222-b222-222222222222";
+    const onCustomerMessage = vi.fn().mockResolvedValue({ handled: true });
+    const deptId = 7;
+
+    const sessionStore = makeSessionStore();
+    const userStore = makeUserStore([
+      {
+        id: customerId,
+        username: "alice",
+        password_hash: bcrypt.hashSync("secret123", 4),
+        nickname: "Alice",
+        avatar_url: null,
+        color: "#10b981",
+        status: "online",
+        role: "user",
+        banned: false,
+      },
+      {
+        id: operatorId,
+        username: "bob",
+        password_hash: bcrypt.hashSync("secret123", 4),
+        nickname: "Bob",
+        avatar_url: null,
+        color: "#10b981",
+        status: "online",
+        role: "operator",
+        banned: false,
+        department_id: deptId,
+      },
+    ]);
+    sessionStore.createSession(customerId, "alice-session");
+
+    const statuses = [];
+    const { app } = makeApp({
+      sessionStore,
+      userStore,
+      deps: {
+        listDepartments: () => [{ id: deptId, name: "Support", active: true }],
+        getDepartmentById: () => ({ id: deptId, name: "Support", active: true }),
+        pickOperatorForDepartment: () => ({
+          id: operatorId,
+          username: "bob",
+          nickname: "Bob",
+        }),
+        // The customer↔operator pair already has a support thread whose
+        // ticket was closed — the request reopens it.
+        findDmChat: () => chatId,
+        unhideChat: () => 1,
+        getChatDepartmentId: () => deptId,
+        setTicketStatusByChatId: (cId, status) => {
+          statuses.push(status);
+          return 1;
+        },
+        createTicketRow: () => {
+          throw new Error("a reused thread must not create a second ticket");
+        },
+        getTicketByChatId: () => ({
+          id: "ticket-1",
+          chatId,
+          departmentId: deptId,
+          customerId,
+          operatorId,
+          status: "closed",
+          aiActive: false,
+          aiReplies: 2,
+        }),
+        createMessage: () => "message-1",
+        emitChatEvent: vi.fn(),
+        emitSseEvent: vi.fn(),
+        sendPushNotificationToUsers: async () => {},
+        ticketAiService: {
+          shouldHandleNewTickets: async () => true,
+          onCustomerMessage,
+        },
+      },
+    });
+
+    const res = await request(app)
+      .post("/api/support/request")
+      .set("Cookie", "sid=alice-session")
+      .send({ departmentId: deptId, message: "It broke again", creator: "alice" });
+
+    expect(res.status).toBe(201);
+    expect(res.body.startSession).toBe(true);
+    expect(statuses).toEqual(["open"]);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(onCustomerMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ chatId, startSession: true }),
     );
   });
 
@@ -346,9 +437,6 @@ describe("POST /api/support/request with the AI layer enabled", () => {
         sendPushNotificationToUsers: async () => {},
         ticketAiService: {
           shouldHandleNewTickets: async () => false,
-          ensureAiUser: async () => {
-            throw new Error("must not be called while disabled");
-          },
           onCustomerMessage,
         },
       },
@@ -361,6 +449,7 @@ describe("POST /api/support/request with the AI layer enabled", () => {
 
     expect(res.status).toBe(201);
     expect(res.body.aiHandled).toBe(false);
+    expect(res.body.startSession).toBe(false);
     expect(res.body.operator.username).toBe("bob");
     await new Promise((r) => setTimeout(r, 10));
     expect(onCustomerMessage).not.toHaveBeenCalled();

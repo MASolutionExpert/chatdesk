@@ -2452,8 +2452,10 @@ export function listChatsForUser(userId) {
       "d.name as department_name",
       "d.color as department_color",
       "t.status as ticket_status",
-      // Ticket AI layer: the operator row's role tells the client whether a
-      // thread is still AI-handled (role 'ai') — the escalate affordance.
+      // Ticket AI layer (migration 051): the responder flag lives on the
+      // ticket row — 1 while the assistant answers, 0 once a human took
+      // over. Drives the client's "AI assistant is answering" strip.
+      "t.ai_active as ticket_ai_active",
       "ticket_operator_user.role as ticket_operator_role",
       "mc.muted",
       dbKnex.raw("COALESCE(rcs.enabled, 0) AS remote_channel_enabled"),
@@ -5453,6 +5455,10 @@ export function getTicketByChatId(chatId) {
           customerId: r.customer_id,
           operatorId: r.operator_id,
           status: String(r.status || "open").toLowerCase() === "closed" ? "closed" : "open",
+          // Ticket AI session state (migration 051): who answers while the
+          // session is open, and how many AI replies the session consumed.
+          aiActive: Boolean(r.ai_active),
+          aiReplies: Number(r.ai_replies || 0),
           createdAt: r.created_at || null,
           closedAt: r.closed_at || null,
         }
@@ -5494,6 +5500,46 @@ export function setTicketOperatorByChatId(chatId, operatorId) {
     dbKnex("tickets")
       .where({ chat_id: String(chatId) })
       .update({ operator_id: String(operatorId) })
+  );
+  if (res && typeof res.then === "function") return res.then(() => true);
+  return true;
+}
+
+// ─── Ticket AI session state (migration 051) ────────────────────────────────
+//
+// The AI layer's responder flag lives ON the ticket row, not on the
+// operator: `tickets.operator_id` keeps pointing at the HUMAN operator
+// (fair routing, workload counting — all migration 045 semantics), while
+// `ai_active` decides whether the assistant or the operator currently
+// answers inside the thread.
+
+// Flip (or start) the AI session of a ticket. Activating RESETS the
+// per-session reply counter, so a closed-and-reopened ticket repeats the
+// AI flow with a fresh `maxAiMessages` quota. Safe no-op without a ticket
+// row (legacy/edge threads).
+export function setTicketAiStateByChatId(chatId, active) {
+  if (!chatId) return Promise.resolve(false);
+  const on = Boolean(active);
+  const res = run(
+    dbKnex("tickets")
+      .where({ chat_id: String(chatId) })
+      .update({
+        ai_active: on ? 1 : 0,
+        ...(on ? { ai_replies: 0 } : {}),
+      })
+  );
+  if (res && typeof res.then === "function") return res.then(() => true);
+  return true;
+}
+
+// Count one AI answer against the CURRENT session's quota. Only meaningful
+// while ai_active=1; harmless otherwise.
+export function incrementTicketAiReplies(chatId) {
+  if (!chatId) return Promise.resolve(false);
+  const res = run(
+    dbKnex("tickets")
+      .where({ chat_id: String(chatId) })
+      .increment("ai_replies", 1)
   );
   if (res && typeof res.then === "function") return res.then(() => true);
   return true;

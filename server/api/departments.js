@@ -156,33 +156,23 @@ function registerDepartmentRoutes(app, deps) {
       }
 
       // Fair routing: fewest open conversations first, round-robin on ties.
-      // Ticket AI layer: when the owner enabled the assistant, the thread's
-      // counterpart is the synthetic AI user instead of a human operator —
-      // the fair routing below is deferred to escalation time, so the
-      // operator load stays untouched while the AI handles the ticket.
-      let aiHandled = false;
-      let operator = null;
+      // Ticket AI layer (revised workflow): fair routing runs EXACTLY as
+      // before — the operator is assigned at creation and is a chat member
+      // from the first message (present, watching, free to take over). The
+      // AI layer only decides WHO ANSWERS first, via tickets.ai_active —
+      // it never touches the assignment.
       const aiWanted =
         typeof ticketAiService?.shouldHandleNewTickets === "function"
           ? await awaitMaybe(ticketAiService.shouldHandleNewTickets())
           : false;
-      if (aiWanted) {
-        const aiUser = await awaitMaybe(ticketAiService.ensureAiUser());
-        if (aiUser) {
-          operator = aiUser;
-          aiHandled = true;
-        }
-      }
+      const operator = await awaitMaybe(
+        pickOperatorForDepartment(department.id)
+      );
       if (!operator) {
-        operator = await awaitMaybe(
-          pickOperatorForDepartment(department.id)
-        );
-        if (!operator) {
-          return res.status(503).json({
-            error:
-              "No operator is available for this department right now. Please try again later.",
-          });
-        }
+        return res.status(503).json({
+          error:
+            "No operator is available for this department right now. Please try again later.",
+        });
       }
 
       // Reuse only an existing SUPPORT thread for the same customer↔operator
@@ -223,7 +213,11 @@ function registerDepartmentRoutes(app, deps) {
       // Ticket registry (migration 045): every support chat carries exactly
       // one ticket row that owns the lifecycle. New thread → new open ticket;
       // reused thread whose ticket was closed → reopened by this request.
+      // Ticket AI: a NEW ticket or a REOPENED one starts a fresh AI session
+      // (welcome message + answers from the knowledge base); a continuing
+      // open ticket keeps its current session state untouched.
       let ticket = await awaitMaybe(getTicketByChatId(chatId));
+      let aiStartSession = false;
       if (!ticket) {
         await awaitMaybe(
           createTicketRow({
@@ -233,8 +227,10 @@ function registerDepartmentRoutes(app, deps) {
             operatorId: operator.id,
           })
         );
+        aiStartSession = true;
       } else if (ticket.status === "closed") {
         await awaitMaybe(setTicketStatusByChatId(chatId, "open"));
+        aiStartSession = true;
       }
       ticket = await awaitMaybe(getTicketByChatId(chatId));
 
@@ -267,12 +263,23 @@ function registerDepartmentRoutes(app, deps) {
         })
       );
 
-      // Ticket AI layer: greet + answer the first question from the
-      // knowledge base (or escalate). Fire-and-forget — the ticket already
-      // exists and the customer's message is already broadcast.
-      if (aiHandled && typeof ticketAiService.onCustomerMessage === "function") {
+      // Ticket AI layer: on a new (or reopened) ticket the assistant greets
+      // with the token-free welcome message and answers the first question
+      // from the knowledge base; the assigned operator watches in-thread and
+      // takes over by simply replying (or when the assistant hands off).
+      // Fire-and-forget — the ticket already exists and the customer's
+      // message is already broadcast.
+      if (
+        aiWanted &&
+        typeof ticketAiService.onCustomerMessage === "function"
+      ) {
         void ticketAiService
-          .onCustomerMessage({ chatId, user: customer, text, isNewTicket: true })
+          .onCustomerMessage({
+            chatId,
+            user: customer,
+            text,
+            startSession: aiStartSession,
+          })
           .catch(() => {});
       }
       if (typeof sendPushNotificationToUsers === "function") {
@@ -294,7 +301,8 @@ function registerDepartmentRoutes(app, deps) {
       return res.status(201).json({
         chatId,
         channel: "support",
-        aiHandled,
+        aiHandled: aiWanted,
+        startSession: Boolean(aiWanted && aiStartSession),
         ticket: ticket
           ? { id: ticket.id, status: ticket.status }
           : { id: null, status: "open" },
@@ -379,6 +387,14 @@ function registerDepartmentRoutes(app, deps) {
         });
       }
       await awaitMaybe(setTicketStatusByChatId(chatId, target));
+      // Ticket AI session follows the lifecycle: reopening starts a FRESH
+      // AI session (token-free welcome again, quota reset — the whole flow
+      // repeats), closing ends any active session.
+      if (target === "open" && typeof ticketAiService?.startAiSession === "function") {
+        void ticketAiService.startAiSession({ chatId }).catch(() => {});
+      } else if (target === "closed" && typeof ticketAiService?.stopAiSession === "function") {
+        void ticketAiService.stopAiSession(chatId).catch(() => {});
+      }
     }
 
     // Realtime fan-out so the peer's header badge flips immediately.

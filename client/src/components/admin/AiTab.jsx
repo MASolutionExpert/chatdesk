@@ -15,8 +15,10 @@ import ConfirmModal from "../modals/ConfirmModal.jsx";
 
 /**
  * AiTab — owner-only configuration surface for the ticket AI assistant
- * (the minimal RAG layer that answers customers before a human operator
- * does). Self-fetching: the config/knowledge payloads are small and change
+ * (the minimal RAG layer that answers customers FIRST inside a support
+ * ticket, while the fairly-routed operator watches the thread and takes
+ * over by replying, on request, or when the assistant cannot answer).
+ * Self-fetching: the config/knowledge payloads are small and change
  * only from this tab, so they stay out of the shared admin cache.
  *
  * Sections: status/enable, assistant behavior (welcome message + limits),
@@ -340,6 +342,9 @@ export default function AiTab() {
               onChange={(e) => patchConfig("welcomeMessage", e.target.value)}
               dir="auto"
             />
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {t("admin.ai.welcomeHint")}
+            </p>
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
