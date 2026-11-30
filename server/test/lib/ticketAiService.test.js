@@ -4,8 +4,9 @@ import { describe, test, expect, vi } from "vitest";
 // Ticket AI service (lib/ticketAi.js) — the minimal RAG pipeline, unit-tested
 // against a fully injected dependency set (no DB, no network):
 //   * config sanitization + KV persistence + masked admin view;
-//   * the retrieval gate: empty KB / below-similarity / embedding-failure all
-//     escalate instead of hallucinating;
+//   * the CRAG grounding modes: strict (default — knowledge base only,
+//     [[KB_MISS]] swaps in the owner's knowledge-miss message, session
+//     stays active) vs balanced (general-knowledge fallback);
 //   * the `[[ESCALATE]]` marker contract;
 //   * the per-ticket AI message quota;
 //   * escalation mirroring the referral flow (DM→group, operator ownership).
@@ -1006,5 +1007,202 @@ describe("ticket AI service — BYOK provider tester (dev.6)", () => {
     expect(result.allOk).toBe(false);
     expect(result.checks[0].id).toBe("connection");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// dev.7 — CRAG strict grounding. Field report: the assistant behaved like a
+// general chatbot ("which organization's address?!") instead of admitting
+// the knowledge base has no answer. Strict mode (the new default) makes the
+// knowledge base the ONLY source: a [[KB_MISS]] reply is swapped for the
+// owner-configured knowledge-miss message (session STAYS active — the
+// customer presses the human-support button when they want to); greetings
+// and small talk are still answered naturally when smallTalkEnabled is on.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
+  test("the default grounding mode is strict, with small talk on and a non-empty miss message", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    // An OLD stored config (saved before groundingMode existed) must come
+    // back strict — the general-AI fallback may never sneak back silently.
+    const cfg = await svc.loadConfig();
+    expect(cfg.groundingMode).toBe("strict");
+    expect(cfg.smallTalkEnabled).toBe(true);
+    expect(cfg.kbMissMessage.length).toBeGreaterThan(0);
+    expect(cfg.kbMissMessage).toContain("درخواست پشتیبانی انسانی");
+    await svc.saveConfig({ groundingMode: "balanced", smallTalkEnabled: false, kbMissMessage: "خرد" });
+    const next = await svc.loadConfig();
+    expect(next.groundingMode).toBe("balanced");
+    expect(next.smallTalkEnabled).toBe(false);
+    expect(next.kbMissMessage).toBe("خرد");
+    // garbage values fall back to legal ones
+    await svc.saveConfig({ groundingMode: "nonsense", smallTalkEnabled: "yes" });
+    const repaired = await svc.loadConfig();
+    expect(repaired.groundingMode).toBe("strict");
+    expect(repaired.smallTalkEnabled).toBe(true);
+  });
+
+  test("strict mode: small talk (a greeting without a marker) is posted and the session stays active", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          return system.includes("SUPPORT KNOWLEDGE")
+            ? "UNEXPECTED: knowledge context leaked"
+            : "سلام! خوش آمدید — چه کمکی می‌توانم بکنم؟";
+        },
+      },
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "سلام",
+    });
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("answered_general");
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toContain("سلام");
+  });
+
+  test("strict mode: a [[KB_MISS]] reply posts the owner's knowledge-miss message and the session STAYS active", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          return system.includes("SUPPORT KNOWLEDGE")
+            ? "UNEXPECTED: knowledge context leaked"
+            : "[[KB_MISS]]";
+        },
+      },
+    });
+    await svc.saveConfig({ kbMissMessage: "این سؤال در مخزن دانش من نیست؛ «درخواست پشتیبانی انسانی» را بزنید." });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "آدرس سازمان کجاست؟", // not in the knowledge base
+    });
+    expect(result.handled).toBe(true);
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("kb_miss");
+    // the model's improvisation was discarded; the owner's template went out
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toBe("این سؤال در مخزن دانش من نیست؛ «درخواست پشتیبانی انسانی» را بزنید.");
+    // the session stays open — the customer decides when to press the button
+    expect(calls.aiState).toBeNull();
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    // the template is token-free and does not consume the quota
+    expect(calls.replyCounted).toBe(0);
+    // no hand-off happened — the operator was NOT pinged
+    expect(calls.operatorAssigned).toBeNull();
+  });
+
+  test("strict mode: the KB-miss prompt is sent without knowledge context; with a KB hit the answer stays grounded", async () => {
+    const seen = [];
+    const { svc } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          seen.push(system);
+          return system.includes("SUPPORT KNOWLEDGE")
+            ? "Go to Settings → Billing → Refund."
+            : "[[KB_MISS]]";
+        },
+      },
+    });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    await svc.dryRun("What is the meaning of life?"); // no hit → strict miss prompt
+    const missPrompt = seen.at(-1);
+    expect(missPrompt).not.toContain("SUPPORT KNOWLEDGE");
+    expect(missPrompt).toContain("[[KB_MISS]]");
+    expect(missPrompt).toContain("small talk"); // small talk is allowed by default
+
+    await svc.dryRun("How do I get a refund?"); // hit → strict grounded prompt
+    const groundedPrompt = seen.at(-1);
+    expect(groundedPrompt).toContain("SUPPORT KNOWLEDGE");
+    expect(groundedPrompt).toContain("[[KB_MISS]]"); // insufficient knowledge still demands the marker
+    expect(groundedPrompt).not.toContain("small talk");
+  });
+
+  test("balanced mode keeps the dev.5/6 general-knowledge fallback (no [[KB_MISS]] in the prompt)", async () => {
+    const seen = [];
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          seen.push(system);
+          return "Answered from general knowledge.";
+        },
+      },
+    });
+    await svc.saveConfig({ groundingMode: "balanced" });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "آدرس سازمان کجاست؟",
+    });
+    expect(result.reason).toBe("answered_general");
+    expect(seen.at(-1)).toContain("answer from your own general support knowledge");
+    expect(seen.at(-1)).not.toContain("[[KB_MISS]]");
+    // the general answer was posted and counted
+    expect(calls.replyCounted).toBe(1);
+  });
+
+  test("balanced mode: a general-knowledge answer is posted and counted (previous behavior intact)", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: { reply: "Answered from general knowledge." },
+    });
+    await svc.saveConfig({ groundingMode: "balanced" });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "آدرس سازمان کجاست؟",
+    });
+    expect(result.reason).toBe("answered_general");
+    expect(calls.replyCounted).toBe(1);
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+  });
+
+  test("dryRun reports kb_miss honestly with the configured miss message as the reply", async () => {
+    const { svc } = await configuredService({
+      fetchOpts: {
+        reply: (body) =>
+          (body.messages?.[0]?.content || "").includes("SUPPORT KNOWLEDGE")
+            ? "grounded"
+            : "[[KB_MISS]]",
+      },
+    });
+    await svc.saveConfig({ kbMissMessage: "پیام سفارشی صاحب تیکت" });
+    const result = await svc.dryRun("آدرس سازمان کجاست؟");
+    expect(result.escalated).toBe(false);
+    expect(result.kbMiss).toBe(true);
+    expect(result.reason).toBe("kb_miss");
+    expect(result.reply).toBe("پیام سفارشی صاحب تیکت");
+    expect(result.groundingMode).toBe("strict");
+  });
+
+  test("strict mode: an explicit human request ([[ESCALATE]]) still hands the ticket over", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: { reply: "[[ESCALATE]]\nیک اپراتور انسانی به زودی پاسخ می‌دهد." },
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "می‌خوام با اپراتور انسانی حرف بزنم",
+    });
+    expect(result.escalated).toBe(true);
+    expect(result.reason).toBe("model_escalated");
+    expect(calls.aiState?.active).toBe(false);
   });
 });

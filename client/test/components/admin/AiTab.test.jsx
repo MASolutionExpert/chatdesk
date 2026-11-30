@@ -25,6 +25,9 @@ function mockFetch({ staleRows = 0 } = {}) {
       similarityThreshold: 0.25,
       contextRows: 4,
       systemPrompt: "",
+      groundingMode: "strict",
+      smallTalkEnabled: true,
+      kbMissMessage: "Not covered by my knowledge base — press human support.",
       hasApiKey: true,
       apiKeyHint: "••••abcd",
       providerReady: true,
@@ -150,9 +153,40 @@ describe("AiTab", () => {
   test("the enable toggle is announced as a switch", async () => {
     vi.stubGlobal("fetch", mockFetch());
     render(<AiTab />);
-    const toggle = page.getByRole("switch");
+    // Two switches exist now (enable + strict-mode small talk); the status
+    // section's enable toggle is the first one in the DOM.
+    const toggle = page.getByRole("switch").first();
     await expect.element(toggle).toBeInTheDocument();
     await expect.element(toggle).toHaveAttribute("aria-checked", "true");
+  });
+
+  test("the CRAG answering mode shows the knowledge-miss message in strict mode and saves the grounding fields", async () => {
+    const fetchMock = mockFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    render(<AiTab />);
+
+    await expect.element(page.getByText("Knowledge entries (2)")).toBeInTheDocument();
+
+    // Strict (default): the KB-miss template is editable.
+    const modeSelect = page.getByLabelText("Answering mode");
+    await expect.element(modeSelect).toHaveValue("strict");
+    const missBox = page.getByLabelText("Knowledge-miss message");
+    await expect.element(missBox).toHaveValue("Not covered by my knowledge base — press human support.");
+
+    // Balanced hides the KB-miss template (general answers are allowed).
+    await modeSelect.selectOptions("balanced");
+    await expect.element(page.getByLabelText("Knowledge-miss message")).not.toBeInTheDocument();
+
+    await page.getByRole("button", { name: "Save settings" }).click();
+    const putCall = fetchMock.mock.calls.find(
+      ([url, options]) =>
+        String(url).endsWith("/api/admin/ticket-ai") && String(options?.method) === "PUT",
+    );
+    expect(putCall).toBeTruthy();
+    const body = JSON.parse(putCall[1].body);
+    expect(body.groundingMode).toBe("balanced");
+    expect(typeof body.smallTalkEnabled).toBe("boolean");
+    expect(body.kbMissMessage).toBe("Not covered by my knowledge base — press human support.");
   });
 
   test("the provider connection test shows the staged per-check results", async () => {

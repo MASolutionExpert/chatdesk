@@ -195,6 +195,9 @@ export default function AiTab() {
           similarityThreshold: Number(config.similarityThreshold ?? 0.25),
           contextRows: Number(config.contextRows ?? 4),
           systemPrompt: config.systemPrompt ?? "",
+          groundingMode: config.groundingMode === "balanced" ? "balanced" : "strict",
+          smallTalkEnabled: config.smallTalkEnabled === undefined ? true : Boolean(config.smallTalkEnabled),
+          kbMissMessage: config.kbMissMessage ?? "",
           ...extraPatch,
         };
         const data = await api.put("/api/admin/ticket-ai", patch);
@@ -437,10 +440,13 @@ export default function AiTab() {
     embedding_model: t("admin.ai.checkEmbeddingModel"),
   };
   // Honest badges: "answered" is green ONLY when knowledge grounded it.
-  // answered_general (the model improvised from its own knowledge) is
-  // orange — it works, but the knowledge base had nothing to offer.
+  // answered_general (the model improvised from its own knowledge) and
+  // kb_miss (the knowledge base has no answer) are orange — both mean the
+  // answer did NOT come from the knowledge content.
   const testBadge =
-    testResult?.escalated || testResult?.reason === "answered_general"
+    testResult?.escalated ||
+    testResult?.reason === "answered_general" ||
+    testResult?.reason === "kb_miss"
       ? "orange"
       : "green";
 
@@ -531,6 +537,59 @@ export default function AiTab() {
               />
             </div>
           </div>
+
+          {/* CRAG answering mode: strict = knowledge base only */}
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div>
+              <label className={labelCls} htmlFor="ai-grounding-mode">
+                {t("admin.ai.groundingLabel")}
+              </label>
+              <select
+                id="ai-grounding-mode"
+                className={`${inputCls} mt-1.5`}
+                value={config?.groundingMode === "balanced" ? "balanced" : "strict"}
+                onChange={(e) => patchConfig("groundingMode", e.target.value)}
+              >
+                <option value="strict">{t("admin.ai.groundingStrict")}</option>
+                <option value="balanced">{t("admin.ai.groundingBalanced")}</option>
+              </select>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {t("admin.ai.groundingHint")}
+              </p>
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="ai-small-talk">
+                {t("admin.ai.smallTalkLabel")}
+              </label>
+              <div className="mt-1.5 flex h-[38px] items-center">
+                <Toggle
+                  checked={config?.smallTalkEnabled === undefined ? true : Boolean(config.smallTalkEnabled)}
+                  onChange={(next) => patchConfig("smallTalkEnabled", next)}
+                  disabled={saving}
+                />
+              </div>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {t("admin.ai.smallTalkHint")}
+              </p>
+            </div>
+          </div>
+          {config?.groundingMode !== "balanced" ? (
+            <div>
+              <label className={labelCls} htmlFor="ai-kb-miss-message">
+                {t("admin.ai.kbMissLabel")}
+              </label>
+              <textarea
+                id="ai-kb-miss-message"
+                className={`${inputCls} mt-1.5 min-h-20`}
+                value={config?.kbMissMessage ?? ""}
+                onChange={(e) => patchConfig("kbMissMessage", e.target.value)}
+                dir="auto"
+              />
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {t("admin.ai.kbMissHint")}
+              </p>
+            </div>
+          ) : null}
         </div>
       </Section>
 
@@ -776,9 +835,11 @@ export default function AiTab() {
                 >
                   {testResult.escalated
                     ? t("admin.ai.testEscalated")
-                    : testResult.reason === "answered_general"
-                      ? t("admin.ai.testAnsweredGeneral")
-                      : t("admin.ai.testAnswered")}
+                    : testResult.reason === "kb_miss"
+                      ? t("admin.ai.testKbMiss")
+                      : testResult.reason === "answered_general"
+                        ? t("admin.ai.testAnsweredGeneral")
+                        : t("admin.ai.testAnswered")}
                 </span>
                 <span className="text-slate-500 dark:text-slate-400">
                   {t("admin.ai.testLatency", { ms: testResult.latencyMs ?? 0 })}

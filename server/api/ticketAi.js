@@ -87,6 +87,9 @@ function registerTicketAiRoutes(app, deps) {
         "similarityThreshold",
         "contextRows",
         "systemPrompt",
+        "groundingMode",
+        "smallTalkEnabled",
+        "kbMissMessage",
       ]) {
         if (key in body) patch[key] = body[key];
       }

@@ -635,6 +635,17 @@ export const admin = {
         "After this many AI replies the assigned operator takes over automatically. The counter resets every time a ticket is reopened. 0 = unlimited.",
       systemPromptLabel: "Extra instructions (optional)",
       systemPromptPlaceholder: "e.g. Always mention the return policy link…",
+      groundingLabel: "Answering mode",
+      groundingStrict: "Knowledge base only (strict RAG)",
+      groundingBalanced: "Knowledge base + general AI (balanced)",
+      groundingHint:
+        "Strict: the assistant answers ONLY from your knowledge base — anything it doesn't cover gets the knowledge-miss message below, never a general-chatbot improvisation. Balanced: unmatched questions fall back to the model's own general knowledge.",
+      smallTalkLabel: "Small-talk replies",
+      smallTalkHint:
+        "Strict mode only: greetings and thanks still get a short friendly reply from the assistant instead of the knowledge-miss message.",
+      kbMissLabel: "Knowledge-miss message",
+      kbMissHint:
+        "Sent as a normal assistant message whenever the knowledge base has no answer (strict mode). The session stays open — the customer presses “Request human support” when they want an operator.",
       providerTitle: "AI provider (BYOK)",
       providerSubtitle:
         "Any OpenAI-compatible endpoint: OpenAI, OpenRouter, Groq, Ollama, LM Studio, vLLM… Requests go directly from this server to the endpoint you configure.",
@@ -653,7 +664,7 @@ export const admin = {
       embeddingModelLabel: "Embedding model",
       thresholdLabel: "Minimum similarity",
       thresholdHint:
-        "Knowledge hits below this cosine similarity are left out of the context — the question still goes to the model, which answers from its own knowledge or hands off. 0 = use whatever exists. With the built-in embedder, 0.15–0.25 is typical; with provider embeddings, 0.3+.",
+        "Knowledge hits below this cosine similarity are left out of the context. 0 = use whatever exists. With the built-in embedder, 0.15–0.25 is typical; with provider embeddings, 0.3+.",
       contextRowsLabel: "Knowledge rows per answer",
       save: "Save settings",
       clearKey: "Remove key",
@@ -677,6 +688,7 @@ export const admin = {
       testEscalated: "Escalates to operator",
       testAnswered: "Answers (grounded in knowledge)",
       testAnsweredGeneral: "Answers (no knowledge matched — model improvised)",
+      testKbMiss: "Not in the knowledge base",
       testStaleRows:
         "{count} knowledge entries were embedded by a different method and are invisible to retrieval — use “Rebuild embeddings” below.",
       testLatency: "{ms} ms",
@@ -685,12 +697,11 @@ export const admin = {
         answered: "A grounded answer was produced from the knowledge base.",
         answered_general: "No knowledge row matched — the model answered from its own general knowledge.",
         model_escalated: "The model decided a human operator should take over.",
-        below_similarity_threshold: "No knowledge row was similar enough, so the model answered without knowledge context.",
-        empty_knowledge_base: "The knowledge base is empty — the model answered from its own general knowledge; add Q&A pairs for grounded answers.",
+        kb_miss: "The knowledge base has no matching answer — the customer would receive the knowledge-miss message configured above.",
       },
       knowledgeTitle: "Knowledge base",
       knowledgeSubtitle:
-        "{qa} Q&A pairs · {doc} document chunks. The assistant prefers this content; questions it doesn't match are answered from the model's own knowledge (or handed off).",
+        "{qa} Q&A pairs · {doc} document chunks. The assistant answers from this content; unmatched questions follow the answering mode chosen above.",
       staleWarning:
         "{count} knowledge entries were embedded by a different method than the currently selected one — retrieval can't see them until they are rebuilt.",
       rebuild: "Rebuild embeddings",
@@ -1366,6 +1377,17 @@ export const admin = {
         "پس از این تعداد پاسخ، اپراتورِ همان تیکت به‌طور خودکار کار را دست می‌گیرد. شمارنده با هر بازگشایی تیکت صفر می‌شود. صفر = نامحدود.",
       systemPromptLabel: "دستورالعمل اضافه (اختیاری)",
       systemPromptPlaceholder: "مثلاً همیشه لینک سیاست بازگشت کالا را ذکر کن…",
+      groundingLabel: "حالت پاسخ‌گویی",
+      groundingStrict: "فقط مخزن دانش (RAG سخت‌گیرانه)",
+      groundingBalanced: "مخزن دانش + هوش مصنوعی عمومی (متعادل)",
+      groundingHint:
+        "سخت‌گیرانه: دستیار فقط از مخزن دانش شما پاسخ می‌دهد — هر چیزی که در آن نباشد پیام «در منابع دانش نیست» را می‌گیرد، نه جواب عمومی چت‌بات. متعادل: سؤال‌های بدون انطباق از دانش عمومی خودِ مدل پاسخ می‌گیرند.",
+      smallTalkLabel: "پاسخ به سلام و احوال‌پرسی",
+      smallTalkHint:
+        "فقط در حالت سخت‌گیرانه: سلام، تشکر و احوال‌پرسی همچنان پاسخ کوتاه و دوستانه از دستیار می‌گیرند، نه پیام «در منابع دانش نیست».",
+      kbMissLabel: "پیام «در منابع دانش نیست»",
+      kbMissHint:
+        "هر گاه مخزن دانش پاسخی نداشت (حالت سخت‌گیرانه)، این پیام به‌عنوان یک پیام عادی دستیار ارسال می‌شود. نشست باز می‌ماند — مشتری هر وقت اپراتور خواست «درخواست پشتیبانی انسانی» را می‌زند.",
       providerTitle: "سرویس‌دهنده هوش مصنوعی (BYOK)",
       providerSubtitle:
         "هر نقطهٔ پایانی سازگار با OpenAI: OpenAI، OpenRouter، Groq، Ollama، LM Studio، vLLM… درخواست‌ها مستقیماً از این سرور به نقطهٔ پایانی تنظیم‌شده ارسال می‌شود.",
@@ -1384,7 +1406,7 @@ export const admin = {
       embeddingModelLabel: "مدل embedding",
       thresholdLabel: "حداقل شباهت",
       thresholdHint:
-        "مورد دانشی که شباهت کسینوسی‌اش از این مقدار کمتر باشد از بافت پاسخ حذف می‌شود — اما سؤال همچنان به مدل می‌رسد که از دانش خودش پاسخ می‌دهد یا تحویل می‌دهد. صفر = استفاده از هر چه موجود است. با embedder داخلی معمولاً ۰/۱۵ تا ۰/۲۵ مناسب است؛ با embedding سرویس‌دهنده ۰/۳ به بالا.",
+        "مورد دانشی که شباهت کسینوسی‌اش از این مقدار کمتر باشد از بافت پاسخ حذف می‌شود. صفر = استفاده از هر چه موجود است. با embedder داخلی معمولاً ۰/۱۵ تا ۰/۲۵ مناسب است؛ با embedding سرویس‌دهنده ۰/۳ به بالا.",
       contextRowsLabel: "تعداد ردیف دانش در هر پاسخ",
       save: "ذخیرهٔ تنظیمات",
       clearKey: "حذف کلید",
@@ -1408,6 +1430,7 @@ export const admin = {
       testEscalated: "ارجاع به اپراتور",
       testAnswered: "پاسخ می‌دهد (مستند به مخزن دانش)",
       testAnsweredGeneral: "پاسخ می‌دهد (هیچ دانشی منطبق نبود — مدل از خودش گفته)",
+      testKbMiss: "در مخزن دانش نیست",
       testStaleRows:
         "{count} مدخل دانش با روش دیگری embed شده‌اند و برای بازیابی دیده‌نشدنی‌اند — از «بازسازی embeddingها» در پایین استفاده کنید.",
       testLatency: "{ms} میلی‌ثانیه",
@@ -1416,12 +1439,11 @@ export const admin = {
         answered: "پاسخ مستند از مخزن دانش تولید شد.",
         answered_general: "هیچ ردیف دانشی منطبق نبود — مدل از دانش عمومی خودش پاسخ داد.",
         model_escalated: "مدل تشخیص داد که اپراتور انسانی باید پاسخ‌گو باشد.",
-        below_similarity_threshold: "هیچ ردیف دانشی به اندازهٔ کافی مشابه نبود؛ مدل بدون بافت دانش پاسخ داد.",
-        empty_knowledge_base: "مخزن دانش خالی است — مدل از دانش عمومی خودش پاسخ داد؛ برای پاسخ مستند پرسش‌وپاسخ اضافه کنید.",
+        kb_miss: "مخزن دانش پاسخ منطبقی نداشت — مشتری همان «پیام در منابع دانش نیست» تنظیم‌شده در بالا را می‌گیرد.",
       },
       knowledgeTitle: "مخزن دانش",
       knowledgeSubtitle:
-        "{qa} پرسش‌وپاسخ · {doc} قطعهٔ سند. دستیار این محتوا را برمی‌گزیند؛ سؤال‌های بدون انطباق از دانش خودِ مدل پاسخ می‌گیرند (یا تحویل به اپراتور می‌روند).",
+        "{qa} پرسش‌وپاسخ · {doc} قطعهٔ سند. دستیار از همین محتوا پاسخ می‌دهد؛ سؤال‌های بدون انطباق مطابق «حالت پاسخ‌گویی» انتخاب‌شده در بالا رفتار می‌کنند.",
       staleWarning:
         "{count} مدخل دانش با روشی متفاوت از روش فعلی embed شده‌اند — تا بازسازی، بازیابی نمی‌تواند آن‌ها را ببیند.",
       rebuild: "بازسازی embeddingها",
@@ -1465,7 +1487,7 @@ export const admin = {
       clearAll: "پاک کردن همه",
       clearConfirmTitle: "کل مخزن دانش حذف شود؟",
       clearConfirmMessage:
-        "همهٔ پرسش‌وپاسخ‌ها و قطعات سند حذف می‌شوند. دستیار تا افزودن دانش جدید هر سؤالی را ارجاع خواهد داد.",
+        "همهٔ پرسش‌وپاسخ‌ها و قطعات سند حذف می‌شوند. تا افزودن دانش جدید، دستیار به هر سؤال واقعی همان پیام «در منابع دانش نیست» را می‌دهد.",
       cleared: "مخزن دانش پاک شد.",
     },
   },

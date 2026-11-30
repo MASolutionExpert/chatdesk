@@ -197,6 +197,24 @@ describe("PUT /api/admin/ticket-ai", () => {
     expect(res.status).toBe(200);
     expect(ticketAiService.saveConfig).toHaveBeenCalledWith({ apiKey: "" });
   });
+
+  test("accepts the CRAG grounding fields (dev.7)", async () => {
+    const { app, ticketAiService } = createTestApp();
+    const res = await request(app)
+      .put("/api/admin/ticket-ai")
+      .set("Cookie", "sid=owner-session")
+      .send({
+        groundingMode: "strict",
+        smallTalkEnabled: false,
+        kbMissMessage: "این سؤال در منابع دانش من نیست.",
+      });
+    expect(res.status).toBe(200);
+    expect(ticketAiService.saveConfig).toHaveBeenCalledWith({
+      groundingMode: "strict",
+      smallTalkEnabled: false,
+      kbMissMessage: "این سؤال در منابع دانش من نیست.",
+    });
+  });
 });
 
 describe("knowledge management", () => {

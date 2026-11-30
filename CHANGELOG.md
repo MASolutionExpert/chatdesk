@@ -1,3 +1,33 @@
+## 1.9.1-dev.7
+
+### Added
+
+- 🎯 **CRAG strict grounding — the assistant now answers ONLY from the knowledge base, by default and by owner's explicit demand.** Field report: the assistant still behaved like a general-purpose chatbot — asked «آدرس سازمان کجاست؟» it replied "which organization's address do you want?!" instead of admitting the knowledge base has no answer. A new owner-configurable **Answering mode** fixes the contract: `groundingMode "strict"` (the new default — also for existing configs, so a general-AI fallback can never sneak back silently) makes the SUPPORT KNOWLEDGE section the ONLY factual source. The model signals a knowledge gap with `[[KB_MISS]]` and the service DISCARDS its improvisation, posting the owner-configured **knowledge-miss message** instead (default: «این مورد در منابع دانش من تعریف نشده است؛ لطفاً درخواست پشتیبانی انسانی را بزنید تا اپراتور به شما پاسخ دهد.» + an English half, fully editable in the panel). A knowledge miss is NOT a session end: the session stays active and the customer presses «درخواست پشتیبانی انسانی» whenever THEY want the operator. The template is token-free and does not consume the reply quota.
+- 💬 **Small talk stays human.** In strict mode, greetings, thanks and farewells still get a short friendly reply from the assistant (new `smallTalkEnabled` toggle, default on) instead of the knowledge-miss message — so «سلام» never gets «این مورد در منابع دانش من نیست».
+- ⚖️ **`groundingMode "balanced"`** keeps the dev.5/6 behavior (unmatched questions answered from the model's own general support knowledge) for owners who explicitly prefer it.
+
+### Changed
+
+- 🛠 **New admin controls** in Assistant behavior (EN + FA): the Answering mode selector (strict/balanced), the Small-talk toggle and the Knowledge-miss message template — shown exactly when strict mode is active. The pipeline test reports the new verdict honestly: an orange «Not in the knowledge base» badge with `kb_miss` as the reason and the exact message the customer would receive.
+- 🧭 **Escalation semantics per mode**: in strict mode `[[ESCALATE]]` fires ONLY on an explicit human request (a knowledge gap is expressed with `[[KB_MISS]]`); balanced mode keeps the anti-duck last-resort escalation.
+- 📖 Copy updates (EN + FA): similarity-threshold hint and knowledge-base subtitle are now mode-neutral; the clear-all warning reflects the miss-message behavior.
+- Tests: a new CRAG strict-grounding suite — strict-by-default for old configs, KB-miss template posted with the session kept active and quota untouched, grounded answers unchanged, small-talk pass-through, strict prompt shape (KB_MISS demanded, no knowledge leak, small-talk instruction), balanced-mode preservation, honest `kb_miss` dry-run, ESCALATE still hands over; admin API accepts the three new config fields; AiTab browser test for the answering-mode selector, the miss-message visibility rule and the saved grounding fields — server 191 files / 1861 tests green on Postgres 16.2; client 1144 passed (only the 5 pre-existing browser-badge flakes); worker 7 files / 38 green; client lint clean (2 pre-existing warnings); vite production build clean.
+
+**خلاصهٔ فارسی:**
+
+### افزوده‌شدن
+
+- 🎯 **CRAG با گراندینگ سخت‌گیرانه — دستیار حالا فقط از مخزن دانش پاسخ می‌دهد، به‌صورت پیش‌فرض و طبق مطالبهٔ صریح صاحب سیستم.** گزارش میدانی: دستیار مثل چت‌بات عمومی رفتار می‌کرد — به «آدرس سازمان کجاست؟» جواب می‌داد «آدرس کدام سازمان را می‌خواهید؟!» به‌جای اینکه بپذیرد در مخزن دانش پاسخی نیست. یک **حالت پاسخ‌گویی** جدید و قابل تنظیم این قرارداد را محکم می‌کند: `groundingMode "strict"` (پیش‌فرض جدید — برای پیکربندی‌های قدیمی هم، تا جواب عمومی هرگز بی‌اجازه برنگردد) بخش «دانش پشتیبانی» را تنها منبع واقعی می‌کند. مدل نبودِ پاسخ را با `[[KB_MISS]]` اعلام می‌کند و سرویس بدگویی مدل را دور می‌ریزد و به‌جایش **پیام «در منابع دانش نیست»**ِ قابل‌ویرایش را می‌فرستد (پیش‌فرض: «این مورد در منابع دانش من تعریف نشده است؛ لطفاً «درخواست پشتیبانی انسانی» را بزنید تا اپراتور به شما پاسخ دهد.» همراه نیمهٔ انگلیسی). نبودِ پاسخ، پایان نشست نیست: نشست باز می‌ماند و مشتری هر وقت خواست دکمهٔ «درخواست پشتیبانی انسانی» را می‌زند. این پیام الگویی است، توکن مصرف نمی‌کند و در سقف پاسخ هم حساب نمی‌شود.
+- 💬 **سلام و احوال‌پرسی همچنان انسانی می‌ماند.** در حالت سخت‌گیرانه، سلام، تشکر و خداحافظی پاسخ کوتاه و دوستانه از دستیار می‌گیرند (کلید جدید `smallTalkEnabled`، پیش‌فرض روشن) نه پیام «در منابع دانش نیست» — پس «سلام» هرگز جواب «این مورد در منابع دانش من نیست» نمی‌گیرد.
+- ⚖️ **حالت «متعادل»** (`groundingMode "balanced"`) رفتار dev.5/6 (پاسخ از دانش عمومی مدل برای سؤال‌های بدون انطباق) را برای کسانی که صریحاً می‌خواهند نگه می‌دارد.
+
+### تغییرات
+
+- 🛠 **کنترل‌های جدید پنل مدیریت** در بخش رفتار دستیار (EN + FA): انتخابگر حالت پاسخ‌گویی (سخت‌گیرانه/متعادل)، کلید سلام‌واحوال‌پرسی و الگوی پیام «در منابع دانش نیست» — دقیقاً وقتی حالت سخت‌گیرانه فعال است نمایش داده می‌شود. آزمایش خط پردازش هم حکم جدید را صادقانه گزارش می‌کند: نشان نارنجی «در مخزن دانش نیست» با دلیل `kb_miss` و دقیقاً همان متنی که مشتری می‌گیرد.
+- 🧭 **معنای ارجاع در هر حالت**: در حالت سخت‌گیرانه `[[ESCALATE]]` فقط با درخواست صریح اپراتور انسانی رخ می‌دهد (نبودِ پاسخ با `[[KB_MISS]]` اعلام می‌شود)؛ حالت متعادل ارجاعِ «آخرین راه» را نگه می‌دارد.
+- 📖 به‌روزرسانی متن‌ها (EN + FA): راهنمای حداقل شباهت و زیرعنوان مخزن دانش حالا مستقل از حالت‌اند؛ هشدار پاک‌سازی کامل هم رفتار جدید را توضیح می‌دهد.
+- آزمایش‌ها: سری جدید CRAG — strict بودن پیش‌فرض برای پیکربندی‌های قدیمی، ارسال الگوی پیام با ماندن نشست و دست‌نخوردگی سقف، پاسخ مستند دست‌نخورده، عبور سلام‌واحوال‌پرسی، شکل پرامپت سخت‌گیرانه، حفظ حالت متعادل، dry-run صادقانهٔ `kb_miss`، و ارجاع با ESCALATE؛ پذیرش سه فیلد جدید در API مدیریت؛ آزمایش مرورگر AiTab برای انتخابگر حالت پاسخ‌گویی و قانون نمایش پیام — سرور ۱۹۱ فایل / ۱۸۶۱ آزمون سبز روی Postgres 16.2؛ کلاینت ۱۱۴۴ موفق (فقط ۵ flake قدیمی نشان‌ها)؛ ورکر ۷ فایل / ۳۸ سبز؛ لینت کلاینت تمیز (۲ هشدار قدیمی)؛ ساخت production ویتی سالم.
+
 ## 1.9.1-dev.6
 
 ### Added

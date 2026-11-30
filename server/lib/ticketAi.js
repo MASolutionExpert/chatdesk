@@ -18,10 +18,14 @@
  *     - the assigned OPERATOR REPLIES (their message is the handover —
  *       the assistant steps down immediately),
  *     - the customer presses "Request human support",
- *     - the assistant cannot answer from the knowledge base (similarity
- *       gate / model `[[ESCALATE]]` / provider failure),
+ *     - the model answers `[[ESCALATE]]` (strict mode: only on an explicit
+ *       human request) or the provider fails,
  *     - the per-session AI reply quota (`maxAiMessages`) runs out, or
  *     - the ticket is referred or closed.
+ *   A knowledge miss is NOT a session end: in the default STRICT grounding
+ *   mode the customer receives the owner-configured knowledge-miss message
+ *   ("this isn't in my knowledge sources — press request human support")
+ *   and the session stays open until THEY press the button.
  *   A closed-then-reopened ticket starts a FRESH AI session (welcome again,
  *   quota reset).
  *
@@ -37,10 +41,18 @@
  *     `embeddingMethod` to "provider"; rows are tagged with the embedder
  *     that produced them (migration 052) and the two never mix — stale rows
  *     are reported to the panel and can be rebuilt from stored text.
- *   - Minimal CRAG: retrieval similarity gates the answer. If nothing in the
- *     knowledge base is similar enough (or the model itself answers
- *     `[[ESCALATE]]`), the assigned operator takes over instead of the
- *     assistant hallucinating an answer.
+ *   - Minimal CRAG, owner-configurable (field-reported: a general-AI
+ *     fallback answered "which organization's address?!" instead of
+ *     admitting the knowledge base has no answer):
+ *     `groundingMode "strict"` (default) — the knowledge base is the ONLY
+ *     source; a real question it cannot answer gets the configurable
+ *     knowledge-miss message (`kbMissMessage`), never a general-chatbot
+ *     improvisation; greetings/small talk are answered naturally when
+ *     `smallTalkEnabled` is on. `groundingMode "balanced"` keeps the
+ *     general-knowledge fallback for owners who want it. In strict mode the
+ *     model signals a knowledge gap with `[[KB_MISS]]`, which the service
+ *     swaps for the template message (token-free, quota-free, session
+ *     stays active).
  *   - The welcome message NEVER consumes AI tokens: it is posted directly
  *     from the configuration without any LLM call, and it is excluded from
  *     the quota (which counts real answers via `tickets.ai_replies`).
@@ -64,6 +76,14 @@ export const TICKET_AI_CONFIG_KEY = "ticket_ai_config";
 export const AI_USERNAME = "ai-assistant";
 export const AI_ROLE = "ai";
 export const ESCALATE_MARKER = "[[ESCALATE]]";
+
+// CRAG strict-grounding marker: the model replies with this (and nothing
+// else) when the knowledge base cannot answer the question. The service
+// replaces it with the owner-configured knowledge-miss message — the
+// customer is pointed at the "request human support" button instead of
+// receiving a general-AI improvisation (field-reported: the assistant
+// answered "which organization's address?!" like a public chatbot).
+export const KB_MISS_MARKER = "[[KB_MISS]]";
 
 export const DEFAULT_TICKET_AI_CONFIG = {
   enabled: false,
@@ -91,6 +111,25 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   contextRows: 4,
   // Extra owner-written instructions appended to the system prompt.
   systemPrompt: "",
+  // CRAG answering mode (field-reported: the assistant behaved like a
+  // general chatbot — "which organization's address?!" — instead of
+  // admitting the knowledge base has no answer):
+  //   "strict"   — the knowledge base is the ONLY source. Greetings and
+  //                small talk are answered by the model (when
+  //                smallTalkEnabled), every real question that retrieval
+  //                cannot ground gets the kbMissMessage below. The session
+  //                STAYS ACTIVE — the customer decides to press the human
+  //                support button.
+  //   "balanced" — the dev.5/6 behavior: unmatched questions are answered
+  //                from the model's own general support knowledge.
+  groundingMode: "strict",
+  // Strict mode: greetings/thanks get a natural short reply instead of the
+  // knowledge-miss message.
+  smallTalkEnabled: true,
+  // The message posted (token-free template, no LLM rewriting) when strict
+  // grounding finds no answer. Owner-editable in the admin panel.
+  kbMissMessage:
+    "این مورد در منابع دانش من تعریف نشده است؛ لطفاً «درخواست پشتیبانی انسانی» را بزنید تا اپراتور به شما پاسخ دهد.\n—\nThis isn't covered by my knowledge sources yet — please press \"Request human support\" and an operator will help you.",
 };
 
 const CONFIG_KEYS = Object.keys(DEFAULT_TICKET_AI_CONFIG);
@@ -118,6 +157,15 @@ function sanitizeConfig(raw) {
   cfg.similarityThreshold = clampNumber(src.similarityThreshold, 0, 0.95, cfg.similarityThreshold);
   cfg.contextRows = clampNumber(src.contextRows, 1, 12, cfg.contextRows);
   cfg.systemPrompt = String(src.systemPrompt ?? "").slice(0, 4000);
+  // CRAG grounding. "strict" is the default — including for configs saved
+  // before this field existed (the owner demanded knowledge-base-only
+  // answers; a general-AI fallback must never sneak back in silently).
+  cfg.groundingMode = src.groundingMode === "balanced" ? "balanced" : "strict";
+  // undefined-aware: an older stored config without the key keeps the
+  // default (small talk allowed) instead of flipping it off.
+  cfg.smallTalkEnabled =
+    src.smallTalkEnabled === undefined ? cfg.smallTalkEnabled : Boolean(src.smallTalkEnabled);
+  cfg.kbMissMessage = String(src.kbMissMessage ?? cfg.kbMissMessage).slice(0, 2000);
   return cfg;
 }
 
@@ -488,25 +536,60 @@ export function createTicketAiService(deps) {
 
   // ── LLM call ─────────────────────────────────────────────────────────────
 
+  //
+  // Grounding modes (CRAG):
+  //   strict   — the SUPPORT KNOWLEDGE section is the only factual source.
+  //              Missing knowledge ⇒ reply [[KB_MISS]] (the service swaps in
+  //              the owner's knowledge-miss message); explicit human request
+  //              ⇒ [[ESCALATE]]. With no knowledge hits at all, small talk
+  //              (greetings/thanks) is still answered naturally when
+  //              smallTalkEnabled — everything else is [[KB_MISS]].
+  //   balanced — the dev.5/6 behavior: unmatched questions fall back to the
+  //              model's own general support knowledge (anti-duck).
   function buildSystemPrompt(cfg, { hasKnowledge = true } = {}) {
-    return [
-      "You are the AI support assistant inside an organization's ticket system.",
-      hasKnowledge
-        ? "Answer ONLY from the SUPPORT KNOWLEDGE section below — never invent facts, never give procedural guesses."
-        : "No knowledge-base entry matched this question — answer from your own general support knowledge, plainly and safely; never invent account-specific facts (orders, payments, balances, credentials).",
-      // Hand-off is a LAST resort, not a reflex: broadly-worded triggers
-      // ("account-specific", "complaints") made the assistant duck almost
-      // every real support question (field-reported). The model escalates
-      // ONLY when the customer explicitly asks for a human or it genuinely
-      // has no useful answer; otherwise it always tries to help.
-      "Respond with exactly " +
-        ESCALATE_MARKER +
-        " as the FIRST line ONLY if the user explicitly asks to talk to a human operator/support agent, or you truly cannot give any useful answer to their message. When you do, follow it with one short polite sentence in the user's language saying a human support operator will take over.",
-      "In every other case answer directly, in the same language the user wrote in (Persian users get Persian answers). Be concise and helpful; if you are missing a detail, say what you do know and ask a clarifying question instead of escalating.",
+    const strict = cfg.groundingMode !== "balanced";
+    const parts = ["You are the AI support assistant inside an organization's ticket system."];
+    if (hasKnowledge) {
+      parts.push(
+        strict
+          ? `Answer ONLY from the SUPPORT KNOWLEDGE section below — every factual claim must come from it. Never use your own general knowledge, never invent facts, never give procedural guesses. If the SUPPORT KNOWLEDGE section does not contain what is needed to answer, reply with exactly ${KB_MISS_MARKER} (and nothing else) instead of improvising an answer.`
+          : "Answer ONLY from the SUPPORT KNOWLEDGE section below — never invent facts, never give procedural guesses.",
+      );
+    } else {
+      parts.push(
+        strict
+          ? cfg.smallTalkEnabled
+            ? `No knowledge-base entry matched this message. If it is small talk — a greeting, a thank-you, a farewell — reply briefly and warmly in the user's language and invite them to ask their question. For ANY actual question or request reply with exactly ${KB_MISS_MARKER} and nothing else; never answer from your own general knowledge.`
+            : `No knowledge-base entry matched this message. Reply with exactly ${KB_MISS_MARKER} and nothing else; never answer from your own general knowledge.`
+          : "No knowledge-base entry matched this question — answer from your own general support knowledge, plainly and safely; never invent account-specific facts (orders, payments, balances, credentials).",
+      );
+    }
+    if (strict) {
+      // Strict mode: escalation is ONLY the customer's explicit request for
+      // a human. "I don't know" is expressed with [[KB_MISS]] — the service
+      // posts the owner's knowledge-miss message and keeps the session open
+      // (the customer presses the human-support button when they want it).
+      parts.push(
+        `Respond with exactly ${ESCALATE_MARKER} as the FIRST line ONLY if the user explicitly asks to talk to a human operator/support agent. When you do, follow it with one short polite sentence in the user's language saying a human support operator will take over.`,
+      );
+      parts.push(
+        "Always write in the same language the user wrote in (Persian users get Persian answers) and stay concise.",
+      );
+    } else {
+      // Balanced mode keeps the anti-duck contract: hand-off is a LAST
+      // resort, not a reflex — broadly-worded triggers made the assistant
+      // duck almost every real support question (field-reported).
+      parts.push(
+        `Respond with exactly ${ESCALATE_MARKER} as the FIRST line ONLY if the user explicitly asks to talk to a human operator/support agent, or you truly cannot give any useful answer to their message. When you do, follow it with one short polite sentence in the user's language saying a human support operator will take over.`,
+      );
+      parts.push(
+        "In every other case answer directly, in the same language the user wrote in (Persian users get Persian answers). Be concise and helpful; if you are missing a detail, say what you do know and ask a clarifying question instead of escalating.",
+      );
+    }
+    parts.push(
       cfg.systemPrompt ? `\nAdditional instructions from the support team:\n${cfg.systemPrompt}` : "",
-    ]
-      .join("\n")
-      .trim();
+    );
+    return parts.join("\n").trim();
   }
 
   async function chatCompletion(messages, cfg) {
@@ -803,9 +886,21 @@ export function createTicketAiService(deps) {
       cfg,
     );
     const escalated = reply.startsWith(ESCALATE_MARKER);
+    // Strict grounding: a [[KB_MISS]] reply means the knowledge base has no
+    // answer — the customer would receive the owner's knowledge-miss
+    // message (shown here verbatim so the owner sees the real wording).
+    const kbMiss = !escalated && reply.startsWith(KB_MISS_MARKER);
+    const missText =
+      (cfg.kbMissMessage && cfg.kbMissMessage.trim()) || DEFAULT_TICKET_AI_CONFIG.kbMissMessage;
     return {
       escalated,
-      reply: escalated ? reply.replace(ESCALATE_MARKER, "").trim() : reply,
+      kbMiss,
+      groundingMode: cfg.groundingMode === "balanced" ? "balanced" : "strict",
+      reply: escalated
+        ? reply.replace(ESCALATE_MARKER, "").trim()
+        : kbMiss
+          ? missText
+          : reply,
       sources: hits.map((h) => ({
         kind: h.row.kind,
         title: h.row.title || null,
@@ -819,7 +914,13 @@ export function createTicketAiService(deps) {
       embedder: embedderTag(cfg),
       staleRows: retrieval.staleRows ?? 0,
       latencyMs: Date.now() - startedAt,
-      reason: escalated ? "model_escalated" : hits.length ? "answered" : "answered_general",
+      reason: escalated
+        ? "model_escalated"
+        : kbMiss
+          ? "kb_miss"
+          : hits.length
+            ? "answered"
+            : "answered_general",
     };
   }
 
@@ -1048,6 +1149,21 @@ export function createTicketAiService(deps) {
         const escalatedReply = usedModel && reply && reply.startsWith(ESCALATE_MARKER);
         if (escalatedReply) {
           reply = reply.replace(ESCALATE_MARKER, "").trim();
+        }
+
+        // CRAG strict grounding: the model judged the knowledge base cannot
+        // answer ([[KB_MISS]]). The LLM's improvisation is DISCARDED — the
+        // customer gets the owner-configured knowledge-miss message instead
+        // of a general-chatbot answer (field-reported: "which organization's
+        // address?!"). The session STAYS ACTIVE: the message points at the
+        // "request human support" button and the customer decides when to
+        // press it. The template is token-free and does not consume quota.
+        const kbMissReply = usedModel && reply && !escalatedReply && reply.startsWith(KB_MISS_MARKER);
+        if (kbMissReply) {
+          const missText =
+            (cfg.kbMissMessage && cfg.kbMissMessage.trim()) || DEFAULT_TICKET_AI_CONFIG.kbMissMessage;
+          await postAiMessage(chatId, aiUser, missText);
+          return { handled: true, escalated: false, reason: "kb_miss" };
         }
 
         if (usedModel && reply && !escalatedReply) {
