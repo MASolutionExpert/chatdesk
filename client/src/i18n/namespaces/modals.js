@@ -175,19 +175,16 @@ export const modals = {
       title: "Contact support",
       close: "Close support dialog",
       subtitle:
-        "Pick a department — your message goes straight to its team.",
+        "Pick a department — the conversation opens right away and support answers there.",
       loadingDepartments: "Loading departments...",
       noDepartments:
         "No departments are available yet. Ask an administrator to create one.",
-      messageLabel: "Your message",
-      messagePlaceholder: "Describe your issue...",
       loadError: "Could not load departments.",
       startError: "Unable to start the conversation.",
       start: "Start conversation",
       // SupportPickerPage (the full-page picker shown after signup).
       welcome: "Welcome, {name}!",
       pickerSubtitle: "Which department can help you today?",
-      messageLabelTo: "Your message to {dept}",
       noDepartmentsPage:
         "No departments are available yet. You can start one later from the chat screen via {support}.",
       skipLater: "I'll do this later",
@@ -434,19 +431,16 @@ export const modals = {
       title: "تماس با پشتیبانی",
       close: "بستن گفتگوی پشتیبانی",
       subtitle:
-        "یک بخش را انتخاب کنید — پیام شما مستقیماً به تیم همان بخش می‌رسد.",
+        "یک بخش را انتخاب کنید — گفت‌وگو بی‌درنگ باز می‌شود و پشتیبانی همان‌جا پاسخ می‌دهد.",
       loadingDepartments: "در حال دریافت بخش‌ها...",
       noDepartments:
         "هنوز بخشی موجود نیست. از مدیر بخواهید بخشی بسازد.",
-      messageLabel: "پیام شما",
-      messagePlaceholder: "مشکل خود را توضیح دهید...",
       loadError: "دریافت بخش‌ها ممکن نشد.",
       startError: "شروع گفتگو ممکن نشد.",
       start: "شروع گفتگو",
       // صفحهٔ انتخاب بخش (بعد از ثبت‌نام).
       welcome: "خوش آمدید، {name}!",
       pickerSubtitle: "امروز کدام بخش می‌تواند به شما کمک کند؟",
-      messageLabelTo: "پیام شما به {dept}",
       noDepartmentsPage:
         "هنوز بخشی موجود نیست. بعداً می‌توانید از صفحهٔ گفتگو با «{support}» شروع کنید.",
       skipLater: "بعداً انجام می‌دهم",

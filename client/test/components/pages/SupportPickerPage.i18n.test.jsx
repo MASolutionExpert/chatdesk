@@ -69,15 +69,16 @@ describe("SupportPickerPage i18n", () => {
       .element(page.getByRole("button", { name: "I'll do this later" }))
       .toBeInTheDocument();
 
-    // Selecting a department switches the message label to the per-department
-    // form (interpolated with the department name).
+    // Selecting a department is ALL the picker needs: no message textarea —
+    // the conversation starts with the assistant's welcome message in the
+    // ticket window (AI-first flow), and the start button enables alone.
     await userEvent.click(page.getByRole("button", { name: "Sales" }));
     await expect
-      .element(page.getByText("Your message to Sales"))
-      .toBeInTheDocument();
+      .element(page.getByRole("textbox"))
+      .not.toBeInTheDocument();
     await expect
-      .element(page.getByRole("textbox", { name: "Describe your issue..." }))
-      .toBeInTheDocument();
+      .element(page.getByRole("button", { name: "Start conversation" }))
+      .toBeEnabled();
   });
 
   test("renders Persian strings when the UI language is fa", async () => {
@@ -101,13 +102,11 @@ describe("SupportPickerPage i18n", () => {
 
     await userEvent.click(page.getByRole("button", { name: "فنی" }));
     await expect
-      .element(page.getByText("پیام شما به فنی"))
-      .toBeInTheDocument();
+      .element(page.getByRole("textbox"))
+      .not.toBeInTheDocument();
     await expect
-      .element(
-        page.getByRole("textbox", { name: "مشکل خود را توضیح دهید..." }),
-      )
-      .toBeInTheDocument();
+      .element(page.getByRole("button", { name: "شروع گفتگو" }))
+      .toBeEnabled();
   });
 
   test("shows the translated empty state when no departments exist", async () => {

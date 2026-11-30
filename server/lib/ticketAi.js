@@ -468,6 +468,27 @@ export function createTicketAiService(deps) {
 
   // ── Outbound AI messages ─────────────────────────────────────────────────
 
+  // While the assistant composes an answer (retrieval + LLM round-trip can
+  // take seconds), broadcast the standard typing signal for the synthetic
+  // ai-assistant user. The customer's chat window renders it through the
+  // existing "typing…" indicator — no special AI UI. Stop is emitted in a
+  // finally so the indicator never sticks after a hand-off or a failure.
+  function emitAiTyping(chatId, aiUser, isTyping) {
+    if (typeof emitChatEvent !== "function") return;
+    try {
+      emitChatEvent(chatId, {
+        type: "chat_typing",
+        chatId,
+        username: aiUser.username,
+        nickname: aiUser.nickname || aiUser.username,
+        isTyping: Boolean(isTyping),
+        createdAt: new Date().toISOString(),
+      });
+    } catch {
+      // typing signals are best-effort
+    }
+  }
+
   async function postAiMessage(chatId, aiUser, text) {
     const messageId = await awaitMaybe(createMessage(chatId, aiUser.id, text));
     await awaitMaybe(
@@ -508,10 +529,12 @@ export function createTicketAiService(deps) {
   //
   // The operator is ALREADY assigned (fair routing ran at ticket creation)
   // and is already a chat member watching the thread. Hand-off therefore
-  // means: end the AI session (ai_active → 0), announce it in-thread with
-  // the existing referral renderer, and ping the operator exactly like any
-  // other new message in one of their chats (unread badge + push). The
-  // customer keeps their counterpart — no group conversion, no re-routing.
+  // means: end the AI session (ai_active → 0), announce it in-thread as a
+  // NORMAL assistant message (no referral banner — the ticket was never
+  // "referred": the operator owned it from the first message), and ping
+  // the operator exactly like any other new message in one of their chats
+  // (unread badge + push). The customer keeps their counterpart — no group
+  // conversion, no re-routing.
   //
   // Only fallback: if the assigned operator account no longer exists
   // (deleted mid-conversation), fair routing picks a replacement.
@@ -557,25 +580,18 @@ export function createTicketAiService(deps) {
     }
 
     if (operator) {
-      // In-thread system message: reuses the existing referral renderer
-      // (`[[system:referred:<name>]]`) so both sides see the handoff in
-      // context with zero new client code.
+      // In-thread handoff note: a NORMAL assistant message (not the
+      // [[system:referred]] banner). The operator owned the ticket from the
+      // first message — there is no "referral" here, so announcing one
+      // confused customers. A regular message also keeps the unread badge
+      // and push semantics of any other chat message, which is exactly the
+      // notification contract the operator relies on.
       const referralName = operator.nickname || operator.username;
+      const handoffNote =
+        `پاسخ‌گویی این گفت‌وگو اکنون بر عهدهٔ همکار ما «${referralName}» است؛ به‌زودی پاسخ شما را دریافت می‌کنید.\n—\n` +
+        `Your conversation is now with our colleague "${referralName}" — they will reply to you shortly.`;
       const messageId = await awaitMaybe(
-        createMessage(chatId, aiUser.id, `[[system:referred:${referralName}]]`, null, null, null, {
-          allowPlaintextSystemMessage: true,
-        }),
-      );
-      await awaitMaybe(
-        emitChatEvent(chatId, {
-          type: "chat_message",
-          chatId,
-          messageId,
-          username: aiUser.username,
-          userId: aiUser.id,
-          body: `[[system:referred:${referralName}]]`,
-          chatChannel: "support",
-        }),
+        postAiMessage(chatId, aiUser, handoffNote),
       );
       // The operator is notified exactly like before: unread message in
       // their chat page + chat-list ping + push.
@@ -859,70 +875,79 @@ export function createTicketAiService(deps) {
         return { handled: true, escalated: handoff.escalated, reason: "unconfigured" };
       }
 
-      // CRAG-lite retrieval gate.
-      let retrieval;
+      // From here on the customer waits on the assistant: signal typing for
+      // the whole retrieval + LLM round-trip, and always signal stop when
+      // the attempt ends (answer posted, hand-off announced, or failure) so
+      // the indicator never sticks.
+      emitAiTyping(chatId, aiUser, true);
       try {
-        retrieval = await retrieve(question, cfg);
-      } catch (e) {
-        err("retrieval failed — handing off", e?.message || e);
-        retrieval = { hits: [], emptyKnowledgeBase: false, bestScore: 0, error: true };
-      }
-
-      let reply = null;
-      let usedModel = false;
-      if (!retrieval.error && retrieval.hits && retrieval.hits.length) {
+        // CRAG-lite retrieval gate.
+        let retrieval;
         try {
-          const history = await buildHistory(chatId, aiUser.id);
-          const context = retrieval.hits
-            .map((h, i) => `[[${i + 1}]] ${h.text}`)
-            .join("\n\n");
-          reply = await chatCompletion(
-            [
-              {
-                role: "system",
-                content: `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${context}`,
-              },
-              ...history,
-              { role: "user", content: question },
-            ],
-            cfg,
-          );
-          usedModel = true;
+          retrieval = await retrieve(question, cfg);
         } catch (e) {
-          err("LLM call failed — handing off", e?.message || e);
+          err("retrieval failed — handing off", e?.message || e);
+          retrieval = { hits: [], emptyKnowledgeBase: false, bestScore: 0, error: true };
         }
-      }
 
-      const escalatedReply = usedModel && reply && reply.startsWith(ESCALATE_MARKER);
-      if (escalatedReply) {
-        reply = reply.replace(ESCALATE_MARKER, "").trim();
-      }
+        let reply = null;
+        let usedModel = false;
+        if (!retrieval.error && retrieval.hits && retrieval.hits.length) {
+          try {
+            const history = await buildHistory(chatId, aiUser.id);
+            const context = retrieval.hits
+              .map((h, i) => `[[${i + 1}]] ${h.text}`)
+              .join("\n\n");
+            reply = await chatCompletion(
+              [
+                {
+                  role: "system",
+                  content: `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${context}`,
+                },
+                ...history,
+                { role: "user", content: question },
+              ],
+              cfg,
+            );
+            usedModel = true;
+          } catch (e) {
+            err("LLM call failed — handing off", e?.message || e);
+          }
+        }
 
-      const shouldEscalate =
-        retrieval.error ||
-        !usedModel ||
-        !retrieval.hits ||
-        !retrieval.hits.length ||
-        escalatedReply;
+        const escalatedReply = usedModel && reply && reply.startsWith(ESCALATE_MARKER);
+        if (escalatedReply) {
+          reply = reply.replace(ESCALATE_MARKER, "").trim();
+        }
 
-      if (usedModel && reply && !shouldEscalate) {
-        await postAiMessage(chatId, aiUser, reply);
-        await awaitMaybe(incrementTicketAiReplies(chatId));
-        return { handled: true, escalated: false, reason: "answered" };
-      }
+        const shouldEscalate =
+          retrieval.error ||
+          !usedModel ||
+          !retrieval.hits ||
+          !retrieval.hits.length ||
+          escalatedReply;
 
-      if (usedModel && escalatedReply && reply) {
-        await postAiMessage(chatId, aiUser, reply);
+        if (usedModel && reply && !shouldEscalate) {
+          await postAiMessage(chatId, aiUser, reply);
+          await awaitMaybe(incrementTicketAiReplies(chatId));
+          return { handled: true, escalated: false, reason: "answered" };
+        }
+
+        if (usedModel && escalatedReply && reply) {
+          await postAiMessage(chatId, aiUser, reply);
+        }
+        const handoff = await escalateToOperator(chatId, {
+          source: escalatedReply ? "model" : "no_answer",
+        });
+        return {
+          handled: true,
+          escalated: handoff.escalated,
+          operatorAvailable: handoff.operator ? true : false,
+          reason: escalatedReply ? "model_escalated" : "no_answer",
+        };
+      } finally {
+        emitAiTyping(chatId, aiUser, false);
       }
-      const handoff = await escalateToOperator(chatId, {
-        source: escalatedReply ? "model" : "no_answer",
-      });
-      return {
-        handled: true,
-        escalated: handoff.escalated,
-        operatorAvailable: handoff.operator ? true : false,
-        reason: escalatedReply ? "model_escalated" : "no_answer",
-      };
     } catch (e) {
       err("onCustomerMessage failed", e?.message || e);
       return { handled: false, reason: "error", error: e?.message || String(e) };

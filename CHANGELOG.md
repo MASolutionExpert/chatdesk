@@ -1,3 +1,21 @@
+## 1.9.1-dev.3
+
+### Fixed
+
+- 🚫 **No more "referred" banner on the customer's first message.** The AI→operator hand-off no longer reuses the `[[system:referred]]` referral renderer — the ticket was never "referred": the operator owned it from the first message. The hand-off is now announced as a NORMAL assistant message ("Your conversation is now with our colleague «Bob» — they will reply shortly", bilingual), which keeps the unread badge + push semantics of any other chat message. This was the bug where a customer whose first message missed the knowledge base saw "تیکت به فلانی ارجاع شد" the moment they sent it.
+- ⌨️ **"AI Assistant is typing…" is back.** While the assistant composes an answer (retrieval + LLM round-trip), the standard `chat_typing` signal is broadcast for the synthetic `ai-assistant` user (start before the round-trip, stop in a `finally` so it never sticks). The DM typing filter now lets the assistant's username through — the customer (and the watching operator) see the typing indicator again.
+- ✉️ **The support entry points are department-only.** Both the "Contact support" popup and the post-signup picker no longer ask for a first message: pick a department → "Start conversation" → the backend creates the chat, fairly-routes the operator, and the conversation opens with the assistant's token-free welcome message. `POST /api/support/request` now treats `message` as optional (with a message the behavior is unchanged: the customer's text still becomes the first chat message and the assistant answers it; without one a fresh/reopened ticket starts the AI session directly).
+- Tests: department-only request route test (no message → ticket created, no customer message, AI session hook fired, operator still assigned), service hand-off tests assert the normal-message handoff note + typing bracketing, SupportPickerPage i18n tests updated for the textarea-free picker — server 189 files / 1812 tests green on Postgres 16.2; client 1140 passed (only the 5 pre-existing browser-badge flakes); worker 7 files / 38 green; lint clean; vite production build clean.
+
+**خلاصهٔ فارسی:**
+
+### رفع اشکال
+
+- 🚫 **دیگر هیچ بنر «ارجاع شد» روی اولین پیام مشتری نمی‌آید.** تحویلِ هوش‌به‌اپراتور دیگر از رندرکنندهٔ ارجاع (`[[system:referred]]`) استفاده نمی‌کند — تیکت اصلاً «ارجاع» نشده بود: اپراتور از همان اولین پیام مالکش بود. اکنون تحویل با یک «پیام عادیِ» دستیار اعلام می‌شود («پاسخ‌گویی این گفت‌وگو اکنون بر عهدهٔ همکار ما «فلانی» است…»، دوزبانه) که نشانهٔ خوانده‌نشده + پوش هم مثل هر پیام دیگر حفظ می‌شود. این همان باگی بود که مشتریِ با پیامِ بدون‌پاسخ در پایگاه دانش، همان لحظهٔ ارسال «تیکت به فلانی ارجاع شد» را می‌دید.
+- ⌨️ **«دستیار هوشمند در حال تایپ است…» برگشت.** وقتی دستیار در حال نوشتن پاسخ است (بازیابی + رفت‌وبرگشت LLM)، سیگنال استاندارد `chat_typing` برای کاربر ترکیبی `ai-assistant` فرستاده می‌شود (شروع قبل از فراخوانی، توقف در `finally` تا هرگز گیر نکند). فیلتر تایپینگِ گفت‌وگوی دو-نفره حالا نام دستیار را می‌پذیرد — مشتری (و اپراتورِ ناظر) دوباره نشانگر تایپ را می‌بینند.
+- ✉️ **ورودی‌های پشتیبانی فقط‌دپارتمان شدند.** هم پاپ‌آپ «تماس با پشتیبانی» و هم انتخاب‌گرِ بعد از ثبت‌نام دیگر پیام اول نمی‌خواهند: بخش را انتخاب کنید → «شروع گفتگو» → بک‌اند چت را می‌سازد، اپراتور را عادلانه تخصیص می‌دهد و گفت‌وگو با پیام خوشامدِ بدون‌توکن دستیار باز می‌شود. `POST /api/support/request` اکنون `message` را اختیاری می‌گیرد (با پیام، رفتار مثل قبل است؛ بدون پیام، تیکتِ تازه/بازگشایی‌شده مستقیماً نشست هوش مصنوعی را شروع می‌کند).
+- تست‌ها: تست مسیرِ درخواستِ فقط‌دپارتمان (بدون پیام → تیکت ساخته می‌شود، پیام مشتری ثبت نمی‌شود، هوک نشست هوش مصنوعی فعال می‌شود، اپراتور همچنان تخصیص می‌یابد)، تست‌های تحویلِ سرویس نامهٔ تحویلِ پیام-عادی و براکتِ تایپینگ را تأیید می‌کنند، تست‌های i18n انتخاب‌گر برای انتخاب‌گرِ بدون textarea به‌روز شد — سرور ۱۸۹ فایل / ۱۸۱۲ تست سبز روی Postgres 16.2؛ کلاینت ۱۱۴۰ سبز (فقط ۵ فلِیک مرورگریِ از قبل موجود)؛ ورکر ۷ فایل / ۳۸ سبز؛ لینت پاک؛ بیلد پروداکشن vite پاک.
+
 # Changelog
 
 All notable changes to ChatDesk are documented in this file.

@@ -374,8 +374,15 @@ describe("ticket AI service — the RAG pipeline", () => {
     // No re-routing happened: the pre-assigned operator receives the thread.
     expect(calls.operatorAssigned).toBeNull();
     expect(calls.aiState?.active).toBe(false);
-    // the handoff system message reuses the referral renderer
-    expect(calls.messages.some((m) => m.system && m.body.startsWith("[[system:referred:"))).toBe(true);
+    // the handoff note is a NORMAL assistant message naming the operator
+    // (no referral banner — the operator owned the ticket from the start)
+    expect(calls.messages.some((m) => !m.system && m.body.includes("Bob"))).toBe(true);
+    // typing signals bracket the answer attempt: start before the LLM
+    // round-trip, stop after the hand-off (finally), never left sticking
+    const typingEvents = calls.events.filter((e) => e.type === "chat_typing");
+    expect(typingEvents).toHaveLength(2);
+    expect(typingEvents[0].isTyping).toBe(true);
+    expect(typingEvents[1].isTyping).toBe(false);
     // the operator is pinged exactly like any new message (unread + push)
     expect(calls.events.some((e) => e.type === "ticket_updated" && e.referred)).toBe(true);
     expect(calls.pushed).toContain("bob");
@@ -390,7 +397,7 @@ describe("ticket AI service — the RAG pipeline", () => {
     });
     expect(result.escalated).toBe(true);
     expect(calls.aiState?.active).toBe(false);
-    expect(calls.messages.some((m) => m.system && m.body.startsWith("[[system:referred:"))).toBe(true);
+    expect(calls.messages.some((m) => !m.system && m.body.includes("Bob"))).toBe(true);
   });
 
   test("hands off when the embedding endpoint fails (fail-open to a human)", async () => {
@@ -536,8 +543,8 @@ describe("ticket AI service — session lifecycle + hand-off", () => {
     expect(calls.aiState?.active).toBe(false);
     expect(calls.converted).toBeNull();
     expect(calls.membersAdded).toHaveLength(0);
-    // In-thread referral notice + ticket_updated broadcast + operator push.
-    expect(calls.messages.some((m) => m.system && m.body.startsWith("[[system:referred:"))).toBe(true);
+    // In-thread handoff note (normal message) + ticket_updated broadcast + operator push.
+    expect(calls.messages.some((m) => !m.system && m.body.includes("Bob"))).toBe(true);
     expect(calls.events.some((e) => e.type === "ticket_updated" && e.referred)).toBe(true);
     expect(calls.pushed).toContain("bob");
     // the audit trail records the hand-off

@@ -139,9 +139,11 @@ function registerDepartmentRoutes(app, deps) {
       }
 
       const text = String(message || "").trim();
-      if (!text) {
-        return res.status(400).json({ error: "Message is required." });
-      }
+      // The first message is OPTIONAL (AI-first workflow): the customer picks
+      // a department, the backend creates the chat, and the conversation
+      // starts from the assistant's welcome message — the customer then
+      // writes directly in the ticket window. When a message IS supplied it
+      // still becomes the customer's first chat message, as before.
       if (text.length > 4000) {
         return res.status(400).json({ error: "Message is too long." });
       }
@@ -234,22 +236,23 @@ function registerDepartmentRoutes(app, deps) {
       }
       ticket = await awaitMaybe(getTicketByChatId(chatId));
 
-      const messageId = await awaitMaybe(
-        createMessage(chatId, customer.id, text)
-      );
+      let messageId = null;
+      if (text) {
+        messageId = await awaitMaybe(createMessage(chatId, customer.id, text));
 
-      // Realtime fan-out: message event for chat members + list change ping.
-      await awaitMaybe(
-        emitChatEvent(chatId, {
-          type: "chat_message",
-          chatId,
-          messageId,
-          username: customer.username,
-          userId: customer.id,
-          body: text,
-          chatChannel: "support",
-        })
-      );
+        // Realtime fan-out: message event for chat members + list change ping.
+        await awaitMaybe(
+          emitChatEvent(chatId, {
+            type: "chat_message",
+            chatId,
+            messageId,
+            username: customer.username,
+            userId: customer.id,
+            body: text,
+            chatChannel: "support",
+          })
+        );
+      }
       await awaitMaybe(
         emitSseEvent(operator.username, {
           type: "chat_list_changed",
@@ -265,13 +268,15 @@ function registerDepartmentRoutes(app, deps) {
 
       // Ticket AI layer: on a new (or reopened) ticket the assistant greets
       // with the token-free welcome message and answers the first question
-      // from the knowledge base; the assigned operator watches in-thread and
-      // takes over by simply replying (or when the assistant hands off).
-      // Fire-and-forget — the ticket already exists and the customer's
-      // message is already broadcast.
+      // (when the customer sent one) from the knowledge base; the assigned
+      // operator watches in-thread and takes over by simply replying (or
+      // when the assistant hands off). With no first message the session
+      // still starts so the welcome message is waiting when the customer
+      // opens the chat. Fire-and-forget — the ticket already exists.
       if (
         aiWanted &&
-        typeof ticketAiService.onCustomerMessage === "function"
+        typeof ticketAiService?.onCustomerMessage === "function" &&
+        text
       ) {
         void ticketAiService
           .onCustomerMessage({
@@ -281,8 +286,15 @@ function registerDepartmentRoutes(app, deps) {
             startSession: aiStartSession,
           })
           .catch(() => {});
+      } else if (
+        aiWanted &&
+        !text &&
+        aiStartSession &&
+        typeof ticketAiService?.startAiSession === "function"
+      ) {
+        void ticketAiService.startAiSession({ chatId }).catch(() => {});
       }
-      if (typeof sendPushNotificationToUsers === "function") {
+      if (text && typeof sendPushNotificationToUsers === "function") {
         void (async () => {
           try {
             await awaitMaybe(

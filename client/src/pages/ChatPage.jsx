@@ -2599,6 +2599,12 @@ export default function ChatPage({ user, setUser, isDark, setIsDark, toggleTheme
       .filter((entry) => {
         if (isActiveGroupChat || isActiveChannelChat) return true;
         const peerUsername = String(activeHeaderPeer?.username || "").toLowerCase();
+        // Ticket AI layer: the assistant (synthetic `ai-assistant` user, NOT
+        // a chat member) signals typing while it composes an answer in a
+        // support ticket. The DM peer filter would normally drop it — allow
+        // the assistant's username through so customers see "AI Assistant is
+        // typing…" while the RAG answer is being drafted.
+        if (entry.username === "ai-assistant") return true;
         return peerUsername && entry.username === peerUsername;
       })
       .map((entry) => {

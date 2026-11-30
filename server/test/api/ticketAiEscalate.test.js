@@ -381,6 +381,102 @@ describe("POST /api/support/request with the AI layer enabled", () => {
     );
   });
 
+  test("a department-only request (no first message) creates the ticket and starts the AI session", async () => {
+    const operatorId = "22222222-2222-4222-b222-222222222222";
+    const onCustomerMessage = vi.fn().mockResolvedValue({ handled: true });
+    const startAiSession = vi.fn().mockResolvedValue({ started: true });
+    const deptId = 7;
+
+    const sessionStore = makeSessionStore();
+    const userStore = makeUserStore([
+      {
+        id: customerId,
+        username: "alice",
+        password_hash: bcrypt.hashSync("secret123", 4),
+        nickname: "Alice",
+        avatar_url: null,
+        color: "#10b981",
+        status: "online",
+        role: "user",
+        banned: false,
+        department_id: null,
+      },
+      {
+        id: operatorId,
+        username: "bob",
+        password_hash: bcrypt.hashSync("secret123", 4),
+        nickname: "Bob",
+        avatar_url: null,
+        color: "#10b981",
+        status: "online",
+        role: "operator",
+        banned: false,
+        department_id: deptId,
+      },
+    ]);
+    sessionStore.createSession(customerId, "alice-session");
+
+    const calls = { createTicketRow: [], createMessage: [] };
+    const { app } = makeApp({
+      sessionStore,
+      userStore,
+      deps: {
+        listDepartments: () => [
+          { id: deptId, name: "Support", color: "#10b981", active: true },
+        ],
+        getDepartmentById: () => ({ id: deptId, name: "Support", active: true }),
+        pickOperatorForDepartment: () => ({
+          id: operatorId,
+          username: "bob",
+          nickname: "Bob",
+        }),
+        findDmChat: () => null,
+        createChat: () => chatId,
+        addChatMember: () => 1,
+        markChatDepartment: () => 1,
+        unhideChat: () => 1,
+        getChatDepartmentId: () => null,
+        setTicketDepartmentByChatId: () => 1,
+        createTicketRow: (payload) => {
+          calls.createTicketRow.push(payload);
+          return "ticket-1";
+        },
+        getTicketByChatId: () => null,
+        createMessage: (...args) => {
+          calls.createMessage.push(args);
+          return "message-1";
+        },
+        emitChatEvent: vi.fn(),
+        emitSseEvent: vi.fn(),
+        sendPushNotificationToUsers: async () => {},
+        ticketAiService: {
+          shouldHandleNewTickets: async () => true,
+          onCustomerMessage,
+          startAiSession,
+        },
+      },
+    });
+
+    // No `message` field at all — the department-only picker flow.
+    const res = await request(app)
+      .post("/api/support/request")
+      .set("Cookie", "sid=alice-session")
+      .send({ departmentId: deptId, creator: "alice" });
+
+    expect(res.status).toBe(201);
+    expect(res.body.aiHandled).toBe(true);
+    expect(res.body.startSession).toBe(true);
+    // No customer message was posted — the conversation starts empty and the
+    // welcome message is what the customer finds in the window.
+    expect(calls.createMessage).toHaveLength(0);
+    // The AI session hook fired (welcome message, ai_active → 1).
+    await new Promise((r) => setTimeout(r, 10));
+    expect(startAiSession).toHaveBeenCalledWith({ chatId });
+    expect(onCustomerMessage).not.toHaveBeenCalled();
+    // The operator is still assigned exactly like before.
+    expect(calls.createTicketRow[0].operatorId).toBe(operatorId);
+  });
+
   test("falls back to the fair operator routing when AI is disabled", async () => {
     const operatorId = "22222222-2222-4222-b222-222222222222";
     const sessionStore = makeSessionStore();

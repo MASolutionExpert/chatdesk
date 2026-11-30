@@ -1,7 +1,6 @@
 import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import { Close, LoaderCircle, LifeBuoy } from "../../icons/lucide.js";
-import { hasPersian } from "../../utils/fontUtils.js";
 import { useFocusTrap } from "../../hooks/useFocusTrap.js";
 import { listDepartments, createSupportRequest } from "../../api/chatApi.js";
 import { useI18n } from "../../i18n/index.js";
@@ -9,10 +8,12 @@ import { useI18n } from "../../i18n/index.js";
 /**
  * SupportRequestModal — the helpdesk entry point.
  *
- * The customer picks a support department, writes their first message, and
- * the server fairly-routes the conversation to the operator with the fewest
- * open conversations in that department. The created chat is a regular DM,
- * so it shows up in the normal chat list.
+ * The customer picks a support department and the server fairly-routes the
+ * conversation to the operator with the fewest open conversations in that
+ * department. No first-message field: the backend creates the ticket and the
+ * conversation opens with the assistant's welcome message (AI-first flow) —
+ * the customer then writes directly in the ticket window. The created chat
+ * is a regular DM, so it shows up in the normal chat list.
  */
 export default function SupportRequestModal({
   open,
@@ -27,10 +28,8 @@ export default function SupportRequestModal({
   const [departments, setDepartments] = useState([]);
   const [departmentsLoading, setDepartmentsLoading] = useState(true);
   const [selectedDept, setSelectedDept] = useState(null);
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const messageHasPersian = hasPersian(message || "");
 
   useEffect(() => {
     if (!open) return;
@@ -38,7 +37,6 @@ export default function SupportRequestModal({
     setDepartmentsLoading(true);
     setError("");
     setSelectedDept(null);
-    setMessage("");
     listDepartments()
       .then((res) => res.json())
       .then((data) => {
@@ -59,13 +57,12 @@ export default function SupportRequestModal({
   if (typeof document === "undefined") return null;
 
   async function submit() {
-    if (!selectedDept || !message.trim() || submitting) return;
+    if (!selectedDept || submitting) return;
     setSubmitting(true);
     setError("");
     try {
       const res = await createSupportRequest({
         departmentId: selectedDept.id,
-        message: message.trim(),
         creator: username,
       });
       const data = await res.json().catch(() => ({}));
@@ -161,27 +158,6 @@ export default function SupportRequestModal({
           )}
         </div>
 
-        <div className="mt-4">
-          <label className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-            {t("modals.support.messageLabel")}
-          </label>
-          <textarea
-            value={message}
-            onChange={(event) => {
-              setMessage(event.target.value);
-              setError("");
-            }}
-            placeholder={t("modals.support.messagePlaceholder")}
-            rows={3}
-            lang={messageHasPersian ? "fa" : "en"}
-            dir={messageHasPersian ? "rtl" : "ltr"}
-            className={`mt-2 w-full resize-none rounded-2xl border border-emerald-200 bg-white px-4 py-3 text-sm text-slate-700 outline-hidden transition focus:border-emerald-400 focus:ring-2 focus:ring-emerald-300/60 dark:border-emerald-500/30 dark:bg-slate-900 dark:text-slate-100 ${
-              messageHasPersian ? "font-fa text-right" : "text-left"
-            }`}
-            style={{ fontSize: "16px", unicodeBidi: "plaintext" }}
-          />
-        </div>
-
         {error ? (
           <p className="mt-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-900/40 dark:text-rose-200">
             {error}
@@ -191,7 +167,7 @@ export default function SupportRequestModal({
         <button
           type="button"
           onClick={submit}
-          disabled={!selectedDept || !message.trim() || submitting}
+          disabled={!selectedDept || submitting}
           className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-emerald-500/30 transition hover:bg-emerald-400 hover:shadow-[0_0_20px_rgba(16,185,129,0.4)] disabled:cursor-not-allowed disabled:opacity-60"
         >
           {submitting ? <LoaderCircle size={16} className="animate-spin" /> : null}
