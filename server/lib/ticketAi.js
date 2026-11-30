@@ -406,11 +406,13 @@ export function createTicketAiService(deps) {
 
   // ── LLM call ─────────────────────────────────────────────────────────────
 
-  function buildSystemPrompt(cfg) {
+  function buildSystemPrompt(cfg, { hasKnowledge = true } = {}) {
     return [
       "You are the AI support assistant inside an organization's ticket system.",
-      "Answer ONLY from the SUPPORT KNOWLEDGE section below — never invent facts, never give procedural guesses.",
-      "If the knowledge does not contain what is needed to answer, OR the user explicitly asks for a human operator/support agent, OR the issue is account-specific (personal data, billing disputes, complaints, access problems), respond with exactly " +
+      hasKnowledge
+        ? "Answer ONLY from the SUPPORT KNOWLEDGE section below — never invent facts, never give procedural guesses."
+        : "No knowledge-base entry matched this question — answer from your own general support knowledge, plainly and safely; never invent account-specific facts (orders, payments, balances, credentials).",
+      "If you cannot answer, OR the user explicitly asks for a human operator/support agent, OR the issue is account-specific (personal data, billing disputes, complaints, access problems), respond with exactly " +
         ESCALATE_MARKER +
         " as the FIRST line, followed by one short polite sentence in the user's language saying a human support operator will take over.",
       "Otherwise answer directly in the same language the user wrote in (Persian users get Persian answers). Be concise and helpful.",
@@ -697,32 +699,18 @@ export function createTicketAiService(deps) {
     }
     const startedAt = Date.now();
     const retrieval = await retrieve(String(question || "").slice(0, 4000), cfg);
-    if (retrieval.emptyKnowledgeBase) {
-      return {
-        escalated: true,
-        reply: null,
-        sources: [],
-        bestScore: 0,
-        latencyMs: Date.now() - startedAt,
-        reason: "empty_knowledge_base",
-      };
-    }
-    if (!retrieval.hits.length) {
-      return {
-        escalated: true,
-        reply: null,
-        sources: [],
-        bestScore: retrieval.bestScore,
-        latencyMs: Date.now() - startedAt,
-        reason: "below_similarity_threshold",
-      };
-    }
-    const context = retrieval.hits
-      .map((h, i) => `[[${i + 1}]] (score ${h.score.toFixed(3)}) ${h.text}`)
-      .join("\n\n");
+    // Below-threshold / empty knowledge no longer escalates by itself — the
+    // question goes to the model WITHOUT the knowledge context; only the
+    // model's own [[ESCALATE]] judgment reports an escalation here.
+    const hits = Array.isArray(retrieval.hits) ? retrieval.hits : [];
+    const systemContent = hits.length
+      ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${hits
+          .map((h, i) => `[[${i + 1}]] (score ${h.score.toFixed(3)}) ${h.text}`)
+          .join("\n\n")}`
+      : buildSystemPrompt(cfg, { hasKnowledge: false });
     const reply = await chatCompletion(
       [
-        { role: "system", content: `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${context}` },
+        { role: "system", content: systemContent },
         { role: "user", content: String(question) },
       ],
       cfg,
@@ -731,15 +719,15 @@ export function createTicketAiService(deps) {
     return {
       escalated,
       reply: escalated ? reply.replace(ESCALATE_MARKER, "").trim() : reply,
-      sources: retrieval.hits.map((h) => ({
+      sources: hits.map((h) => ({
         kind: h.row.kind,
         title: h.row.title || null,
         question: h.row.question || null,
         score: Number(h.score.toFixed(4)),
       })),
-      bestScore: retrieval.bestScore,
+      bestScore: retrieval.bestScore ?? 0,
       latencyMs: Date.now() - startedAt,
-      reason: escalated ? "model_escalated" : "answered",
+      reason: escalated ? "model_escalated" : hits.length ? "answered" : "answered_general",
     };
   }
 
@@ -775,6 +763,13 @@ export function createTicketAiService(deps) {
       if (!ticket) return { started: false, reason: "not_a_ticket" };
       if (String(ticket.status || "").toLowerCase() === "closed") {
         return { started: false, reason: "ticket_closed" };
+      }
+      if (!isConfigured(cfg)) {
+        // Enabled but not configured: NEVER start a session — no welcome,
+        // no "request human support" button — otherwise the customer sees
+        // the button vanish and a hand-off note the moment they write
+        // (field-reported). The ticket stays a classic operator-handled one.
+        return { started: false, reason: "unconfigured" };
       }
       if (await isReferredGroup(chatId)) {
         // A referred (group-shaped) ticket never re-opens an AI session —
@@ -867,6 +862,13 @@ export function createTicketAiService(deps) {
       if (senderRole === AI_ROLE || senderRole === "owner" || senderRole === "operator") {
         return { handled: false, reason: "sender_not_customer" };
       }
+      // A fresh session requires a usable provider: an enabled-but-
+      // unconfigured deployment must not wave the AI button around and then
+      // hand off on the customer's very first message. Without a provider
+      // the ticket simply stays a classic operator-handled one.
+      if (startSession && !isConfigured(cfg)) {
+        return { handled: false, reason: "unconfigured" };
+      }
       if (!state.active && !startSession) {
         return { handled: false, reason: "not_ai_active" };
       }
@@ -911,38 +913,44 @@ export function createTicketAiService(deps) {
       // the indicator never sticks.
       emitAiTyping(chatId, aiUser, true);
       try {
-        // CRAG-lite retrieval gate.
+        // CRAG-lite retrieval: below-threshold (or empty) knowledge does NOT
+        // escalate anymore — the question still goes to the model, just
+        // WITHOUT the SUPPORT KNOWLEDGE section. Only the model's own
+        // judgment ([[ESCALATE]]) or a provider failure hands the ticket
+        // off, so a configured assistant actually answers the first message
+        // (field report: the button vanished and a "referred" note appeared
+        // the moment the customer wrote).
         let retrieval;
         try {
           retrieval = await retrieve(question, cfg);
         } catch (e) {
-          err("retrieval failed — handing off", e?.message || e);
+          err("retrieval failed — answering without knowledge context", e?.message || e);
           retrieval = { hits: [], emptyKnowledgeBase: false, bestScore: 0, error: true };
         }
 
+        const hits =
+          !retrieval.error && Array.isArray(retrieval.hits) ? retrieval.hits : [];
+
         let reply = null;
         let usedModel = false;
-        if (!retrieval.error && retrieval.hits && retrieval.hits.length) {
-          try {
-            const history = await buildHistory(chatId, aiUser.id);
-            const context = retrieval.hits
-              .map((h, i) => `[[${i + 1}]] ${h.text}`)
-              .join("\n\n");
-            reply = await chatCompletion(
-              [
-                {
-                  role: "system",
-                  content: `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${context}`,
-                },
-                ...history,
-                { role: "user", content: question },
-              ],
-              cfg,
-            );
-            usedModel = true;
-          } catch (e) {
-            err("LLM call failed — handing off", e?.message || e);
-          }
+        try {
+          const history = await buildHistory(chatId, aiUser.id);
+          const systemContent = hits.length
+            ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${hits
+                .map((h, i) => `[[${i + 1}]] ${h.text}`)
+                .join("\n\n")}`
+            : buildSystemPrompt(cfg, { hasKnowledge: false });
+          reply = await chatCompletion(
+            [
+              { role: "system", content: systemContent },
+              ...history,
+              { role: "user", content: question },
+            ],
+            cfg,
+          );
+          usedModel = true;
+        } catch (e) {
+          err("LLM call failed — handing off", e?.message || e);
         }
 
         const escalatedReply = usedModel && reply && reply.startsWith(ESCALATE_MARKER);
@@ -950,17 +958,14 @@ export function createTicketAiService(deps) {
           reply = reply.replace(ESCALATE_MARKER, "").trim();
         }
 
-        const shouldEscalate =
-          retrieval.error ||
-          !usedModel ||
-          !retrieval.hits ||
-          !retrieval.hits.length ||
-          escalatedReply;
-
-        if (usedModel && reply && !shouldEscalate) {
+        if (usedModel && reply && !escalatedReply) {
           await postAiMessage(chatId, aiUser, reply);
           await awaitMaybe(incrementTicketAiReplies(chatId));
-          return { handled: true, escalated: false, reason: "answered" };
+          return {
+            handled: true,
+            escalated: false,
+            reason: hits.length ? "answered" : "answered_general",
+          };
         }
 
         if (usedModel && escalatedReply && reply) {
@@ -1201,8 +1206,11 @@ export function createTicketAiService(deps) {
   // ── Feature gate used by the support-request route ───────────────────────
 
   async function shouldHandleNewTickets() {
+    // Only a USABLE provider (enabled AND fully configured) may claim new
+    // tickets — an enabled-but-unconfigured assistant would greet the
+    // customer and then hand off on their first message.
     const cfg = await loadConfig();
-    return Boolean(cfg.enabled);
+    return Boolean(cfg.enabled && isConfigured(cfg));
   }
 
   async function knowledgeStats() {

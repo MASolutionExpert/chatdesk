@@ -359,8 +359,17 @@ describe("ticket AI service — the RAG pipeline", () => {
     expect(second.escalated).toBe(true);
   });
 
-  test("hands off to the ASSIGNED operator when nothing in the KB is similar enough", async () => {
-    const { svc, calls } = await configuredService();
+  test("below-threshold question still goes to the model WITHOUT knowledge context (assistant answers)", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          return system.includes("SUPPORT KNOWLEDGE")
+            ? "UNEXPECTED: knowledge context leaked"
+            : "Answered from general knowledge.";
+        },
+      },
+    });
     await svc.ingestQaPair({
       question: "How do I get a refund?",
       answer: "Go to Settings → Billing → Refund.",
@@ -368,39 +377,74 @@ describe("ticket AI service — the RAG pipeline", () => {
     const result = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
-      text: "My account is locked and I need help with login", // 'login' vector mismatch vs refund=1 → low score
+      text: "My account is locked and I need help with login", // 'login' vector mismatch vs refund=1 → below threshold
     });
-    expect(result.escalated).toBe(true);
-    // No re-routing happened: the pre-assigned operator receives the thread.
-    expect(calls.operatorAssigned).toBeNull();
-    expect(calls.aiState?.active).toBe(false);
-    // the handoff note is a NORMAL assistant message naming the operator
-    // (no referral banner — the operator owned the ticket from the start)
-    expect(calls.messages.some((m) => !m.system && m.body.includes("Bob"))).toBe(true);
+    // Field report fixed: no knowledge hit does NOT escalate — the model is
+    // consulted without the knowledge section and its answer is posted.
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("answered_general");
+    // the session STAYS active — the assistant handled it (no state flip happened)
+    expect(calls.aiState).toBeNull();
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toContain("general knowledge");
+    // still counts against the per-session quota
+    expect(calls.replyCounted).toBe(1);
     // typing signals bracket the answer attempt: start before the LLM
-    // round-trip, stop after the hand-off (finally), never left sticking
+    // round-trip, stop after the answer, never left sticking
     const typingEvents = calls.events.filter((e) => e.type === "chat_typing");
     expect(typingEvents).toHaveLength(2);
     expect(typingEvents[0].isTyping).toBe(true);
     expect(typingEvents[1].isTyping).toBe(false);
-    // the operator is pinged exactly like any new message (unread + push)
-    expect(calls.events.some((e) => e.type === "ticket_updated" && e.referred)).toBe(true);
-    expect(calls.pushed).toContain("bob");
   });
 
-  test("hands off on an empty knowledge base", async () => {
+  test("an empty knowledge base no longer escalates — the model answers from its own knowledge", async () => {
     const { svc, calls } = await configuredService();
     const result = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
       text: "anything",
     });
-    expect(result.escalated).toBe(true);
-    expect(calls.aiState?.active).toBe(false);
-    expect(calls.messages.some((m) => !m.system && m.body.includes("Bob"))).toBe(true);
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("answered_general");
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    expect(calls.messages.filter((m) => m.userId === "ai-user" && !m.system)).toHaveLength(1);
   });
 
-  test("hands off when the embedding endpoint fails (fail-open to a human)", async () => {
+  test("an embedding-endpoint failure no longer blocks the answer (model answers without context)", async () => {
+    const fetchImpl = vi.fn(async (url, options = {}) => {
+      if (String(url).endsWith("/embeddings")) throw new Error("network down");
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: "Answered from general knowledge." } }],
+        }),
+      };
+    });
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test-1234",
+      chatModel: "test-chat",
+      embeddingModel: "test-embed",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("answered_general");
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    expect(calls.operatorAssigned).toBeNull();
+  });
+
+  test("a failing chat completion still hands the ticket to the assigned operator", async () => {
     const failing = vi.fn(async () => {
       throw new Error("network down");
     });
@@ -422,6 +466,7 @@ describe("ticket AI service — the RAG pipeline", () => {
     expect(result.escalated).toBe(true);
     expect(calls.aiState?.active).toBe(false);
     expect(calls.operatorAssigned).toBeNull();
+    expect(calls.messages.some((m) => !m.system && m.body.includes("Bob"))).toBe(true);
   });
 
   test("the model's [[ESCALATE]] marker hands the ticket to the assigned operator", async () => {
@@ -539,7 +584,13 @@ describe("ticket AI service — session lifecycle + hand-off", () => {
     // A referred ticket is a support GROUP — the assistant is not a member.
     deps.findChatById = async () => ({ id: "chat-1", type: "group", channel: "support" });
     const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
-    await svc.saveConfig({ enabled: true });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test-1234",
+      chatModel: "test-chat",
+      embeddingModel: "test-embed",
+    });
     const result = await svc.startAiSession({ chatId: "chat-1" });
     expect(result.started).toBe(false);
     expect(result.reason).toBe("referred_group");
@@ -553,7 +604,13 @@ describe("ticket AI service — session lifecycle + hand-off", () => {
     const { deps } = makeDeps();
     deps.findChatById = async () => ({ id: "chat-1", type: "dm", channel: "support" });
     const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
-    await svc.saveConfig({ enabled: true });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test-1234",
+      chatModel: "test-chat",
+      embeddingModel: "test-embed",
+    });
     const result = await svc.startAiSession({ chatId: "chat-1" });
     expect(result.started).toBe(true);
   });
@@ -631,11 +688,13 @@ describe("ticket AI service — session lifecycle + hand-off", () => {
     expect(calls.messages).toHaveLength(0);
   });
 
-  test("dryRun reports empty KB / below-threshold / answered without posting", async () => {
+  test("dryRun: empty KB answers from general knowledge; KB hit answers grounded", async () => {
     const { svc } = await configuredService();
     const empty = await svc.dryRun("anything at all");
-    expect(empty.reason).toBe("empty_knowledge_base");
-    expect(empty.escalated).toBe(true);
+    expect(empty.escalated).toBe(false);
+    expect(empty.reason).toBe("answered_general");
+    expect(empty.sources).toHaveLength(0);
+    expect(empty.reply).toContain("knowledge base");
 
     await svc.ingestQaPair({
       question: "How do I get a refund?",
@@ -643,7 +702,41 @@ describe("ticket AI service — session lifecycle + hand-off", () => {
     });
     const hit = await svc.dryRun("How do I get a refund?");
     expect(hit.escalated).toBe(false);
+    expect(hit.reason).toBe("answered");
     expect(hit.reply).toContain("knowledge base");
     expect(hit.sources[0].question).toContain("refund");
+  });
+
+  test("startAiSession refuses an enabled-but-unconfigured provider (no welcome, no button)", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ enabled: true }); // no provider credentials
+    const result = await svc.startAiSession({ chatId: "chat-1" });
+    expect(result.started).toBe(false);
+    expect(result.reason).toBe("unconfigured");
+    // no session flip, no welcome message
+    expect(calls.aiState).toBeNull();
+    expect(calls.messages).toHaveLength(0);
+    // and the request-route gate agrees
+    expect(await svc.shouldHandleNewTickets()).toBe(false);
+  });
+
+  test("startSession on a customer message without a provider leaves the ticket to the operator", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ enabled: true }); // no provider credentials
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "hello",
+      startSession: true,
+    });
+    expect(result.handled).toBe(false);
+    expect(result.reason).toBe("unconfigured");
+    // no session, no welcome, no hand-off noise
+    expect(calls.aiState).toBeNull();
+    expect(calls.messages).toHaveLength(0);
   });
 });

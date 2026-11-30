@@ -1,3 +1,29 @@
+## 1.9.1-dev.5
+
+### Fixed
+
+- 🤖 **The assistant now actually ANSWERS the first message — the instant "referred" hand-off on message one is gone.** Field report: the customer opened a ticket, the welcome appeared, the "Request human support" button was there — and the moment they sent their first message the button vanished and a «…ارجاع شد» note appeared. Root cause: the pipeline escalated whenever retrieval produced no knowledge hit (empty knowledge base or below the similarity threshold) WITHOUT ever consulting the model. Now the question always reaches the model: knowledge hits are attached as context when they exist; without them the model answers from its own general knowledge (with a no-account-specific-facts guard in the system prompt) and hands off ONLY when it decides it can't help (`[[ESCALATE]]`) or the provider fails. The stop conditions are now exactly as agreed: the customer presses the button, the model doesn't know, or an operator replies.
+- 🚪 **An enabled-but-unconfigured provider no longer starts AI sessions.** Previously the session (welcome + AI button) started whenever the toggle was on — even with no API key/endpoint set — guaranteeing the whiplash above. Now `shouldHandleNewTickets`/`startAiSession`/the `startSession` path all require a usable provider (base URL + API key + both models): while incomplete, tickets are plain operator tickets (no welcome, no button).
+- 🧪 The admin pipeline test box follows: empty/below-threshold knowledge reports `answered_general` (model answered from its own knowledge) instead of a fake escalation; escalation is reported only when the model itself says so.
+
+### Changed
+
+- 📖 The «دستیار هوشمند» admin tab copy was updated (EN + FA): the provider-incomplete warning, the similarity-threshold hint (below-threshold hits are now left out of the context instead of escalating), the knowledge-base subtitle, and the test-reason explanations.
+- Tests: rewritten pipeline tests (below-threshold → model consulted WITHOUT knowledge context and the session stays active; empty KB → answered; embeddings failing → answered without context; chat failing → hand-off; [[ESCALATE]] → hand-off), new tests pin that an enabled-but-unconfigured provider starts no session and posts no welcome, and the dryRun suite matches — server 189 files / 1821 tests green on Postgres 16.2; client 1140 passed (only the 5 pre-existing browser-badge flakes); worker 7 files / 38 green; client lint clean (2 pre-existing warnings); vite production build clean.
+
+**خلاصهٔ فارسی:**
+
+### رفع اشکال
+
+- 🤖 **دستیار حالا واقعاً به اولین پیام پاسخ می‌دهد — تحویلِ فوریِ «ارجاع شد» روی اولین پیام حذف شد.** گزارش میدانی: مشتری تیکت می‌سازد، خوشامد می‌آید، دکمهٔ «درخواست پشتیبانی انسانی» هست — ولی همین که اولین پیام را می‌فرستد، دکمه می‌پرد و نامهٔ «…ارجاع شد» می‌آید. ریشه: خط پردازش هر بار که بازیابی هیچ ردیف دانشی پیدا نمی‌کرد (مخزن خالی یا زیر حد شباهت) بدون آن‌که به مدل مراجعه کند تیکت را تحویل می‌داد. اکنون سؤال همیشه به مدل می‌رسد: اگر ردیف دانشی هست به‌عنوان بافت ضمیمه می‌شود؛ اگر نیست مدل از دانش عمومی خودش پاسخ می‌دهد (با محافظ «هرگز فایل‌های شخصی‌سازی‌شده نساز») و فقط وقتی خودش تشخیص دهد نمی‌تواند (`[[ESCALATE]]`) یا سرویس‌دهنده خطا بدهد تحویل می‌دهد. شرایط کنار رفتنِ دستیار حالا دقیقاً طبق توافق است: مشتری دکمه را بزند، مدل بلد نباشد، یا اپراتور پیام بدهد.
+- 🚪 **سرویس‌دهندهٔ روشن ولی پیکربندی‌نشده دیگر نشست هوش مصنوعی شروع نمی‌کند.** قبلاً با فقط روشن بودن کلید، نشست (خوشامد + دکمهٔ هوش مصنوعی) شروع می‌شد — حتی بدون کلید API و آدرس سرویس — و همین ضمانتِ افتضاح بالا بود. اکنون هر سه مسیر (گیت مسیر درخواست، `startAiSession` و مسیر `startSession`) سرویس‌دهندهٔ قابل‌استفاده می‌خواهند (آدرس پایه + کلید API + هر دو مدل): تا وقتی پیکربندی ناقص است تیکت‌ها تیکتِ معمولیِ اپراتور می‌مانند (نه خوشامد، نه دکمه).
+- 🧪 جعبهٔ آزمایش خط پردازش در پنل مدیریت هم همسو شد: دانشِ خالی/زیرحد گزارش `answered_general` می‌دهد (مدل از دانش خودش پاسخ داده) به‌جای ارجاعِ جعلی؛ ارجاع فقط وقتی گزارش می‌شود که خودِ مدل بگوید.
+
+### تغییرات
+
+- 📖 متن‌های تب «دستیار هوشمند» در پنل مدیریت به‌روز شد (انگلیسی + فارسی): هشدار پیکربندی ناقص، راهنمای حداقل شباهت (ردیف‌های زیرحد حالا فقط از بافت حذف می‌شوند نه این‌که تیکت را ارجاع بدهند)، زیرنویس مخزن دانش و توضیح نتیجهٔ آزمایش.
+- تست‌ها: تست‌های خط پردازش بازنویسی شدند (زیرحد → مدل بدون بافت دانش consulted و نشست فعال می‌ماند؛ مخزن خالی → پاسخ؛ خطای embeddings → پاسخ بدون بافت؛ خطای chat → تحویل؛ `[[ESCALATE]]` → تحویل)، تست‌های تازه پین می‌کنند که سرویس‌دهندهٔ روشن‌ولی‌پیکربندی‌نشده هیچ نشستی شروع نمی‌کند و خوشامدی پست نمی‌شود، و مجموعهٔ dryRun همسو شد — سرور ۱۸۹ فایل / ۱۸۲۱ تست سبز روی Postgres 16.2؛ کلاینت ۱۱۴۰ سبز (فقط ۵ فلِیک مرورگریِ از قبل موجود)؛ ورکر ۷ فایل / ۳۸ سبز؛ لینت کلاینت پاک (۲ هشدارِ از قبل موجود)؛ بیلد پروداکشن vite پاک.
+
 ## 1.9.1-dev.4
 
 ### Fixed
