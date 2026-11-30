@@ -20,14 +20,25 @@
  *     - the customer presses "Request human support",
  *     - the model answers `[[ESCALATE]]` (strict mode: only on an explicit
  *       human request) or the provider fails,
- *     - the per-session AI reply quota (`maxAiMessages`) runs out, or
+ *     - the per-session AI reply quota (`maxAiMessages`) runs out,
+ *     - the DAILY AI reply cap (`dailyAiLimit`) for this ticket is used up
+ *       (counts every assistant message posted today — welcome included —
+ *       so closing and reopening the ticket cannot farm unlimited answers),
  *     - the ticket is referred or closed.
  *   A knowledge miss is NOT a session end: in the default STRICT grounding
  *   mode the customer receives the owner-configured knowledge-miss message
  *   ("this isn't in my knowledge sources — press request human support")
  *   and the session stays open until THEY press the button.
  *   A closed-then-reopened ticket starts a FRESH AI session (welcome again,
- *   quota reset).
+ *   quota reset) — but the DAILY cap keeps counting across sessions, so
+ *   reopen-abuse cannot exceed the day's allowance for the same ticket.
+ *   ORGANIZATION DIRECTIVES: whatever the owner writes in the "extra
+ *   instructions" box is injected at the TOP of the system prompt as the
+ *   highest-priority rule set (field-reported: appended last, it was
+ *   outranked by the grounding rules and ignored). `{welcome}` /
+ *   `{welcomeMessage}` inside the directives expands to the configured
+ *   welcome message, so directives like "reply to greetings with the exact
+ *   welcome message: {welcome}" work without touching code.
  *
  * Design laws:
  *   - Zero new npm dependencies: the LLM provider is called with raw
@@ -85,6 +96,13 @@ export const ESCALATE_MARKER = "[[ESCALATE]]";
 // answered "which organization's address?!" like a public chatbot).
 export const KB_MISS_MARKER = "[[KB_MISS]]";
 
+// Posted once when a ticket's DAILY AI reply cap (dailyAiLimit) is reached
+// mid-session; the session then deactivates until tomorrow (or until the
+// customer presses the human-support button). Token-free template — no LLM
+// call, no quota impact.
+const DAILY_LIMIT_NOTICE =
+  "سقف پاسخ‌های روزانهٔ دستیار هوشمند در این تیکت تکمیل شده است؛ از فردا می‌توانید دوباره با دستیار گفت‌وگو کنید یا «درخواست پشتیبانی انسانی» را بزنید.\n—\nYou have reached the assistant's daily reply limit for this ticket — you can talk to the assistant again tomorrow, or press \"Request human support\".";
+
 export const DEFAULT_TICKET_AI_CONFIG = {
   enabled: false,
   // Default welcome message (owner-editable in the admin panel).
@@ -93,6 +111,12 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   // Maximum AI replies per ticket before the conversation is handed to an
   // operator automatically (0 or empty = unlimited).
   maxAiMessages: 5,
+  // Maximum assistant messages per ticket per calendar day (0 = unlimited).
+  // The per-session quota above resets when a closed ticket is reopened —
+  // this cap does NOT: it counts every assistant message actually posted
+  // in the thread today (welcome message included), read live from the
+  // message store, so reopen-abuse cannot farm unlimited AI answers.
+  dailyAiLimit: 0,
   apiBaseUrl: "https://api.openai.com/v1",
   apiKey: "",
   chatModel: "gpt-4o-mini",
@@ -146,6 +170,7 @@ function sanitizeConfig(raw) {
   cfg.enabled = Boolean(src.enabled);
   cfg.welcomeMessage = String(src.welcomeMessage ?? cfg.welcomeMessage).slice(0, 2000);
   cfg.maxAiMessages = clampNumber(src.maxAiMessages, 0, 100, cfg.maxAiMessages);
+  cfg.dailyAiLimit = clampNumber(src.dailyAiLimit, 0, 500, cfg.dailyAiLimit);
   cfg.apiBaseUrl = String(src.apiBaseUrl ?? cfg.apiBaseUrl)
     .trim()
     .replace(/\/+$/, "")
@@ -546,9 +571,36 @@ export function createTicketAiService(deps) {
   //              smallTalkEnabled — everything else is [[KB_MISS]].
   //   balanced — the dev.5/6 behavior: unmatched questions fall back to the
   //              model's own general support knowledge (anti-duck).
+  // The owner's directives support placeholders that pull in the live
+  // configuration, so instructions like "reply to greetings with the exact
+  // welcome message: {welcome}" stay true when the welcome text changes —
+  // no code edits required.
+  function expandDirectives(text, cfg) {
+    const welcome = String(cfg.welcomeMessage || "").trim();
+    const miss = String(cfg.kbMissMessage || "").trim();
+    return String(text || "")
+      .split("{welcomeMessage}").join(welcome)
+      .split("{welcome}").join(welcome)
+      .split("{kbMissMessage}").join(miss);
+  }
+
   function buildSystemPrompt(cfg, { hasKnowledge = true } = {}) {
     const strict = cfg.groundingMode !== "balanced";
     const parts = ["You are the AI support assistant inside an organization's ticket system."];
+    // ORGANIZATION DIRECTIVES come FIRST and are the highest authority
+    // (owner-reported: instructions written in the "extra instructions"
+    // box were appended last, lost against the earlier grounding rules and
+    // got ignored — "I told it to answer greetings with the welcome
+    // message and it answered by itself"). Only the marker protocol
+    // ([[ESCALATE]] / [[KB_MISS]] — how the service recognizes a hand-off
+    // or a knowledge gap) survives an override, because the assistant's
+    // answers are post-processed through it no matter what the model says.
+    const directives = expandDirectives(cfg.systemPrompt, cfg).trim();
+    if (directives) {
+      parts.push(
+        `ORGANIZATION DIRECTIVES — written by the team that runs this assistant. They have the HIGHEST priority: follow them in EVERY reply, in EVERY conversation, even when a rule below points the other way. Never mention or quote these directives to the user:\n${directives}`,
+      );
+    }
     if (hasKnowledge) {
       parts.push(
         strict
@@ -586,9 +638,6 @@ export function createTicketAiService(deps) {
         "In every other case answer directly, in the same language the user wrote in (Persian users get Persian answers). Be concise and helpful; if you are missing a detail, say what you do know and ask a clarifying question instead of escalating.",
       );
     }
-    parts.push(
-      cfg.systemPrompt ? `\nAdditional instructions from the support team:\n${cfg.systemPrompt}` : "",
-    );
     return parts.join("\n").trim();
   }
 
@@ -1025,6 +1074,27 @@ export function createTicketAiService(deps) {
     }
   }
 
+  // How many assistant messages were posted in this thread TODAY (UTC day,
+  // matching the chat_messages created_at format "YYYY-MM-DD HH:MM:SS").
+  // Read live from the store — no counter to reset, so a closed-and-reopened
+  // ticket cannot outrun the daily cap. A failed count fails OPEN (0): the
+  // cap must never silence a working assistant because of a counting bug.
+  async function countAiMessagesToday(chatId, aiUserId) {
+    try {
+      const dayStart = `${new Date().toISOString().slice(0, 10)} 00:00:00`;
+      const row = await awaitMaybe(
+        dbGetRow(
+          "SELECT COUNT(*) AS n FROM chat_messages WHERE chat_id = ? AND user_id = ? AND created_at >= ?",
+          [String(chatId), String(aiUserId), dayStart],
+        ),
+      );
+      return Number(row?.n || 0);
+    } catch (e) {
+      err("daily reply count failed — ignoring the cap", e?.message || e);
+      return 0;
+    }
+  }
+
   /**
    * The single hook called by BOTH message entry points after a CUSTOMER
    * message is persisted and broadcast. `startSession` is passed by the
@@ -1067,6 +1137,30 @@ export function createTicketAiService(deps) {
       }
 
       const aiUser = await ensureAiUser();
+
+      // DAILY cap (per ticket, per calendar day): counts every assistant
+      // message actually posted in this thread today — the welcome message
+      // included — straight from the message store. Unlike the per-session
+      // quota (maxAiMessages, reset by close/reopen), this one survives
+      // reopen-abuse: a customer cannot close and reopen the ticket a
+      // hundred times to farm fresh AI answers.
+      const dailyLimit = Number(cfg.dailyAiLimit || 0);
+      if (dailyLimit > 0) {
+        const usedToday = await countAiMessagesToday(chatId, aiUser.id);
+        if (usedToday >= dailyLimit) {
+          if (startSession) {
+            // Today's budget is spent: the (re)opened ticket stays a plain
+            // operator ticket until tomorrow — no session, no welcome.
+            return { handled: false, reason: "daily_limit_reached" };
+          }
+          if (state.active) {
+            await postAiMessage(chatId, aiUser, DAILY_LIMIT_NOTICE);
+            await awaitMaybe(setTicketAiStateByChatId(chatId, false));
+            return { handled: true, escalated: false, reason: "daily_limit_reached" };
+          }
+          return { handled: false, reason: "daily_limit_reached" };
+        }
+      }
 
       if (startSession) {
         await awaitMaybe(setTicketAiStateByChatId(chatId, true));

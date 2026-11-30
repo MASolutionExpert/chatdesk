@@ -188,6 +188,7 @@ export default function AiTab() {
           enabled: Boolean(config.enabled),
           welcomeMessage: config.welcomeMessage ?? "",
           maxAiMessages: Number(config.maxAiMessages ?? 5),
+          dailyAiLimit: Number(config.dailyAiLimit ?? 0),
           apiBaseUrl: config.apiBaseUrl ?? "",
           chatModel: config.chatModel ?? "",
           embeddingMethod: config.embeddingMethod === "provider" ? "provider" : "builtin",
@@ -524,18 +525,38 @@ export default function AiTab() {
               </p>
             </div>
             <div>
-              <label className={labelCls} htmlFor="ai-system-prompt">
-                {t("admin.ai.systemPromptLabel")}
+              <label className={labelCls} htmlFor="ai-daily-limit">
+                {t("admin.ai.dailyLimitLabel")}
               </label>
-              <textarea
-                id="ai-system-prompt"
-                className={`${inputCls} mt-1.5 min-h-20`}
-                value={config?.systemPrompt ?? ""}
-                onChange={(e) => patchConfig("systemPrompt", e.target.value)}
-                dir="auto"
-                placeholder={t("admin.ai.systemPromptPlaceholder")}
+              <input
+                id="ai-daily-limit"
+                type="number"
+                min={0}
+                max={500}
+                className={`${inputCls} mt-1.5`}
+                value={config?.dailyAiLimit ?? 0}
+                onChange={(e) => patchConfig("dailyAiLimit", e.target.value)}
               />
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {t("admin.ai.dailyLimitHint")}
+              </p>
             </div>
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="ai-system-prompt">
+              {t("admin.ai.systemPromptLabel")}
+            </label>
+            <textarea
+              id="ai-system-prompt"
+              className={`${inputCls} mt-1.5 min-h-20`}
+              value={config?.systemPrompt ?? ""}
+              onChange={(e) => patchConfig("systemPrompt", e.target.value)}
+              dir="auto"
+              placeholder={t("admin.ai.systemPromptPlaceholder")}
+            />
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {t("admin.ai.systemPromptHint")}
+            </p>
           </div>
 
           {/* CRAG answering mode: strict = knowledge base only */}
@@ -590,6 +611,23 @@ export default function AiTab() {
               </p>
             </div>
           ) : null}
+
+          {/* Section save button — same style as the BYOK one: every
+              section confirms its own changes explicitly, so the owner
+              never has to guess whether an edit was persisted. */}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className={btnPrimary}
+              disabled={saving}
+              onClick={() => saveConfig()}
+            >
+              {saving ? (
+                <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+              ) : null}
+              {t("admin.ai.save")}
+            </button>
+          </div>
         </div>
       </Section>
 

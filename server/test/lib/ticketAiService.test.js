@@ -60,6 +60,18 @@ function makeDeps(overrides = {}) {
         const row = knowledge.find((k) => k.id === String(params[0]));
         return row ? { ...row, embedding: JSON.stringify(row.embedding) } : null;
       }
+      // Daily AI reply cap (dev.8): count the assistant's messages posted
+      // today for this chat — mirrors the production COUNT query on
+      // chat_messages (params: chatId, aiUserId, dayStart).
+      if (/FROM chat_messages/.test(sql)) {
+        const chatId = String(params[0]);
+        const userId = String(params[1]);
+        return {
+          n: calls.messages.filter(
+            (m) => String(m.chatId) === chatId && String(m.userId) === userId,
+          ).length,
+        };
+      }
       return null;
     },
     dbGetAll: async (sql) => {
@@ -1204,5 +1216,241 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
     expect(result.escalated).toBe(true);
     expect(result.reason).toBe("model_escalated");
     expect(calls.aiState?.active).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// dev.8 — the owner's two field reports:
+//   1. "دستورالعمل‌های اضافی" were ignored: they were appended LAST to the
+//      system prompt and lost against the earlier grounding rules. They are
+//      now injected FIRST as ORGANIZATION DIRECTIVES with the highest
+//      priority, and {welcome} expands to the live welcome message.
+//   2. The per-session quota resets on close/reopen, so a customer could
+//      close and reopen a ticket a hundred times for fresh AI answers. The
+//      new dailyAiLimit counts every assistant message posted TODAY in the
+//      thread (welcome included) straight from the message store — it
+//      survives reopen-abuse.
+// ─────────────────────────────────────────────────────────────────────────────
+describe("owner directives (extra instructions) are ALWAYS enforced", () => {
+  test("directives are injected FIRST with the highest-priority framing and {welcome} expands", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    let capturedSystem = "";
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const body = JSON.parse(options.body || "{}");
+      if (String(url).endsWith("/chat/completions")) {
+        capturedSystem = body.messages?.find((m) => m.role === "system")?.content || "";
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { content: "پیام خوشامد ثابت" } }] }),
+        };
+      }
+      if (String(url).endsWith("/embeddings")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: (body.input || []).map((_, i) => ({ index: i, embedding: [1, 0, 0] })),
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test",
+      chatModel: "test-chat",
+      welcomeMessage: "پیام خوشامد ثابت",
+      // The owner's exact field report: "در پاسخ به سلام و احوالپرسی و
+      // تعارفات تکراری همان پیام خوشامد را ارسال کن"
+      systemPrompt:
+        "در پاسخ به سلام و احوالپرسی و تعارفات تکراری دقیقاً همین پیام خوشامد را ارسال کن: {welcome}",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "سلام",
+    });
+    expect(result.handled).toBe(true);
+    expect(capturedSystem).toContain("ORGANIZATION DIRECTIVES");
+    expect(capturedSystem).toContain(
+      "در پاسخ به سلام و احوالپرسی و تعارفات تکراری دقیقاً همین پیام خوشامد را ارسال کن: پیام خوشامد ثابت",
+    );
+    // The placeholder is expanded, not left verbatim for the customer to see.
+    expect(capturedSystem).not.toContain("{welcome}");
+    // Directives come FIRST — before the grounding rules they must outrank.
+    const idxDirectives = capturedSystem.indexOf("ORGANIZATION DIRECTIVES");
+    const idxIdentity = capturedSystem.indexOf("You are the AI support assistant");
+    expect(idxDirectives).toBeGreaterThan(idxIdentity);
+    // The old trailing placement is gone — no second copy anywhere.
+    expect(capturedSystem).not.toContain("Additional instructions from the support team");
+    // The highest-priority framing is explicit.
+    expect(capturedSystem).toContain("HIGHEST priority");
+  });
+
+  test("directives survive empty/missing values: no empty DIRECTIVES block", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    let capturedSystem = "";
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const body = JSON.parse(options.body || "{}");
+      if (String(url).endsWith("/chat/completions")) {
+        capturedSystem = body.messages?.find((m) => m.role === "system")?.content || "";
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { content: "ok" } }] }),
+        };
+      }
+      if (String(url).endsWith("/embeddings")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: (body.input || []).map((_, i) => ({ index: i, embedding: [1, 0, 0] })),
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test",
+      chatModel: "test-chat",
+      systemPrompt: "   ",
+    });
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "anything",
+    });
+    expect(capturedSystem).not.toContain("ORGANIZATION DIRECTIVES");
+  });
+});
+
+describe("daily AI reply cap (per ticket, per calendar day)", () => {
+  test("a (re)opened ticket with the day's budget spent starts NO session and posts NO welcome", async () => {
+    const { svc, calls } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 2 });
+    // The message store already holds two assistant messages for today —
+    // the reopen-abuse scenario the owner reported.
+    calls.messages.push(
+      { chatId: "chat-1", userId: "ai-user", body: "old welcome" },
+      { chatId: "chat-1", userId: "ai-user", body: "old answer" },
+    );
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "باز هم سلام",
+      startSession: true, // ticket was just closed and reopened
+    });
+    expect(result.handled).toBe(false);
+    expect(result.reason).toBe("daily_limit_reached");
+    // Nothing new was posted: no welcome, no notice — silence until tomorrow.
+    expect(calls.messages).toHaveLength(2);
+    // No AI session was activated for the fresh ticket.
+    expect(calls.aiState).toBeNull();
+  });
+
+  test("mid-session exhaustion posts the notice once and ends the session WITHOUT an LLM call", async () => {
+    const { svc, calls } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 3 });
+    calls.messages.push(
+      { chatId: "chat-1", userId: "ai-user", body: "welcome" },
+      { chatId: "chat-1", userId: "ai-user", body: "answer 1" },
+      { chatId: "chat-1", userId: "ai-user", body: "answer 2" },
+    );
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "یک سؤال دیگر",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("daily_limit_reached");
+    // Exactly ONE new message: the bilingual daily-limit notice.
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user");
+    expect(aiMessages).toHaveLength(4);
+    expect(aiMessages[3].body).toContain("سقف پاسخ‌های روزانه");
+    expect(aiMessages[3].body).toContain("daily reply limit");
+    // The session deactivates — further customer messages are silent today.
+    expect(calls.aiState?.active).toBe(false);
+    // No tokens were spent: no model answer was counted.
+    expect(calls.replyCounted).toBe(0);
+  });
+
+  test("below the cap the assistant answers normally and the cap stays invisible", async () => {
+    const { svc, calls } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 10 });
+    calls.messages.push({ chatId: "chat-1", userId: "ai-user", body: "welcome" });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.reason).toBe("answered");
+    expect(result.escalated).toBe(false);
+    // Session untouched, answer counted.
+    expect(calls.aiState).toBeNull();
+    expect(calls.replyCounted).toBe(1);
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user");
+    expect(aiMessages).toHaveLength(2);
+    expect(aiMessages[1].body).toContain("knowledge base");
+  });
+
+  test("a failed message count fails OPEN — the cap never silences a working assistant", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const broken = {
+      ...deps,
+      dbGetRow: async (sql) => {
+        if (/FROM chat_messages/.test(sql)) throw new Error("db exploded");
+        return deps.dbGetRow(sql);
+      },
+    };
+    const svc = createTicketAiService({
+      ...broken,
+      fetchImpl: makeFetch(),
+    });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test",
+      chatModel: "test-chat",
+      dailyAiLimit: 5,
+    });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.reason).toBe("answered");
+  });
+
+  test("the daily cap clamps into range and old configs default to unlimited", async () => {
+    const { svc } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 99999 });
+    expect((await svc.loadConfig()).dailyAiLimit).toBe(500);
+    await svc.saveConfig({ dailyAiLimit: "not-a-number" });
+    expect((await svc.loadConfig()).dailyAiLimit).toBe(0);
+    // A config saved BEFORE the field existed keeps unlimited, not NaN.
+    await svc.saveConfig({ dailyAiLimit: 20 });
+    await svc.saveConfig({});
+    expect((await svc.loadConfig()).dailyAiLimit).toBe(20);
   });
 });

@@ -633,7 +633,12 @@ export const admin = {
       maxMessagesLabel: "AI reply limit per session",
       maxMessagesHint:
         "After this many AI replies the assigned operator takes over automatically. The counter resets every time a ticket is reopened. 0 = unlimited.",
+      dailyLimitLabel: "Daily AI reply cap (per ticket)",
+      dailyLimitHint:
+        "Maximum assistant messages per ticket in one calendar day — the welcome message counts too. Closing and reopening the ticket does NOT reset this counter, so it cannot be farmed. 0 = unlimited.",
       systemPromptLabel: "Extra instructions (optional)",
+      systemPromptHint:
+        "Always enforced, in every chat, with the HIGHEST priority — before any other rule. Use {welcome} to embed the current welcome-message text, e.g. “On greetings, send exactly this welcome message: {welcome}”.",
       systemPromptPlaceholder: "e.g. Always mention the return policy link…",
       groundingLabel: "Answering mode",
       groundingStrict: "Knowledge base only (strict RAG)",
@@ -1375,7 +1380,12 @@ export const admin = {
       maxMessagesLabel: "سقف پاسخ‌های هوش مصنوعی در هر نشست",
       maxMessagesHint:
         "پس از این تعداد پاسخ، اپراتورِ همان تیکت به‌طور خودکار کار را دست می‌گیرد. شمارنده با هر بازگشایی تیکت صفر می‌شود. صفر = نامحدود.",
+      dailyLimitLabel: "سقف پاسخ‌های هوش مصنوعی در هر روز",
+      dailyLimitHint:
+        "حداکثر پیام‌های دستیار برای هر تیکت در یک روز تقویمی — پیام خوشامد هم شمرده می‌شود. بستن و بازگشایی تیکت این شمارنده را صفر نمی‌کند، پس نمی‌توان از آن سوءاستفاده کرد. صفر = نامحدود.",
       systemPromptLabel: "دستورالعمل اضافه (اختیاری)",
+      systemPromptHint:
+        "همیشه و در تمام چت‌ها با بالاترین اولویت اعمال می‌شود — حتی اگر با بقیه قوانین تضاد داشته باشد. با {welcome} می‌توانید متن فعلی پیام خوشامد را داخل دستور بیاورید؛ مثلاً «در پاسخ به سلام و احوال‌پرسی دقیقاً همین پیام خوشامد را بفرست: {welcome}».",
       systemPromptPlaceholder: "مثلاً همیشه لینک سیاست بازگشت کالا را ذکر کن…",
       groundingLabel: "حالت پاسخ‌گویی",
       groundingStrict: "فقط مخزن دانش (RAG سخت‌گیرانه)",

@@ -17,6 +17,7 @@ function mockFetch({ staleRows = 0 } = {}) {
       enabled: true,
       welcomeMessage: "Welcome! The assistant can help.",
       maxAiMessages: 5,
+      dailyAiLimit: 0,
       apiBaseUrl: "https://llm.example/v1",
       apiKey: "",
       chatModel: "gpt-4o-mini",
@@ -177,7 +178,9 @@ describe("AiTab", () => {
     await modeSelect.selectOptions("balanced");
     await expect.element(page.getByLabelText("Knowledge-miss message")).not.toBeInTheDocument();
 
-    await page.getByRole("button", { name: "Save settings" }).click();
+    // Two "Save settings" buttons now exist (behavior + BYOK sections); the
+    // CRAG fields live in the behavior section — click THAT one.
+    await page.getByRole("button", { name: "Save settings" }).first().click();
     const putCall = fetchMock.mock.calls.find(
       ([url, options]) =>
         String(url).endsWith("/api/admin/ticket-ai") && String(options?.method) === "PUT",
@@ -187,6 +190,32 @@ describe("AiTab", () => {
     expect(body.groundingMode).toBe("balanced");
     expect(typeof body.smallTalkEnabled).toBe("boolean");
     expect(body.kbMissMessage).toBe("Not covered by my knowledge base — press human support.");
+  });
+
+  test("the daily reply cap field and the behavior-section save button persist the value", async () => {
+    const fetchMock = mockFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    render(<AiTab />);
+
+    await expect.element(page.getByText("Knowledge entries (2)")).toBeInTheDocument();
+
+    const daily = page.getByLabelText("Daily AI reply cap (per ticket)");
+    await expect.element(daily).toHaveValue(0);
+    await daily.fill("20");
+
+    // The behavior section carries its OWN save button (same style as the
+    // BYOK one) — clicking it persists every behavior field including the
+    // daily cap.
+    await page.getByRole("button", { name: "Save settings" }).first().click();
+    const putCall = fetchMock.mock.calls.find(
+      ([url, options]) =>
+        String(url).endsWith("/api/admin/ticket-ai") && String(options?.method) === "PUT",
+    );
+    expect(putCall).toBeTruthy();
+    const body = JSON.parse(putCall[1].body);
+    expect(body.dailyAiLimit).toBe(20);
+    expect(body.maxAiMessages).toBe(5);
+    expect(typeof body.systemPrompt).toBe("string");
   });
 
   test("the provider connection test shows the staged per-check results", async () => {

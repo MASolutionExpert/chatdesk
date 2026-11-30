@@ -215,6 +215,16 @@ describe("PUT /api/admin/ticket-ai", () => {
       kbMissMessage: "این سؤال در منابع دانش من نیست.",
     });
   });
+
+  test("accepts the daily AI reply cap (dev.8)", async () => {
+    const { app, ticketAiService } = createTestApp();
+    const res = await request(app)
+      .put("/api/admin/ticket-ai")
+      .set("Cookie", "sid=owner-session")
+      .send({ dailyAiLimit: 25 });
+    expect(res.status).toBe(200);
+    expect(ticketAiService.saveConfig).toHaveBeenCalledWith({ dailyAiLimit: 25 });
+  });
 });
 
 describe("knowledge management", () => {
