@@ -1,3 +1,31 @@
+## 2.0.0-dev.3
+
+The dev.2 two-tier fix kept the lexical embedder and handed near-miss rows to the model for judging. This round removes the ROOT limitation: the built-in embedder itself now understands MEANING — no external embeddings service, no neural model download, a fully in-process semantic engine in the qragy spirit, tuned for Persian.
+
+### The builtin embedder is semantic now — stemming + a curated concept space
+
+- **The field-report case passes the lexical gate itself** — «چه ساعاتی هستید؟» scored 0.156 against «ساعت کاری: ۸ تا ۱۴» on the old embedder; on the new one it scores **0.391** (and «ساعات کاری پشتیبانی چیه؟» 0.498) — ABOVE the 0.35 threshold, so the answer comes straight from the knowledge row on the first tier, with no model-judging detour.
+- **Persian light stemmer** — ordered suffix stripping (ترین/های/ها/ی/ات/ان + possessive clitics م/ش/تون under a ≥6-char guard) over two bounded passes, with length guards so real words are never mangled («ایران», «ساعات», «سفارش» stay intact). «کاری»→«کار», «ساعاتی»→«ساعات», «سفارشاتم»→«سفارش» now share word-level mass.
+- **The concept space — the actual vector of meaning** — a curated map of 12 support-domain semantic fields (working hours, price, payment, shipping, warranty, refunds, contact, account, orders, problems, discounts, tracking). Both the customer question and the knowledge row run through the SAME map, so different surface forms of one intent collide on the same dimensions: «ساعاتی/ساعات/وقت/پاسخگویی/ساعت کاری» → c:workhours, «قیمت/هزینه/چقدر/تومان» → c:price. Concept grams carry the highest weight in the vector.
+- **Migration 054 recomputes every builtin row in place** — the vectors changed meaning, so rows tagged `builtin` are re-embedded from their stored question/answer/title/content text at startup (pure local computation: no re-upload, no provider call, no data loss). Provider and untagged rows are untouched. Idempotent: re-running produces the same vectors.
+- **The two-tier path stays as the safety net** — rarer paraphrases the concept map misses («وقت بازگشایی دارید؟» ↔ «ساعت کاری» = 0.287) still land in the `[relevanceFloor=0.12, similarityThreshold)` recovery band and are judged by the model by meaning, with the strict `[[KB_MISS]]` contract intact. Measured noise floor stays ≤ 0.11, so defaults (0.35 threshold / 0.12 floor) keep true noise out — no owner action needed; panel hints updated to the new measured numbers (EN/FA).
+- **Still zero dependencies, zero cost, zero network** — the engine is ~300 lines of pure JS (hashing trick over stem/concept/word/trigram grams), deterministic and auditable; the provider embeddings path remains available for owners who want a neural model.
+
+TESTS: embedder suite extended with the measured semantic contract — the field-report question clears 0.35, concept separation keeps price↔hours at 0.00, whole-domain synonym pairs ≥ 0.45, cross-concept pairs never total-miss (≥ 0.15), the noise floor never clears 0.12, the recovery band stays populated, and stemmer guards are pinned; a dedicated migration-054 suite on real Postgres (re-embed shape, doc/QA text composition, provider rows untouched, the gate holds after re-embed, idempotency); the two-tier service suite updated to the measured scores — the synonym question now answers lexically (`answered`), the rarer paraphrase rides the two-tier path and the model can still refuse, toggle-off/sub-floor/streak guards unchanged. server 193 files / 1901 green on Postgres 16.2; client unit 58 files / 562 green; client production build green; lint clean (2 pre-existing warnings).
+
+**خلاصهٔ فارسی:**
+
+### embedder داخلی حالا معنایی است — ریشه‌یابی + فضای مفهومی
+
+- **گزارش میدانی حالا از گیت واژگانی رد می‌شود**: «چه ساعاتی هستید؟» روی embedder قدیمی ۰/۱۵۶ امتیاز داشت؛ روی جدید **۰/۳۹۱** — بالاتر از آستانهٔ ۰/۳۵ — یعنی پاسخ مستقیم از ردیف دانش در لایهٔ اول می‌آید، بدون واسطهٔ داوری مدل.
+- **ریشه‌یاب سبک فارسی**: حذف ترتیبی پسوندها (ترین/های/ها/ی/ات/ان + ضمایر مالیت م/ش/تون با گارد طول ≥۶) در دو گذر محدود، با گاردهایی که کلمات واقعی را هرگز خراب نمی‌کنند («ایران»، «ساعات»، «سفارش» دست‌نخورده می‌مانند).
+- **فضای مفهومی — همان بردارِ معنا**: نگاشت منتخبِ ۱۲ میدان معنایی رایج پشتیبانی (ساعت کاری، قیمت، پرداخت، ارسال، گارانتی، مرجوعی، تماس، حساب، سفارش، مشکل، تخفیف، پیگیری). سؤال مشتری و ردیف دانش هر دو از همان نگاشت می‌گذرند، پس صورت‌های واژگانیِ متفاوتِ یک قصد روی ابعاد یکسان می‌افتند: «ساعاتی/وقت/پاسخگویی/ساعت کاری» → c:workhours و «قیمت/هزینه/چقدر/تومان» → c:price.
+- **مهاجرت 054 همهٔ ردیف‌های builtin را درجا بازمحاسبه می‌کند** — بردارها معنا عوض کرده‌اند، پس ردیف‌های تگ‌شدهٔ `builtin` هنگام راه‌اندازی از متن ذخیره‌شدهٔ خودشان دوباره embed می‌شوند (محض محلی: بدون بارگذاری مجدد، بدون تماس سرویس‌دهنده، بدون از دست دادن داده). ردیف‌های سرویس‌دهنده و بی‌تگ دست‌نخورده‌اند. ایدمپوتنت.
+- **مسیر دو-لایه به‌عنوان تور ایمنی می‌ماند** — نقل‌قول‌های کمیاب‌تر («وقت بازگشایی دارید؟» ↔ «ساعت کاری» = ۰/۲۸۷) همچنان به باند بازیابی می‌روند و مدل با معنا داوری می‌کند؛ قرارداد `[[KB_MISS]]` سر جایش است. کف نویز اندازه‌گیری‌شده ≤ ۰/۱۱ — پیش‌فرض‌ها بدون هیچ اقدامی از سوی صاحب سیستم درست می‌مانند؛ راهنماهای پنل با اعداد جدید (دوزبانه) به‌روز شد.
+- **همچنان بدون وابستگی، بدون هزینه، بدون شبکه** — موتور ~۳۰۰ خط جاوااسکریپت خالص است؛ مسیر embedding سرویس‌دهنده هم برای کسانی که مدل عصبی می‌خواهند سر جایش است.
+
+TESTS: سوئیت embedder با قرارداد معنایی اندازه‌گیری‌شده گسترش یافت؛ سوئیت اختصاصی مهاجرت 054 روی Postgres واقعی؛ سوئیت دو-لایه با امتیازهای جدید به‌روز شد. سرور ۱۹۳ فایل / ۱۹۰۱ سبز؛ کلاینت unit ۵۸ فایل / ۵۶۲ سبز؛ build تولیدی کلاینت سبز؛ لینت تمیز.
+
 ## 2.0.0-dev.2
 
 The field report that motivated this round: a knowledge entry «ساعت کاری: ۸ تا ۱۴» answered the exact words «ساعت کاری» but a customer asking «چه ساعاتی هستید؟» got «این مورد در منابع دانش من تعریف نشده است» — the assistant behaved like a STATIC knowledge base, not a real RAG. Root cause measured, not guessed: on the built-in embedder the synonym question scores **0.156** against the answer row — below the 0.35 lexical threshold — while genuinely unrelated Persian questions stay ≤ 0.07. The threshold gate was throwing away exactly the band where synonyms live.

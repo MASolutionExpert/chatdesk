@@ -49,10 +49,11 @@
  *     `fetch()` against an OpenAI-compatible endpoint (BYOK — the owner
  *     pastes base URL + API key + chat model in the admin panel). Works with
  *     OpenAI, OpenRouter, Groq, Ollama, LM Studio, vLLM, …
- *   - EMBEDDINGS ARE BUILT IN: retrieval runs on the local embedder
- *     (lib/localEmbedder.js — hashing-trick bag-of-n-grams, in-process,
+ *   - EMBEDDINGS ARE BUILT IN: retrieval runs on the local SEMANTIC embedder
+ *     (lib/localEmbedder.js — hashing-trick vectorizer over a Persian light
+ *     stemmer + a curated support-domain concept space; in-process,
  *     deterministic, no external service, no embedding cost). An owner who
- *     PREFERS provider embeddings (e.g. a true semantic model) can switch
+ *     PREFERS provider embeddings (e.g. a neural semantic model) can switch
  *     `embeddingMethod` to "provider"; rows are tagged with the embedder
  *     that produced them (migration 052) and the two never mix — stale rows
  *     are reported to the panel and can be rebuilt from stored text.
@@ -107,18 +108,20 @@ export const KB_MISS_MARKER = "[[KB_MISS]]";
 const DAILY_LIMIT_NOTICE =
   "سقف پاسخ‌های روزانهٔ دستیار هوشمند در این تیکت تکمیل شده است؛ از فردا می‌توانید دوباره با دستیار گفت‌وگو کنید یا «درخواست پشتیبانی انسانی» را بزنید.\n—\nYou have reached the assistant's daily reply limit for this ticket — you can talk to the assistant again tomorrow, or press \"Request human support\".";
 
-// Two-tier semantic retrieval (the real-RAG fix, 2.0.0-dev.2): lexical
-// similarity proves WORD overlap only — «چه ساعاتی هستید؟» scores 0.156
-// against the knowledge row «ساعت کاری: ۸ تا ۱۴» (measured on the builtin
-// embedder) and a pure threshold gate answers "not in my knowledge" for a
-// semantically identical question. Rows scoring in the recovery band
-// [relevanceFloor, similarityThreshold) carry no lexical "match", yet one of
-// them may still answer the question BY MEANING. They are injected as the
-// SUPPORT KNOWLEDGE context and the MODEL judges them — the strict
-// [[KB_MISS]] contract stays intact (the model must admit a gap instead of
-// improvising), so the embedder provides recall and the model provides
-// precision. Measured builtin noise floor for genuinely unrelated Persian
-// questions is ≤ 0.07, so the default 0.12 floor keeps true noise out.
+// Two-tier semantic retrieval (2.0.0-dev.2, refined in dev.3): the builtin
+// embedder is SEMANTIC now (Persian light stemming + a curated concept
+// space — see lib/localEmbedder.js), so the reported synonym case
+// («چه ساعاتی هستید؟» ↔ «ساعت کاری: ۸ تا ۱۴») scores 0.391 — ABOVE the
+// 0.35 lexical gate — instead of the lexical-era 0.156. The two-tier path
+// stays as the safety net for rarer paraphrases the concept map misses:
+// rows scoring in [relevanceFloor, similarityThreshold) carry no lexical
+// "match", yet one of them may still answer the question BY MEANING. They
+// are injected as the SUPPORT KNOWLEDGE context and the MODEL judges them
+// — the strict [[KB_MISS]] contract stays intact (the model must admit a
+// gap instead of improvising), so the embedder provides recall and the
+// model provides precision. Measured builtin noise floor for genuinely
+// unrelated Persian/English questions stays ≤ 0.11, so the default 0.12
+// floor keeps true noise out.
 const RETRIEVAL_SEMANTIC_CANDIDATES = 4;
 
 export const DEFAULT_TICKET_AI_CONFIG = {
@@ -151,11 +154,12 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   // Minimum cosine similarity for a knowledge row to be used as context
   // (0..1). Below it the row is simply left out of the context — the
   // question still reaches the model (dev.5). Defaults are per embedder:
-  // the built-in lexical embedder scores unrelated Persian questions up to
-  // ~0.07 (measured after the Unicode-normalized embedder rewrite), so 0.35
-  // keeps them out; provider semantic embeddings are cleaner and usually
-  // want ~0.3+. The band BELOW the threshold is not dead weight anymore —
-  // see semanticRetrievalEnabled / relevanceFloor below.
+  // the built-in SEMANTIC embedder (stemming + concept space) scores the
+  // reported synonym case 0.391 while genuinely unrelated questions stay
+  // ≤ 0.11 (measured after the v2 rewrite), so 0.35 separates them;
+  // provider semantic embeddings usually want ~0.3+. The band BELOW the
+  // threshold is not dead weight — see semanticRetrievalEnabled /
+  // relevanceFloor below.
   similarityThreshold: 0.35,
   // Number of knowledge rows injected into the prompt.
   contextRows: 4,
@@ -167,9 +171,11 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   // recall. Turn off to restore the pure lexical gate.
   semanticRetrievalEnabled: true,
   // Lower similarity bound of the recovery band (0..1). Measured on the
-  // builtin embedder: the reported synonym case («چه ساعاتی هستید؟» ↔
-  // «ساعت کاری») scores 0.156, while genuinely unrelated questions stay
-  // ≤ 0.07 — 0.12 separates them. Provider embeddings can lower it freely.
+  // builtin SEMANTIC embedder: the reported synonym case now passes the
+  // lexical gate (0.391); rarer paraphrases («وقت بازگشایی دارید؟» ↔
+  // «ساعت کاری» = 0.287) land in the band, while genuinely unrelated
+  // questions stay ≤ 0.11 — 0.12 separates them. Provider embeddings can
+  // lower it freely.
   relevanceFloor: 0.12,
   // Extra owner-written instructions appended to the system prompt.
   systemPrompt: "",

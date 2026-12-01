@@ -1212,13 +1212,13 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
     expect(groundedPrompt).toContain("[[KB_MISS]]"); // insufficient knowledge still demands the marker
     expect(groundedPrompt).not.toContain("small talk");
 
-    // Semantic recovery ON (default): the unrelated question scores 0.121 —
+    // Semantic recovery ON (default): the unrelated question scores 0.154 —
     // inside the recovery band [relevanceFloor, similarityThreshold) — so the
     // refund row IS offered as SUPPORT KNOWLEDGE and the MODEL judges it by
     // meaning. The strict [[KB_MISS]] contract still governs the reply.
     await svc.saveConfig({ semanticRetrievalEnabled: true });
     seen.length = 0;
-    const dry = await svc.dryRun("What is the meaning of life?");
+    const dry = await svc.dryRun("Do you have a discount for students?");
     const recoveredPrompt = seen.at(-1);
     expect(recoveredPrompt).toContain("SUPPORT KNOWLEDGE");
     expect(recoveredPrompt).toContain("[[KB_MISS]]"); // gap admission still enforced
@@ -1647,16 +1647,16 @@ describe("review v1.9.1 hardening (races, markers, spend bounds)", () => {
   });
 });
 
-describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.2)", () => {
-  // The fixture uses the REAL builtin embedder, and the numbers below are
-  // measured, not invented: the knowledge row «ساعت کاری\n۸ تا ۱۴» scores
-  // 0.1557 against «چه ساعاتی هستید؟» — below the 0.35 lexical threshold, so
-  // a pure threshold gate answers "not in my knowledge" for a semantically
-  // identical question (the exact field report). The recovery band
-  // [relevanceFloor=0.12, threshold) hands the row to the model and the
+describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.3)", () => {
+  // The fixture uses the REAL builtin SEMANTIC embedder (stemming + concept
+  // space). The field-report question «چه ساعاتی هستید؟» now scores 0.391
+  // against «ساعت کاری\n۸ تا ۱۴» — ABOVE the 0.35 lexical gate — so the
+  // embedder itself bridges the synonyms. The two-tier path below is the
+  // safety net for rarer paraphrases the concept map misses: «وقت بازگشایی
+  // دارید؟» scores 0.287 — inside the recovery band [0.12, 0.35) — and the
   // MODEL judges it by meaning.
 
-  test("a synonym question («چه ساعاتی هستید؟») is answered FROM the knowledge row it cannot lexically match", async () => {
+  test("a synonym question («چه ساعاتی هستید؟») is answered FROM the knowledge row — the semantic embedder passes the lexical gate itself", async () => {
     const { svc, calls, getTicket } = await configuredService({
       fetchOpts: {
         reply: (body) => {
@@ -1674,12 +1674,13 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.2)", () =>
     const result = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
-      text: "چه ساعاتی هستید؟", // lexical score 0.156 — below threshold, above floor
+      text: "چه ساعاتی هستید؟", // semantic score 0.391 — ABOVE the lexical threshold
     });
     expect(result.handled).toBe(true);
     expect(result.escalated).toBe(false);
-    // Honest provenance: the answer was recovered semantically, not lexically.
-    expect(result.reason).toBe("answered_recovered");
+    // The embedder (stemming + concept space) bridges the synonyms itself:
+    // a direct lexical hit, no model-judging tier needed.
+    expect(result.reason).toBe("answered");
     const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
     expect(aiMessages).toHaveLength(1);
     expect(aiMessages[0].body).toContain("۸ تا ۱۴");
@@ -1691,7 +1692,7 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.2)", () =>
     expect((await svc.getAiState("chat-1")).active).toBe(true);
   });
 
-  test("the model can still refuse a recovered candidate — [[KB_MISS]] stays the contract", async () => {
+  test("a rarer paraphrase («وقت بازگشایی دارید؟») rides the two-tier path and the model CAN refuse — [[KB_MISS]] stays the contract", async () => {
     const { svc, calls, getTicket } = await configuredService({
       fetchOpts: {
         reply: (body) => {
@@ -1708,7 +1709,7 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.2)", () =>
     const result = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
-      text: "چه ساعاتی هستید؟",
+      text: "وقت بازگشایی دارید؟", // semantic score 0.287 — inside the recovery band
     });
     // The model judged the candidate and refused — the owner's miss template
     // went out and the miss stayed quota-free.
@@ -1737,7 +1738,7 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.2)", () =>
     const result = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
-      text: "چه ساعاتی هستید؟",
+      text: "وقت بازگشایی دارید؟", // in the recovery band, but recovery is off
     });
     // Below the lexical threshold and recovery off → the token-free miss
     // template, zero provider calls.
@@ -1790,9 +1791,9 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.2)", () =>
       const r = await svc.onCustomerMessage({
         chatId: "chat-1",
         user: { id: "customer-1", username: "alice", role: "user" },
-        text: "چه ساعاتی هستید؟",
+        text: "چه ساعاتی هستید؟", // semantic lexical pass — the streak guard still applies
       });
-      // The first two turns spend a real call (a recovery candidate exists);
+      // The first two turns spend a real call (a lexical hit exists);
       // the third one crosses the streak limit.
       expect(llmCalls).toBe(Math.min(round, 3));
       if (round === 3) expect(r.reason).toBe("kb_miss_streak");
@@ -1804,7 +1805,7 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.2)", () =>
       text: "چه ساعاتی هستید؟",
     });
     // The streak guard fires BEFORE any provider spend — even though a
-    // recovery candidate exists.
+    // lexical (semantic-gate) candidate exists.
     expect(fourth.reason).toBe("kb_miss_streak");
     expect(llmCalls).toBe(llmAfterStreak);
     expect((await svc.getAiState("chat-1")).active).toBe(true);

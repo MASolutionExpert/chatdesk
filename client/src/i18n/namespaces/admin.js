@@ -668,17 +668,17 @@ export const admin = {
       embeddingMethodBuiltin: "Built-in (local — no external service)",
       embeddingMethodProvider: "Provider (OpenAI-compatible embeddings)",
       embeddingMethodHint:
-        "Built-in embeds everything inside this server (zero cost, zero network, works offline). Provider uses the /embeddings endpoint of your AI provider — only choose it if you specifically want a semantic embedding model.",
+        "Built-in embeds everything inside this server with a SEMANTIC engine (Persian light stemming + a curated support-domain concept space — zero cost, zero network, works offline). Provider uses the /embeddings endpoint of your AI provider — only choose it if you specifically want a neural embedding model.",
       embeddingModelLabel: "Embedding model",
       thresholdLabel: "Minimum similarity",
       thresholdHint:
-        "Knowledge hits below this cosine similarity are left out of the context. 0 = use whatever exists. With the built-in embedder, 0.35 is the default — unrelated Persian questions stay below ~0.07; with provider embeddings, 0.3+. Rows between the relevance floor and this value are still offered to the model for semantic judging (see below).",
+        "Knowledge hits below this cosine similarity are left out of the context. 0 = use whatever exists. With the built-in semantic embedder, 0.35 is the default — the reported synonym case scores 0.39+ while genuinely unrelated questions stay below ~0.11; with provider embeddings, 0.3+. Rows between the relevance floor and this value are still offered to the model for semantic judging (see below).",
       semanticRecoveryLabel: "Semantic retrieval (real RAG)",
       semanticRecoveryHint:
-        "The embedder only matches WORDS — \"what hours are you open?\" and a knowledge entry \"Working hours: 8–14\" share almost nothing on the surface. With this on, near-miss knowledge rows are still shown to the model, which judges them by MEANING: it answers from whichever genuinely fits and admits a knowledge gap when none does. Off = pure word matching.",
+        "The built-in embedder already understands MEANING (stemming + concept space), so synonym questions like “what hours are you open?” now match “Working hours: 8–14” directly. This tier stays as the safety net: knowledge rows scoring just below the threshold are still shown to the model, which judges them by MEANING — it answers from whichever genuinely fits and admits a knowledge gap when none does. Off = only rows above the threshold are considered.",
       relevanceFloorLabel: "Relevance floor",
       relevanceFloorHint:
-        "Lower similarity bound for semantic recovery (0–0.9). Measured on the built-in embedder: synonym questions score ~0.12–0.3 against their answer, unrelated questions ≤ 0.07 — the default 0.12 catches synonyms without inviting noise. Lower it (e.g. 0.05) for provider embeddings or to widen the search net.",
+        "Lower similarity bound for semantic recovery (0–0.9). Measured on the built-in semantic embedder: rarer paraphrases score ~0.15–0.3 against their answer, unrelated questions ≤ 0.11 — the default 0.12 catches paraphrases without inviting noise. Lower it (e.g. 0.05) for provider embeddings or to widen the search net.",
       contextRowsLabel: "Knowledge rows per answer",
       save: "Save settings",
       clearKey: "Remove key",
@@ -1424,17 +1424,17 @@ export const admin = {
       embeddingMethodBuiltin: "داخلی (محلی — بدون سرویس خارجی)",
       embeddingMethodProvider: "سرویس‌دهنده (نقطهٔ پایانی embeddings سازگار با OpenAI)",
       embeddingMethodHint:
-        "روش داخلی همه‌چیز را داخل همین سرور embed می‌کند (بدون هزینه، بدون ترافیک شبکه، حتی آفلاین). روش سرویس‌دهنده از نقطهٔ پایانی /embeddings سرویس شما استفاده می‌کند — فقط اگر واقعاً مدل embedding معنایی خاصی می‌خواهید آن را برگزینید.",
+        "روش داخلی همه‌چیز را داخل همین سرور با یک موتور معنایی embed می‌کند (ریشه‌یابی سبک فارسی + فضای مفهومی حوزهٔ پشتیبانی — بدون هزینه، بدون ترافیک شبکه، حتی آفلاین). روش سرویس‌دهنده از نقطهٔ پایانی /embeddings سرویس شما استفاده می‌کند — فقط اگر واقعاً مدل عصبی embedding خاصی می‌خواهید آن را برگزینید.",
       embeddingModelLabel: "مدل embedding",
       thresholdLabel: "حداقل شباهت",
       thresholdHint:
-        "مورد دانشی که شباهت کسینوسی‌اش از این مقدار کمتر باشد از بافت پاسخ حذف می‌شود. صفر = استفاده از هر چه موجود است. با embedder داخلی مقدار پیش‌فرض ۰/۳۵ است — سؤال‌های بی‌ربط فارسی زیر ~۰/۰۷ می‌مانند؛ با embedding سرویس‌دهنده ۰/۳ به بالا. ردیف‌های بین «کف ارتباط» و این مقدار همچنان برای داوری معنایی به مدل نشان داده می‌شوند (بخش پایین‌تر).",
+        "مورد دانشی که شباهت کسینوسی‌اش از این مقدار کمتر باشد از بافت پاسخ حذف می‌شود. صفر = استفاده از هر چه موجود است. با embedder معنایی داخلی مقدار پیش‌فرض ۰/۳۵ است — همان سؤال مترادف گزارش‌شده ۰/۳۹ به بالا می‌گیرد و سؤال‌های بی‌ربط زیر ~۰/۱۱ می‌مانند؛ با embedding سرویس‌دهنده ۰/۳ به بالا. ردیف‌های بین «کف ارتباط» و این مقدار همچنان برای داوری معنایی به مدل نشان داده می‌شوند (بخش پایین‌تر).",
       semanticRecoveryLabel: "بازیابی معنایی (RAG واقعی)",
       semanticRecoveryHint:
-        "embedder فقط کلمات را می‌شناسد — «چه ساعاتی هستید؟» با مورد دانشی «ساعت کاری: ۸ تا ۱۴» تقریباً هیچ وجه مشترک سطحی ندارد. با فعال بودن این گزینه، موارد دانشیِ نزدیک‌ولی‌نخورده هم به مدل نشان داده می‌شوند و مدل با معنا داوری می‌کند: از هر کدام که واقعاً پاسخ می‌دهد جواب می‌گیرد و اگر هیچ‌کدام نباشد صادقانه نبودِ پاسخ را اعلام می‌کند. خاموش = تطبیق صرفاً واژه‌ای.",
+        "embedder داخلی حالا خودش معنا را می‌فهمد (ریشه‌یابی + فضای مفهومی) — «چه ساعاتی هستید؟» مستقیم با «ساعت کاری: ۸ تا ۱۴» تطبیق می‌شود. این لایه حکم تور ایمنی را دارد: موارد دانشی که فقط کمی زیر آستانه امتیاز گرفته‌اند هم به مدل نشان داده می‌شوند و مدل با معنا داوری می‌کند — از هر کدام که واقعاً پاسخ می‌دهد جواب می‌گیرد و اگر هیچ‌کدام نباشد صادقانه نبودِ پاسخ را اعلام می‌کند. خاموش = فقط ردیف‌های بالای آستانه لحاظ می‌شوند.",
       relevanceFloorLabel: "کف ارتباط",
       relevanceFloorHint:
-        "کفِ پایین شباهت برای بازیابی معنایی (۰ تا ۰/۹). اندازه‌گیری روی embedder داخلی: سؤال‌های مترادف حدود ۰/۱۲ تا ۰/۳ امتیاز می‌گیرند و سؤال‌های بی‌ربط ≤ ۰/۰۷ — پیش‌فرض ۰/۱۲ مترادف‌ها را می‌گیرد بدون آن‌که نویز راه بدهد. با embedding سرویس‌دهنده یا برای تور گسترده‌تر می‌توانید پایین‌تر بیاورید (مثلاً ۰/۰۵).",
+        "کفِ پایین شباهت برای بازیابی معنایی (۰ تا ۰/۹). اندازه‌گیری روی embedder معنایی داخلی: نقل‌قول‌های کمیاب‌تر حدود ۰/۱۵ تا ۰/۳ امتیاز می‌گیرند و سؤال‌های بی‌ربط ≤ ۰/۱۱ — پیش‌فرض ۰/۱۲ نقل‌قول‌ها را می‌گیرد بدون آن‌که نویز راه بدهد. با embedding سرویس‌دهنده یا برای تور گسترده‌تر می‌توانید پایین‌تر بیاورید (مثلاً ۰/۰۵).",
       contextRowsLabel: "تعداد ردیف دانش در هر پاسخ",
       save: "ذخیرهٔ تنظیمات",
       clearKey: "حذف کلید",
