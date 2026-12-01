@@ -36,7 +36,7 @@ Configure your PaaS deployment with the following runtime commands:
 
 ### Persistence & Storage Strategy
 
-PaaS instances are **ephemeral** by default — any files saved to local disk (such as SQLite databases or file uploads) will be erased whenever the application restarts or redeploys.
+PaaS instances are **ephemeral** by default — any files saved to local disk (such as file uploads) will be erased whenever the application restarts or redeploys. PostgreSQL data must always live outside the app container (a managed PostgreSQL service or a persistent volume for a bundled PostgreSQL instance).
 
 To run ChatDesk on PaaS, choose one of two storage strategies:
 
@@ -209,8 +209,8 @@ Remote Channel continuous polling prevents the app from sleeping and burns the m
 
 You can run ChatDesk in containerized environments using the official pre-built Docker images from Docker Hub:
 
-- **Main Application (Frontend + Backend):** `MASolutionExpert/chatdesk:latest`
-- **Standalone Media Worker (FFmpeg Transcoder):** `MASolutionExpert/chatdesk-worker:latest`
+- **Main Application (Frontend + Backend):** `masolutionexpert/chatdesk:latest`
+- **Standalone Media Worker (FFmpeg Transcoder):** `masolutionexpert/chatdesk-worker:latest`
 
 ### Container Configuration
 

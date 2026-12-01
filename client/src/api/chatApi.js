@@ -198,6 +198,20 @@ export const setTicketStatus = ({ chatId, action, creator }) =>
     },
   ).then(readJson);
 
+// Ticket AI layer: hand an AI-assisted ticket over to a human operator.
+// Resolves to { chatId, escalated, operator?, ... }; escalated:false with
+// alreadyHuman:true means the ticket was already operator-handled. Throws
+// on HTTP errors (403 non-member, 400 closed/not-a-ticket, 503 no operator).
+export const escalateTicketToHuman = ({ chatId, creator }) =>
+  apiFetch(
+    `${API_BASE}/api/support/tickets/${encodeURIComponent(chatId)}/escalate`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ creator }),
+    },
+  ).then(readJson);
+
 // Staff-only: the referral picker's directory — resolves to the parsed
 // { candidates, departments }: every unbanned staff member except the actor
 // (each flagged `inTicket` when already inside the thread), plus the full

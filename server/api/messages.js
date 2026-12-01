@@ -11,6 +11,11 @@ import { resolveWebhookCallbackUrl } from "../lib/webhookUrl.js";
 import { markEncryptedFileRecord } from "../lib/storageEncryption.js";
 import { resolveThumbUrl } from "../lib/thumbUrl.js";
 import { readEnvBool } from "../settings/env.js";
+import {
+  compressStoredImageFile,
+  isServerImageCompressEnabled,
+  serverImageCompressMinBytes,
+} from "../lib/imageCompress.js";
 
 function registerMessageRoutes(app, deps) {
   const {
@@ -64,6 +69,7 @@ function registerMessageRoutes(app, deps) {
     probeVideoMetadata,
     removeUploadedFiles,
     removePendingPresignedUploads,
+    getPendingPresignedUploads,
     requireSession,
     requireSessionUsernameMatch,
     writeAdminAuditLog,
@@ -80,6 +86,9 @@ function registerMessageRoutes(app, deps) {
     markMessageRead,
     // Configurable permission system (1.7.0): registry-driven role checks.
     hasPermission,
+    // Ticket AI layer (qragy-style RAG in front of fair routing). Optional:
+    // absent dep = feature compiled out (tests, minimal embeds).
+    ticketAiService,
   } = deps;
 
   // Permission gate helper (see departments.js): denies with 403 when the
@@ -196,6 +205,33 @@ function registerMessageRoutes(app, deps) {
     return role === "owner";
   };
 
+  // Ticket lifecycle (migration 045): a CLOSED support ticket stops
+  // accepting messages — in ANY form (text send, file upload,
+  // edit-with-files, plain edit, forward). The conversation is archived, not
+  // deleted — either party can reopen it via
+  // POST /api/support/tickets/:chatId/reopen. Messenger (direct) chats have
+  // no ticket row and are never blocked. Shared guard so every write path
+  // enforces the same rule (the check used to exist only in POST
+  // /api/messages, leaving upload/edit/forward open). Returns false after
+  // responding with 403 { code: "ticket_closed" }.
+  const assertTicketNotClosed = async (chat, chatId, res) => {
+    if (!chat || String(chat.channel || "direct") !== "support") return true;
+    const rawTicket = getTicketByChatId(chatId);
+    const ticket =
+      rawTicket && typeof rawTicket.then === "function"
+        ? await rawTicket
+        : rawTicket;
+    if (ticket && ticket.status === "closed") {
+      res.status(403).json({
+        error:
+          "This support ticket is closed. Reopen it to continue the conversation.",
+        code: "ticket_closed",
+      });
+      return false;
+    }
+    return true;
+  };
+
   const messageRateLimitHandler = (_req, res) =>
     res.status(429).json({
       error: "Too many message requests. Please try again later.",
@@ -280,8 +316,21 @@ function registerMessageRoutes(app, deps) {
     const reusedFiles = sourceFiles.flatMap((file) => {
       const storedName = safeBasename(String(file?.stored_name || "").trim());
       if (!storedName) return [];
-      const sourcePath = path.join(uploadRootDir, storedName);
-      if (!fs.existsSync(sourcePath)) return [];
+      const driver = String(
+        file?.storage_driver || file?.storageDriver || "local",
+      ).toLowerCase();
+      const storageKey = file?.storage_key || file?.storageKey || null;
+      // Rows on a remote driver (s3/remote) have NO local bytes on this
+      // server — the object lives in the bucket, keyed by storageKey. The
+      // local-disk existence check used to drop those rows silently, so
+      // forwarding a message whose attachments were mirrored to S3/remote
+      // storage lost them. Only local rows are checked on disk, and a
+      // missing local file is still skipped gracefully (never crashes).
+      const isRemoteRow = (driver === "remote" || driver === "s3") && Boolean(storageKey);
+      if (!isRemoteRow) {
+        const sourcePath = path.join(uploadRootDir, storedName);
+        if (!fs.existsSync(sourcePath)) return [];
+      }
 
       return [
         {
@@ -296,6 +345,14 @@ function registerMessageRoutes(app, deps) {
             ? Number(file.duration_seconds)
             : null,
           expiresAt: file.expires_at || null,
+          // Preserve where the bytes actually live — a forwarded copy must
+          // resolve its URL the same way the source attachment does.
+          storageDriver: driver,
+          storageKey,
+          thumbStorageKey:
+            file.thumb_storage_key || file.thumbStorageKey || null,
+          encryptionType:
+            file.encryption_type || file.encryptionType || "none",
         },
       ];
     });
@@ -321,8 +378,11 @@ function registerMessageRoutes(app, deps) {
     const afterId = req.query.afterId?.toString() || "";
     const afterCreatedAt = req.query.afterCreatedAt?.toString() || "";
     const limitRaw = Number(req.query.limit || 50);
+    // Cap at 200 like the other list endpoints: each message fetch also
+    // triggers per-file presigning plus a background cleanup scan, so a
+    // huge client-chosen limit is an amplification/DoS vector.
     const limit = Number.isFinite(limitRaw)
-      ? Math.max(1, Math.min(10000, limitRaw))
+      ? Math.max(1, Math.min(200, limitRaw))
       : 50;
 
     if (!chatId || !username) {
@@ -857,7 +917,31 @@ function registerMessageRoutes(app, deps) {
       return res.status(403).json({ error: "Not a member of this chat." });
     }
 
-    const rawAuthors = getMessageAuthors(messageIds);
+    // Cap + dedupe: a huge array would blow past the PG bind-parameter budget
+    // and lets one request hammer the DB with thousands of ids.
+    const MAX_READ_COUNT_IDS = 200;
+    const requestedIds = Array.from(
+      new Set(
+        messageIds
+          .map((id) => String(id || "").trim())
+          .filter(Boolean),
+      ),
+    ).slice(0, MAX_READ_COUNT_IDS);
+
+    // Scope every id to THIS chat: membership in one chat must not reveal
+    // view counts for messages in other chats.
+    const scopedIds = [];
+    for (const id of requestedIds) {
+      const msg = await resolveMaybePromise(findMessageById(id));
+      if (msg && String(msg.chat_id || "") === String(chatId)) {
+        scopedIds.push(id);
+      }
+    }
+    if (!scopedIds.length) {
+      return res.json({ ok: true, counts: {} });
+    }
+
+    const rawAuthors = getMessageAuthors(scopedIds);
     const authors = (rawAuthors && typeof rawAuthors.then === "function" ? await rawAuthors : rawAuthors) || [];
     const messages = authors.reduce((acc, row) => {
       const id = row?.id;
@@ -865,8 +949,8 @@ function registerMessageRoutes(app, deps) {
       acc[id] = row;
       return acc;
     }, {});
-    
-    const rawRows = getMessageReadCounts(messageIds);
+
+    const rawRows = getMessageReadCounts(scopedIds);
     const rows = (rawRows && typeof rawRows.then === "function" ? await rawRows : rawRows) || [];
     const counts = rows.reduce((acc, row) => {
       const id = row?.message_id;
@@ -1102,6 +1186,13 @@ function registerMessageRoutes(app, deps) {
             error: "A message cannot be edited and replied to at the same time.",
           });
         }
+        // Ticket lifecycle (migration 045): a closed support ticket accepts
+        // no messages — including file uploads and edit-with-files. Shared
+        // guard, see assertTicketNotClosed above.
+        if (!(await assertTicketNotClosed(chat, chatId, res))) {
+          removeUploadedFiles(uploadedFiles);
+          return;
+        }
         if (replyToMessageId) {
           const replyTarget = await resolveMaybePromise(findMessageById(replyToMessageId));
           if (!replyTarget || replyTarget.chat_id !== chatId) {
@@ -1148,6 +1239,90 @@ function registerMessageRoutes(app, deps) {
           }
         }
 
+        // ── Security: validate presigned keys BEFORE the size-quota check ──
+        // Every presigned storage key must have been issued by THIS server
+        // (POST /api/uploads/presign) for THIS user — the client's
+        // storageKeys payload is otherwise fully attacker-controlled (path
+        // traversal thumb keys, other users' object keys, fake sizes).
+        const pendingPresignedKeys = presignedFiles.map((item) => {
+          const k =
+            typeof item === "string"
+              ? item
+              : (item?.storageKey || item?.storage_key || item?.key || "");
+          return String(k || "").trim();
+        });
+        const hasPresignedKeys = pendingPresignedKeys.some(Boolean);
+        const pendingByKey = new Map();
+        if (hasPresignedKeys && typeof getPendingPresignedUploads === "function") {
+          const pendingRows = getPendingPresignedUploads(pendingPresignedKeys);
+          const resolvedRows =
+            pendingRows && typeof pendingRows.then === "function"
+              ? await pendingRows
+              : pendingRows;
+          for (const row of Array.isArray(resolvedRows) ? resolvedRows : []) {
+            const rowKey = String(row?.storage_key || row?.storageKey || "").trim();
+            if (rowKey) pendingByKey.set(rowKey, row);
+          }
+        }
+
+        // Session user may consume keys issued to them; keys recorded without
+        // a user (legacy rows / server-side records) stay usable only until
+        // they age out of the pending table.
+        const sessionUserIdForUpload = String(session?.userId ?? user?.id ?? "");
+        const assertPresignedKeyAllowed = (key) => {
+          const pending = pendingByKey.get(key);
+          if (!pending) {
+            throw new Error(
+              "One or more uploads were not issued by the server for this session or have expired. Please re-attach the files and try again.",
+            );
+          }
+          const pendingUserId = pending.user_id == null ? null : String(pending.user_id);
+          if (pendingUserId !== null && pendingUserId !== sessionUserIdForUpload) {
+            throw new Error(
+              "One or more uploads were not issued by the server for this session or have expired. Please re-attach the files and try again.",
+            );
+          }
+          return pending;
+        };
+
+        // Enforce key validity here (before any quota math) so an attacker
+        // cannot learn anything about the chat/quota state via unissued keys.
+        if (hasPresignedKeys) {
+          for (const statKey of new Set(pendingPresignedKeys.filter(Boolean))) {
+            assertPresignedKeyAllowed(statKey);
+          }
+        }
+
+        // Best-effort true-size lookup (HEAD on the object) so a client
+        // claiming "0 bytes" cannot bypass the per-message total-size quota.
+        // When the driver cannot stat (or errors), the claimed size is used
+        // so uploads stay available.
+        const trueSizeByKey = new Map();
+        const providerForStat = deps.storageProvider;
+        if (
+          hasPresignedKeys &&
+          providerForStat &&
+          typeof providerForStat.stat === "function"
+        ) {
+          for (const statKey of new Set(pendingPresignedKeys.filter(Boolean))) {
+            try {
+              const statResult = providerForStat.stat(statKey);
+              const resolvedStat =
+                statResult && typeof statResult.then === "function"
+                  ? await statResult
+                  : statResult;
+              const trueSize = Number(
+                resolvedStat?.sizeBytes ?? resolvedStat?.size ?? 0,
+              );
+              if (Number.isFinite(trueSize) && trueSize > 0) {
+                trueSizeByKey.set(statKey, trueSize);
+              }
+            } catch (_) {
+              // Availability first: keep the claimed size when HEAD fails.
+            }
+          }
+        }
+
         const localBytes = uploadedFiles.reduce(
           (sum, file) => sum + Number(file.size || 0),
           0,
@@ -1156,21 +1331,30 @@ function registerMessageRoutes(app, deps) {
         const presignedBytes = presignedFiles.reduce((sum, item, index) => {
           const meta =
             fileMeta[uploadedFiles.length + index] || fileMeta[index] || {};
-          const sz = Number(
-            (typeof item === "object" && item !== null
-              ? (item.sizeBytes ??
-                item.size_bytes ??
-                item.fileSize ??
-                item.file_size ??
-                item.size)
-              : null) ??
-              meta.sizeBytes ??
-              meta.size_bytes ??
-              meta.fileSize ??
-              meta.file_size ??
-              meta.size ??
-              0,
-          );
+          const rawKey =
+            typeof item === "string"
+              ? item
+              : (item?.storageKey || item?.storage_key || item?.key || "");
+          const keyStr = String(rawKey || "").trim();
+          const szFromObject = keyStr && trueSizeByKey.has(keyStr)
+            ? trueSizeByKey.get(keyStr)
+            : null;
+          const sz = szFromObject ??
+            Number(
+              (typeof item === "object" && item !== null
+                ? (item.sizeBytes ??
+                  item.size_bytes ??
+                  item.fileSize ??
+                  item.file_size ??
+                  item.size)
+                : null) ??
+                meta.sizeBytes ??
+                meta.size_bytes ??
+                meta.fileSize ??
+                meta.file_size ??
+                meta.size ??
+                0,
+            );
           return sum + (Number.isFinite(sz) && sz > 0 ? sz : 0);
         }, 0);
 
@@ -1261,6 +1445,8 @@ function registerMessageRoutes(app, deps) {
             throw new Error("Invalid storage key for file.");
           }
 
+          assertPresignedKeyAllowed(String(key).trim());
+
           const rawName =
             (typeof item === "object" && item !== null
               ? (item.originalName || item.original_name || item.name || item.filename)
@@ -1298,7 +1484,9 @@ function registerMessageRoutes(app, deps) {
             throw new Error("Invalid file type for selected upload option.");
           }
 
-          const sizeBytes = Number(
+          // Claimed size first, overridden by the pre-fetched HEAD result —
+          // see trueSizeByKey above.
+          let sizeBytes = Number(
             (typeof item === "object" && item !== null
               ? (item.sizeBytes ?? item.size_bytes ?? item.fileSize ?? item.file_size ?? item.size)
               : null) ??
@@ -1309,6 +1497,9 @@ function registerMessageRoutes(app, deps) {
               meta.size ??
               0,
           );
+          if (trueSizeByKey.has(String(key).trim())) {
+            sizeBytes = trueSizeByKey.get(String(key).trim());
+          }
 
           const widthPx = safeSanitizePositiveInt(
             (typeof item === "object" && item !== null
@@ -1352,29 +1543,16 @@ function registerMessageRoutes(app, deps) {
               : JSON.stringify(rawWaveform)
             : null;
 
-          const thumbStorageKey =
-            (typeof item === "object" && item !== null
-              ? (item.thumbStorageKey || item.thumb_storage_key)
-              : null) ||
-            meta.thumbStorageKey ||
-            meta.thumb_storage_key ||
-            null;
+          // Thumbnails are generated server-side by the media worker and
+          // recorded through the completion webhook — a client-supplied thumb
+          // key is a path-traversal/impersonation vector and is dropped.
+          const thumbStorageKey = null;
 
-          const storageDriver =
-            (typeof item === "object" && item !== null
-              ? (item.storageDriver || item.storage_driver)
-              : null) ||
-            meta.storageDriver ||
-            meta.storage_driver ||
-            (deps.storageProvider?.type || "remote");
+          // Driver + encryption are properties of THIS server's storage
+          // configuration, not of the client payload.
+          const storageDriver = deps.storageProvider?.type || "remote";
 
-          const encryptionType =
-            (typeof item === "object" && item !== null
-              ? (item.encryptionType || item.encryption_type)
-              : null) ||
-            meta.encryptionType ||
-            meta.encryption_type ||
-            "none";
+          const encryptionType = "none";
 
           const storageProcessingMode = String(
             deps.storageProcessingMode || process.env.STORAGE_PROCESSING_MODE || "auto",
@@ -1391,10 +1569,9 @@ function registerMessageRoutes(app, deps) {
             !isAlreadyTranscoded &&
             transcodeVideosSetting;
 
-          let rawItemStatus =
-            typeof item === "object" && item !== null
-              ? (item.processingStatus || item.processing_status)
-              : null;
+          // Processing status is decided by the server only — a client
+          // marking a video "ready" used to skip transcoding entirely.
+          let rawItemStatus = null;
           if (isVideo && !transcodeVideosSetting) {
             rawItemStatus = "ready";
           }
@@ -1486,6 +1663,45 @@ function registerMessageRoutes(app, deps) {
               }
             }),
           );
+        }
+
+        // ── Server-side image compression (safety net) ──────────────────
+        // The browser already re-encodes chat images before upload, but that
+        // path is best-effort (old cached PWA bundles, decoders that fail on
+        // exotic formats). Local chat-media images that still arrive large
+        // are re-encoded here — sharp is optional; when it is unavailable
+        // this loop is a no-op and uploads stay byte-identical. Documents
+        // and presigned (remote-storage) files are never touched.
+        if (typeof isServerImageCompressEnabled === "function" && isServerImageCompressEnabled()) {
+          const imageMinBytes = serverImageCompressMinBytes();
+          for (const file of normalizedLocalFiles) {
+            if (file.kind !== "media") continue;
+            const mime = String(file.mimeType || "").toLowerCase();
+            if (!mime.startsWith("image/")) continue;
+            if (Number(file.sizeBytes || 0) < imageMinBytes) continue;
+            try {
+              const compressed = await compressStoredImageFile({
+                fs,
+                path,
+                uploadRootDir,
+                storedName: file.storedName,
+                mimeType: mime,
+                minBytes: imageMinBytes,
+              });
+              if (!compressed) continue;
+              debugLog("api:messages/upload:image-compressed", {
+                storedName: file.storedName,
+                newSize: compressed.sizeBytes,
+              });
+              file.storedName = compressed.storedName;
+              file.mimeType = compressed.mimeType;
+              file.sizeBytes = compressed.sizeBytes;
+              file.widthPx = compressed.widthPx;
+              file.heightPx = compressed.heightPx;
+            } catch {
+              // Compression must never fail an upload.
+            }
+          }
         }
 
           normalizedFiles.forEach((file) => {
@@ -1991,21 +2207,12 @@ function registerMessageRoutes(app, deps) {
       }
     }
 
-    // Ticket lifecycle (migration 045): a CLOSED support ticket stops
-    // accepting messages. The conversation is archived, not deleted — either
-    // party can reopen it via POST /api/support/tickets/:chatId/reopen.
-    // Messenger (direct) chats have no ticket row and are never blocked.
-    if (String(chat.channel || "direct") === "support") {
-      const rawTicket = getTicketByChatId(chatId);
-      const ticket =
-        rawTicket && typeof rawTicket.then === "function" ? await rawTicket : rawTicket;
-      if (ticket && ticket.status === "closed") {
-        return res.status(403).json({
-          error:
-            "This support ticket is closed. Reopen it to continue the conversation.",
-          code: "ticket_closed",
-        });
-      }
+    // Ticket lifecycle (migration 045): shared guard, see
+    // assertTicketNotClosed above.
+    if (
+      !(await assertTicketNotClosed(chat, chatId, res))
+    ) {
+      return;
     }
 
     if (replyToMessageId) {
@@ -2072,6 +2279,36 @@ function registerMessageRoutes(app, deps) {
           });
         } catch (_) {}
       })();
+    }
+
+    // Ticket AI layer: when this support thread's AI session is active and
+    // the sender is the customer, let the RAG assistant draft the reply.
+    // Fire-and-forget — the customer's own message is already persisted and
+    // broadcast, and every failure inside the service degrades to a hand-off
+    // (or silence), never to a broken HTTP response.
+    if (
+      ticketAiService &&
+      typeof ticketAiService.onCustomerMessage === "function" &&
+      chat?.channel === "support" &&
+      !result.deduped
+    ) {
+      void ticketAiService
+        .onCustomerMessage({ chatId, chat, user, text: bodyText, messageId: result.messageId })
+        .catch(() => {});
+    }
+    // Ticket AI layer: a HUMAN staff reply in the thread IS the handover —
+    // the operator took the mic, so the assistant steps down immediately.
+    // The customer (and the operator) keep seeing the whole customer↔AI
+    // history above. Fire-and-forget, never blocks the response.
+    if (
+      ticketAiService &&
+      typeof ticketAiService.onStaffMessage === "function" &&
+      chat?.channel === "support" &&
+      !result.deduped
+    ) {
+      void ticketAiService
+        .onStaffMessage({ chatId, chat, user })
+        .catch(() => {});
     }
   });
 
@@ -2143,6 +2380,11 @@ function registerMessageRoutes(app, deps) {
         "You do not have permission to edit messages.",
       ))
     ) {
+      return;
+    }
+    // Ticket lifecycle (migration 045): a closed support ticket accepts no
+    // message edits either. Shared guard, see assertTicketNotClosed above.
+    if (!(await assertTicketNotClosed(chat, chatId, res))) {
       return;
     }
 
@@ -2221,6 +2463,21 @@ function registerMessageRoutes(app, deps) {
           code: "permission_denied",
         });
       }
+      // Members-only guard for non-owners: delete_any grants moderation
+      // power, not cross-chat access. Only the instance owner may delete
+      // in chats they are not a member of (they are not a member of most
+      // support tickets by design). Without this, a moderator with
+      // delete_any could delete messages in any chat given a message id.
+      if (!isOwner) {
+        const rawIsMemDelete = isMember(chatId, user.id);
+        const memberCheckDelete =
+          rawIsMemDelete && typeof rawIsMemDelete.then === "function"
+            ? await rawIsMemDelete
+            : rawIsMemDelete;
+        if (!memberCheckDelete) {
+          return res.status(403).json({ error: "Not a member of this chat." });
+        }
+      }
       const h = hideMessageForEveryone(message.id);
       if (h && typeof h.then === "function") await h;
       emitChatEvent(chatId, {
@@ -2270,7 +2527,6 @@ function registerMessageRoutes(app, deps) {
       username,
       sourceMessageId,
       targetChatIds = [],
-      body,
     } = req.body || {};
     if (!username || !sourceMessageId || !Array.isArray(targetChatIds) || !targetChatIds.length) {
       return res.status(400).json({
@@ -2307,9 +2563,27 @@ function registerMessageRoutes(app, deps) {
     }
     const forwardOrigin = await deriveForwardOrigin(sourceMessage, sourceChat);
 
-    const forwardBody = String(body || "");
+    // The forwarded body is the SERVER-STORED source content (edited body
+    // when the message was edited) — never the client's `body` field.
+    // Field review N5: the client-supplied body used to be forwarded
+    // verbatim while the target message carried the SOURCE author's
+    // forward-origin metadata, so arbitrary forged text appeared under
+    // someone else's name ("The CEO said …").
+    const forwardBody = String(
+      sourceMessage.edited
+        ? (sourceMessage.edited_body ?? sourceMessage.body ?? "")
+        : (sourceMessage.body ?? ""),
+    );
     if (!forwardBody.trim()) {
       return res.status(400).json({ error: "Forwarded message body is required." });
+    }
+    // The forwarded body is arbitrary client text — it used to bypass the
+    // MESSAGE_MAX_CHARS limit that POST /api/messages enforces.
+    const maxMessageChars = Math.max(1, Number(getSetting("MESSAGE_MAX_CHARS") || 4000));
+    if (forwardBody.length > maxMessageChars) {
+      return res.status(400).json({
+        error: `Message must be at most ${maxMessageChars} characters.`,
+      });
     }
 
     const uniqueTargetChatIds = Array.from(
@@ -2322,6 +2596,14 @@ function registerMessageRoutes(app, deps) {
     if (!uniqueTargetChatIds.length) {
       return res.status(400).json({ error: "Choose at least one target chat." });
     }
+    // Fan-out cap: no limit existed, so one request could write into an
+    // unbounded number of chats.
+    const MAX_FORWARD_TARGETS = 50;
+    if (uniqueTargetChatIds.length > MAX_FORWARD_TARGETS) {
+      return res.status(400).json({
+        error: `You can forward to at most ${MAX_FORWARD_TARGETS} chats at once.`,
+      });
+    }
 
     const rawSourceFiles = listMessageFilesByMessageIds([sourceMessage.id]);
     const sourceFiles = rawSourceFiles && typeof rawSourceFiles.then === "function"
@@ -2332,6 +2614,14 @@ function registerMessageRoutes(app, deps) {
       : computeTextExpiryIso(new Date().toISOString());
 
     const forwardedIds = [];
+
+    // ── Validate EVERY target BEFORE writing anything ──
+    // The single loop used to validate+write per target and return 403/404
+    // midway, after earlier targets had already been written — a retry then
+    // created duplicate forwards. The client's forward modal treats any
+    // non-ok response as a whole-request failure (it never consumed partial
+    // results), so all-or-nothing is the correct contract.
+    const validatedTargets = [];
     for (const targetChatId of uniqueTargetChatIds) {
       const rawMemberCheck = isMember(targetChatId, user.id);
       const targetMemberCheck = rawMemberCheck && typeof rawMemberCheck.then === "function"
@@ -2356,7 +2646,31 @@ function registerMessageRoutes(app, deps) {
           });
         }
       }
+      // Permission registry (1.7.0): the same 'dm.send' gate as POST
+      // /api/messages applies to forwarded text landing in messenger DMs.
+      if (chatMessageScope(targetChat) === "dm") {
+        if (
+          !(await requirePermission(
+            res,
+            user.role,
+            "dm.send",
+            "You do not have permission to send direct messages.",
+          ))
+        ) {
+          return;
+        }
+      }
+      // Ticket lifecycle (migration 045): a closed support ticket accepts
+      // no forwarded messages either. Shared guard, see
+      // assertTicketNotClosed above.
+      if (!(await assertTicketNotClosed(targetChat, targetChatId, res))) {
+        return;
+      }
+      validatedTargets.push({ targetChatId, targetChat });
+    }
 
+    // ── Write phase: every target validated, nothing can fail validation ──
+    for (const { targetChatId, targetChat } of validatedTargets) {
       const rawNextMessageId = createMessage(
         targetChatId,
         user.id,

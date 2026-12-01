@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:24-bookworm-slim AS client-build
+FROM node:24.22.1-bookworm-slim AS client-build
 WORKDIR /app/client
 COPY client/package*.json ./
 RUN npm config set registry https://registry.npmjs.org/ \
@@ -12,7 +12,7 @@ RUN npm config set registry https://registry.npmjs.org/ \
 COPY client/ ./
 RUN npm run build
 
-FROM node:24-bookworm-slim AS server-deps
+FROM node:24.22.1-bookworm-slim AS server-deps
 WORKDIR /app/server
 # python3/make/g++ are required to compile native modules (bufferutil,
 # utf-8-validate via telegram->ws) when no prebuilt binary is available,
@@ -28,7 +28,7 @@ RUN npm config set registry https://registry.npmjs.org/ \
   && npm config set fetch-timeout 300000 \
   && npm ci --omit=dev --no-audit --no-fund --loglevel=verbose
 
-FROM node:24-bookworm-slim AS worker-deps
+FROM node:24.22.1-bookworm-slim AS worker-deps
 WORKDIR /app/worker
 COPY worker/package*.json ./
 RUN npm config set registry https://registry.npmjs.org/ \
@@ -38,7 +38,7 @@ RUN npm config set registry https://registry.npmjs.org/ \
   && npm config set fetch-timeout 300000 \
   && npm ci --omit=dev --no-audit --no-fund --loglevel=verbose
 
-FROM node:24-bookworm-slim
+FROM node:24.22.1-bookworm-slim
 WORKDIR /app
 
 # ffmpeg is required for video transcoding and metadata extraction in the media worker
@@ -49,7 +49,7 @@ RUN apt-get update \
   && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /etc/apt/keyrings/postgresql.gpg \
   && echo "deb [signed-by=/etc/apt/keyrings/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
   && apt-get update \
-  && apt-get install -y --no-install-recommends ffmpeg postgresql-client \
+  && apt-get install -y --no-install-recommends ffmpeg postgresql-client gosu \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=server-deps /app/server/node_modules ./server/node_modules
@@ -67,7 +67,15 @@ COPY VERSION ./
 COPY CHANGELOG.md ./
 COPY package.json ./
 
-RUN mkdir -p /app/data /app/data/uploads /app/data/backups
+# Dedicated unprivileged runtime user. The image ships without a USER
+# directive so docker-entrypoint.sh can repair ownership of volumes created
+# by older root-run images, then re-exec the workload as this user via gosu
+# (root-then-drop). Containers started with a non-root `user:` skip the root
+# phase entirely.
+RUN groupadd --system --gid 10001 chatdesk \
+  && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin chatdesk \
+  && mkdir -p /app/data /app/data/uploads /app/data/backups \
+  && chown -R chatdesk:chatdesk /app/data
 
 ENV APP_ENV=production
 ENV SERVER_PORT=5174

@@ -11,15 +11,11 @@
 //   - How fast is the connection (connectivity preflight)?
 //   - Is the schema complete and at the latest migration version?
 //   - Are there signs of an interrupted migration (leftover *_new tables)?
-//   - SQLite only: integrity check + WAL file health.
 //
 // Usage: npm run db:doctor  (goes through scripts/run-data-command.sh so it
 // runs as the same user/ownership as the app itself).
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-
-const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const CRITICAL_TABLES = [
   "admin_audit_logs",
@@ -83,31 +79,16 @@ function fail(text) {
   console.log(`  [FAIL] ${text}`);
 }
 
-function isPostgresMode() {
-  // Mirrors server/db.js isPostgresMode() without importing it (see header).
-  const client = (
-    process.env.DB_CLIENT ||
-    (process.env.POSTGRES_URL || process.env.DATABASE_URL ? "postgres" : "sqlite3")
-  ).toLowerCase();
-  return client === "postgres" || client === "postgresql" || client === "pg";
-}
-
-async function readSchemaVersion(dbKnex, postgres) {
+async function readSchemaVersion(dbKnex) {
   // Mirrors server/db.js getSchemaVersion() but WITHOUT importing db.js:
   // importing that module would run the full migration bootstrap, which a
-  // read-only diagnostic must never do. SQLite stores the version in the
-  // PRAGMA user_version header field; Postgres uses the meta table.
+  // read-only diagnostic must never do. The version lives in the meta table.
   try {
-    if (postgres) {
-      const res = await dbKnex.raw(
-        "SELECT value FROM meta WHERE key = 'user_version'",
-      );
-      const rows = Array.isArray(res) ? res : res?.rows || [];
-      return Number(rows[0]?.value || 0);
-    }
-    const res = await dbKnex.raw("PRAGMA user_version");
+    const res = await dbKnex.raw(
+      "SELECT value FROM meta WHERE key = 'user_version'",
+    );
     const rows = Array.isArray(res) ? res : res?.rows || [];
-    return Number(rows[0]?.user_version ?? rows[0]?.value ?? 0);
+    return Number(rows[0]?.value || 0);
   } catch {
     return 0;
   }
@@ -160,27 +141,22 @@ export async function collectDiagnostics() {
   }
   const { dbKnex, describePgTarget, getPostgresTimeouts } = knexMod;
 
-  const postgres = isPostgresMode();
   const target = describePgTarget();
   const timeouts = getPostgresTimeouts();
 
   section("Engine & Target");
-  if (postgres) {
-    record(
-      ok,
-      `PostgreSQL via ${target.mode === "url" ? "POSTGRES_URL/DATABASE_URL" : "POSTGRES_* settings"}: ` +
-        `${target.host}:${target.port}, database '${target.database}', user '${target.user}'` +
-        (target.ssl ? ", SSL required" : ""),
-    );
-    record(ok, `Timeouts: connect=${timeouts.connectionTimeoutMs}ms acquire=${timeouts.acquireTimeoutMs}ms statement=${timeouts.statementTimeoutMs}ms`);
-  } else {
-    record(ok, "SQLite (better-sqlite3, WAL mode)");
-  }
+  record(
+    ok,
+    `PostgreSQL via ${target.mode === "url" ? "POSTGRES_URL/DATABASE_URL" : "POSTGRES_* settings"}: ` +
+      `${target.host}:${target.port}, database '${target.database}', user '${target.user}'` +
+      (target.ssl ? ", SSL required" : ""),
+  );
+  record(ok, `Timeouts: connect=${timeouts.connectionTimeoutMs}ms acquire=${timeouts.acquireTimeoutMs}ms statement=${timeouts.statementTimeoutMs}ms`);
 
   section("Connectivity");
   const startedAt = Date.now();
   try {
-    await dbKnex.raw(postgres ? "SELECT 1" : "SELECT 1 AS probe");
+    await dbKnex.raw("SELECT 1");
     record(ok, `Connected and answered a probe query in ${Date.now() - startedAt}ms.`);
   } catch (error) {
     record(fail, `Connection failed: ${String(error?.code || error?.message || error).slice(0, 300)}`);
@@ -193,7 +169,7 @@ export async function collectDiagnostics() {
   section("Schema");
   let schemaVersion = null;
   try {
-    schemaVersion = await readSchemaVersion(dbKnex, postgres);
+    schemaVersion = await readSchemaVersion(dbKnex);
     report.currentSchemaVersion = schemaVersion;
     report.latestMigrationVersion = migrations.length;
     if (schemaVersion >= migrations.length) {
@@ -207,19 +183,12 @@ export async function collectDiagnostics() {
 
   let tableNames = [];
   try {
-    if (postgres) {
-      const res = await dbKnex.raw(
-        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
-      );
-      tableNames = (Array.isArray(res) ? res : res?.rows || []).map((r) =>
-        String(r.table_name || "").toLowerCase(),
-      );
-    } else {
-      const res = await dbKnex.raw("SELECT name FROM sqlite_master WHERE type = 'table'");
-      tableNames = (Array.isArray(res) ? res : res?.rows || []).map((r) =>
-        String(r.name || "").toLowerCase(),
-      );
-    }
+    const res = await dbKnex.raw(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
+    );
+    tableNames = (Array.isArray(res) ? res : res?.rows || []).map((r) =>
+      String(r.table_name || "").toLowerCase(),
+    );
   } catch (error) {
     record(fail, `Could not list tables: ${String(error?.message || error).slice(0, 300)}`);
   }
@@ -252,51 +221,19 @@ export async function collectDiagnostics() {
     }
   }
 
-  if (postgres) {
-    try {
-      const res = await dbKnex.raw("SHOW server_version");
-      const rows = Array.isArray(res) ? res : res?.rows || [];
-      report.dbServerVersion = rows[0]?.server_version || null;
-      if (report.dbServerVersion) record(ok, `Server version: ${report.dbServerVersion}`);
-    } catch {}
-    try {
-      const res = await dbKnex.raw(
-        "SELECT pg_size_pretty(pg_database_size(current_database())) AS size",
-      );
-      const rows = Array.isArray(res) ? res : res?.rows || [];
-      if (rows[0]?.size) record(ok, `Database size: ${rows[0].size}`);
-    } catch {}
-  } else {
-    const dataDir = path.resolve(process.env.DATA_DIR || path.join(serverDir, "..", "data"));
-    const dbFile = path.join(dataDir, "chatdesk.db");
-    if (fs.existsSync(dbFile)) {
-      const sizeMb = (fs.statSync(dbFile).size / (1024 * 1024)).toFixed(2);
-      record(ok, `Database file: ${dbFile} (${sizeMb} MB).`);
-      const wal = `${dbFile}-wal`;
-      if (fs.existsSync(wal)) {
-        const walMb = (fs.statSync(wal).size / (1024 * 1024)).toFixed(2);
-        if (fs.statSync(wal).size > 64 * 1024 * 1024) {
-          record(warn, `WAL file is large (${walMb} MB) — run "Vacuum database" from the maintenance menu while the app is stopped.`);
-        } else {
-          record(ok, `WAL file: ${walMb} MB.`);
-        }
-      }
-    } else {
-      record(warn, `Database file not found at ${dbFile} (fresh install?).`);
-    }
-    try {
-      const integrity = await dbKnex.raw("PRAGMA integrity_check");
-      const rows = Array.isArray(integrity) ? integrity : integrity?.rows || [];
-      const result = String(rows[0]?.integrity_check || rows[0]?.["integrity_check"] || "?");
-      if (result === "ok") {
-        record(ok, "PRAGMA integrity_check: ok.");
-      } else {
-        record(fail, `PRAGMA integrity_check: ${result} — restore from a backup (data/backups).`);
-      }
-    } catch (error) {
-      record(warn, `integrity_check failed: ${String(error?.message || error).slice(0, 200)}`);
-    }
-  }
+  try {
+    const res = await dbKnex.raw("SHOW server_version");
+    const rows = Array.isArray(res) ? res : res?.rows || [];
+    report.dbServerVersion = rows[0]?.server_version || null;
+    if (report.dbServerVersion) record(ok, `Server version: ${report.dbServerVersion}`);
+  } catch {}
+  try {
+    const res = await dbKnex.raw(
+      "SELECT pg_size_pretty(pg_database_size(current_database())) AS size",
+    );
+    const rows = Array.isArray(res) ? res : res?.rows || [];
+    if (rows[0]?.size) record(ok, `Database size: ${rows[0].size}`);
+  } catch {}
 
   return report;
 }

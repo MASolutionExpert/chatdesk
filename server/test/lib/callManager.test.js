@@ -51,9 +51,39 @@ describe("callManager", () => {
   });
 
   describe("getIceServers", () => {
-    it("returns default STUN server if TURN is not configured", () => {
+    it("returns NO external STUN by default (self-hosting rule: no third-party endpoints)", () => {
       const servers = callManager.getIceServers();
-      expect(servers).toEqual([{ urls: "stun:stun.l.google.com:19302" }]);
+      expect(servers).toEqual([]);
+    });
+
+    it("derives a self-hosted STUN entry from the configured TURN URL host", () => {
+      const derivedManager = createCallManager({
+        ...mockDeps,
+        env: { TURN_URL: "turn:calls.example.com:3478" },
+      });
+      expect(derivedManager.getIceServers()).toEqual([
+        { urls: "stun:calls.example.com" },
+        {
+          urls: "turn:calls.example.com:3478",
+          username: "",
+          credential: "",
+        },
+      ]);
+    });
+
+    it("derives STUN from a turn URL with credentials without leaking them", () => {
+      const derivedManager = createCallManager({
+        ...mockDeps,
+        env: { TURN_URL: "turn:user:secret@calls.example.com" },
+      });
+      expect(derivedManager.getIceServers()).toEqual([
+        { urls: "stun:calls.example.com" },
+        {
+          urls: "turn:user:secret@calls.example.com",
+          username: "",
+          credential: "",
+        },
+      ]);
     });
 
     it("includes TURN configuration if provided in env", () => {
@@ -81,7 +111,7 @@ describe("callManager", () => {
   describe("resolveIceServers", () => {
     it("falls back to static config without Cloudflare keys", async () => {
       const servers = await callManager.resolveIceServers();
-      expect(servers).toEqual([{ urls: "stun:stun.l.google.com:19302" }]);
+      expect(servers).toEqual([]);
     });
 
     it("mints credentials from Cloudflare TURN API when keys are set", async () => {
@@ -111,7 +141,7 @@ describe("callManager", () => {
         env: { TURN_TOKEN_ID: "key", TURN_API_TOKEN: "secret" },
       });
       const servers = await cfManager.resolveIceServers();
-      expect(servers).toEqual([{ urls: "stun:stun.l.google.com:19302" }]);
+      expect(servers).toEqual([]);
     });
   });
 

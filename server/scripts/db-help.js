@@ -4,8 +4,7 @@ ChatDesk DB Commands
 Core:
   npm run db:help
   npm run db:backup
-  npm run db:restore -- -y --file /path/to/chatdesk-backup-<timestamp>.db
-  npm run db:restore -- -y --file /path/to/chatdesk-backup-<timestamp>.dump  # PostgreSQL (service stopped)
+  npm run db:restore -- -y --file /path/to/chatdesk-backup-<timestamp>.dump
   npm run db:migrate
   npm run db:vacuum -- -y
   npm run db:inspect -- --limit 25
@@ -60,10 +59,9 @@ Notes:
   - db:user:verify is a toggle: run it again to remove the user's verified status.
   - db:chat:verify is a toggle: run it again to remove the chat's verified status.
   - db:user:create/edit accept --role user|admin|owner. Only one user can hold the owner role at a time. The owner cannot be demoted, banned, or deleted via the admin panel.
-  - SQLite backup/restore use timestamped .db files in data/backups/.
-  - PostgreSQL backup/restore use native .dump archives and require pg_dump/pg_restore in PATH.
-  - Stop ChatDesk before PostgreSQL db:restore, db:reset, or db:delete; those commands use native PostgreSQL tools.
-  - db:restore replaces the SQLite database with a given .db file and restarts the service if running as root.
+  - ChatDesk is PostgreSQL-only: backup/restore use native .dump archives and require pg_dump/pg_restore in PATH.
+  - Stop ChatDesk before db:restore, db:reset, or db:delete; those commands use native PostgreSQL tools.
+  - db:restore restores a pg_dump archive and restarts the service if running as root. Restoring database files directly is not supported.
 `;
 
 console.log(helpText.trim());

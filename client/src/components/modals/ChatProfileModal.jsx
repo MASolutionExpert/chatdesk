@@ -38,6 +38,7 @@ import { FolderOpen, Search } from "../../icons/lucide.js";
 import { useFocusTrap } from "../../hooks/useFocusTrap.js";
 import { isCallSupported } from "../../utils/callCapabilities.js";
 import { useI18n } from "../../i18n/index.js";
+import { formatCompactCount } from "../../utils/numerals.js";
 
 const MEMBERS_BATCH_SIZE = 10;
 
@@ -498,12 +499,10 @@ export default function ChatProfileModal({
           ) : null}
           {isGroup || isChannel ? (
             <p
-              className={`mt-1 whitespace-nowrap text-slate-500 dark:text-slate-400 ${
-                membersCount >= 1_000_000 ? "text-[10px] sm:text-xs" : "text-xs"
-              }`}
+              className="mt-1 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400"
             >
               {t("modals.profile.membersCount", {
-                count: membersCount.toLocaleString("en-US"),
+                count: formatCompactCount(membersCount || 0),
               })}
             </p>
           ) : null}

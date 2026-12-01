@@ -1,4 +1,5 @@
 import { readAppMeta } from "../lib/appMeta.js";
+import { fetchLatestGitHubTag, compareVersions } from "../lib/versionCheck.js";
 
 function registerAppRoutes(app, deps) {
   const {
@@ -100,6 +101,61 @@ function registerAppRoutes(app, deps) {
   // the authority: non-owner sessions (admins, operators, users, anonymous)
   // get 403/401 and the client never shows the popup or the settings entry
   // for them.
+  // ─── Update check (OWNER-ONLY) ─────────────────────────────────────────
+  //
+  // The browser no longer talks to api.github.com directly: the whole
+  // "Check for updates" round-trip runs server-side so the running app has
+  // zero browser-facing third-party dependencies and the instance's visitor
+  // IPs are never leaked to GitHub. Same channel rule as the old client-side
+  // implementation: stable installs only see stable tags, dev installs may
+  // follow prereleases.
+  app.get("/api/app/update-check", async (req, res) => {
+    const rawSession = getSessionFromRequest ? getSessionFromRequest(req) : null;
+    const session =
+      rawSession && typeof rawSession.then === "function"
+        ? await rawSession
+        : rawSession;
+    if (!session || !session.id) {
+      return res.status(401).json({ error: "Not authenticated." });
+    }
+    const rawIsOwner = typeof isUserOwner === "function" ? isUserOwner(session.id) : false;
+    const isOwner =
+      rawIsOwner && typeof rawIsOwner.then === "function" ? await rawIsOwner : rawIsOwner;
+    if (!isOwner) {
+      return res.status(403).json({ error: "Owner access required.", code: "owner_only" });
+    }
+
+    const appMeta = readAppMeta({ fs, path, projectRootDir });
+    const owner = String(appMeta.repository?.owner || "").trim();
+    const repo = String(appMeta.repository?.repo || "").trim();
+    if (!owner || !repo) {
+      return res.status(404).json({ error: "GitHub repository information is not configured." });
+    }
+
+    try {
+      const latestTag = await fetchLatestGitHubTag({
+        owner,
+        repo,
+        channel: appMeta.channel,
+        fetchImpl: deps.versionCheckFetch,
+      });
+      const comparison = compareVersions(latestTag.normalizedTag, appMeta.normalizedVersion);
+      res.json({
+        currentVersion: appMeta.normalizedVersion,
+        latestVersion: latestTag.normalizedTag,
+        latestTag: latestTag.rawTag,
+        status: comparison > 0 ? "update-available" : "up-to-date",
+        repository: appMeta.repository,
+      });
+    } catch (error) {
+      res.status(502).json({
+        error:
+          error?.message ||
+          "The update check could not reach the repository.",
+      });
+    }
+  });
+
   app.get("/api/app/whats-new", async (req, res) => {
     const rawSession = getSessionFromRequest ? getSessionFromRequest(req) : null;
     const session =

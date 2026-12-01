@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# chatdesk-deploy-version: 1.7.0
+# chatdesk-deploy-version: 2.0.0-dev.1
 
 set -uo pipefail
 
@@ -47,7 +47,6 @@ handle_interrupt() {
 trap 'handle_interrupt' INT TERM
 trap 'handle_exit' EXIT
 
-APP_NAME="chatdesk"
 INSTALL_DIR="/opt/chatdesk"
 LOG_FILE="/opt/chatdesk/logs/install.log"
 DATA_COMMAND_LAUNCHER="${DATA_COMMAND_LAUNCHER:-${INSTALL_DIR}/scripts/run-data-command.sh}"
@@ -71,15 +70,11 @@ NGINX_ENABLED_FILE="/etc/nginx/sites-enabled/chatdesk"
 DEFAULT_SERVER_PORT="5174"
 DEFAULT_CLIENT_PORT="80"
 DEFAULT_WORKER_PORT="8080"
-DEFAULT_FILE_UPLOAD="true"
-DEFAULT_FILE_UPLOAD_MAX_SIZE_MB="25"
 DEFAULT_MAX_UPLOAD_MB="75"
-DEFAULT_RETENTION_DAYS="7"
-DEFAULT_TEXT_RETENTION_DAYS="0"
-DEFAULT_SIGN_UP="true"
-DEFAULT_CHAT_VOICE_WAVEFORM_MAX_DECODE_MB="5"
-DEFAULT_CHAT_VOICE_WAVEFORM_MAX_DECODE_SECONDS="480"
 NODE_MAJOR="24"
+# package.json engines floor: node >=24.18.0 (used for a soft warning only —
+# minor availability on mirrors varies, so we do not hard-fail on it).
+NODE_MINOR_FLOOR="18"
 _repo_url_path="${REPO_URL#*github.com/}"
 _repo_url_path="${_repo_url_path%.git}"
 SCRIPT_REMOTE_URL="${SCRIPT_REMOTE_URL:-https://raw.githubusercontent.com/${_repo_url_path}/${REPO_BRANCH}/scripts/install.sh}"
@@ -106,12 +101,14 @@ DOMAIN_GROUPS=()
 MANUAL_CERT_GROUP_FULLCHAIN_PATHS=()
 MANUAL_CERT_GROUP_PRIVKEY_PATHS=()
 CERTBOT_EMAIL=""
-DEFAULT_DB_CLIENT="postgres"
 DEFAULT_POSTGRES_HOST="127.0.0.1"
 DEFAULT_POSTGRES_PORT="5432"
 DEFAULT_POSTGRES_DB="chatdesk"
 DEFAULT_POSTGRES_USER="postgres"
-DEFAULT_POSTGRES_PASSWORD="postgres"
+# No default password: PostgreSQL must never be provisioned with the known
+# "postgres" default. A strong password is generated when the user does not
+# type one in (see prompt_database_choice / sync_values_from_env).
+DEFAULT_POSTGRES_PASSWORD=""
 DEFAULT_POSTGRES_URL=""
 DEFAULT_POSTGRES_SSL="false"
 POSTGRES_URL=""
@@ -119,19 +116,12 @@ POSTGRES_SSL="false"
 SERVER_PORT="$DEFAULT_SERVER_PORT"
 CLIENT_PORT="$DEFAULT_CLIENT_PORT"
 WORKER_PORT="$DEFAULT_WORKER_PORT"
-FILE_UPLOAD="$DEFAULT_FILE_UPLOAD"
 MAX_UPLOAD_MB="$DEFAULT_MAX_UPLOAD_MB"
-RETENTION_DAYS="$DEFAULT_RETENTION_DAYS"
-TEXT_RETENTION_DAYS="$DEFAULT_TEXT_RETENTION_DAYS"
-ACCOUNT_CREATION="$DEFAULT_SIGN_UP"
 NGINX_SERVER_NAME="_"
-CURRENT_ENV_FILE=""
 PROMPT_FD=0
 PROMPT_FD_OUT=1
 DB_BACKUP_PATH=""
 RESTORE_BACKUP_QUIET="no"
-LAST_UNZIP_OUTPUT=""
-LAST_UNZIP_STATUS=0
 SOURCE_MODE=""
 SOURCE_ZIP_PATH=""
 CERT_MODE="http"
@@ -233,8 +223,10 @@ SCRIPT_VERSION="$(resolve_script_version_for_path "$CURRENT_SCRIPT_PATH" 2>/dev/
 LAST_GLOBAL_COMMAND_VERSION=""
 
 log() {
-  local timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
-  local log_dir="$(dirname "$LOG_FILE")"
+  local timestamp
+  timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+  local log_dir
+  log_dir="$(dirname "$LOG_FILE")"
 
   printf "%b[CHATDESK] %s%b\n" "$COLOR_LOG" "$1" "$COLOR_RESET"
 
@@ -245,7 +237,8 @@ log() {
 
 
 ensure_log_dir() {
-  local log_dir="$(dirname "$LOG_FILE")"
+  local log_dir
+  log_dir="$(dirname "$LOG_FILE")"
   if [[ ! -d "$log_dir" ]]; then
     run_as_root mkdir -p "$log_dir" || return 1
     log "Created log directory: $log_dir"
@@ -263,12 +256,16 @@ ensure_log_dir() {
     if [[ -n "$SUDO" ]]; then
       $SUDO -n chown "$(id -u):$(id -g)" "$LOG_FILE" 2>/dev/null || true
     fi
-    chmod u+w "$LOG_FILE" 2>/dev/null || true
+    # 600: the installer log records command lines (even with redaction
+    # wrappers, older entries may contain material) — keep it private to the
+    # invoking user instead of world-readable 0644.
+    chmod 600 "$LOG_FILE" 2>/dev/null || run_as_root chmod 600 "$LOG_FILE" 2>/dev/null || true
   fi
 }
 
 warn() {
-  local timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+  local timestamp
+  timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
   printf "%b[%s] WARNING: %s%b\n" "$COLOR_WARN" "CHATDESK" "$*" "$COLOR_RESET" >&2
   if [[ -f "$LOG_FILE" ]]; then
     printf "[%s] [CHATDESK] WARNING: %s\n" "$timestamp" "$*" >> "$LOG_FILE" 2>/dev/null || true
@@ -276,7 +273,8 @@ warn() {
 }
 
 fail() {
-  local timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+  local timestamp
+  timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
   printf "%b[%s] ERROR: %s%b\n" "$COLOR_ERROR" "CHATDESK" "$*" "$COLOR_RESET" >&2
   if [[ -f "$LOG_FILE" ]]; then
     printf "[%s] [CHATDESK] ERROR: %s\n" "$timestamp" "$*" >> "$LOG_FILE" 2>/dev/null || true
@@ -365,7 +363,8 @@ print_success_frame() {
   if (( frame_width < 40 )); then
     print_plain_success_block "$title" "${lines[@]}"
     if [[ -f "$LOG_FILE" ]]; then
-      local timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+      local timestamp
+      timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
       printf "[%s] [CHATDESK] %s\n" "$timestamp" "$title" >> "$LOG_FILE" 2>/dev/null || true
       local line=""
       for line in "${lines[@]}"; do
@@ -403,7 +402,8 @@ print_success_frame() {
   printf "%b+%s+%b\n\n" "$COLOR_SUCCESS" "$border" "$COLOR_RESET"
 
   if [[ -f "$LOG_FILE" ]]; then
-    local timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+    local timestamp
+    timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
     printf "[%s] [CHATDESK] %s\n" "$timestamp" "$title" >> "$LOG_FILE" 2>/dev/null || true
     for line in "${lines[@]}"; do
       printf "[%s] [CHATDESK] %s\n" "$timestamp" "$line" >> "$LOG_FILE" 2>/dev/null || true
@@ -565,16 +565,9 @@ run_logged_quiet() {
 }
 
 run_unzip_capture() {
-  local output=""
-  local status=0
-  if output="$(run_as_root "$@" </dev/null 2>&1)"; then
-    status=0
-  else
-    status=$?
-  fi
-  LAST_UNZIP_OUTPUT="$output"
-  LAST_UNZIP_STATUS="$status"
-  [[ "$status" -eq 0 ]]
+  # Silence unzip output (stdout/stderr) but let its exit code propagate to
+  # the caller.
+  run_as_root "$@" </dev/null 2>&1
 }
 
 output_looks_password_related() {
@@ -1231,11 +1224,7 @@ prompt_cert_mode() {
 }
 
 database_backup_extension() {
-  if [[ "$DB_CLIENT" == "postgres" || "$DB_CLIENT" == "postgresql" || "$DB_CLIENT" == "pg" ]]; then
-    printf ".dump"
-    return 0
-  fi
-  printf ".db"
+  printf ".dump"
 }
 
 prompt_backup_path() {
@@ -1279,7 +1268,8 @@ select_backup_path() {
 }
 
 prompt_database_choice() {
-  DB_CLIENT="sqlite3"
+  # ChatDesk is PostgreSQL-only: there is no engine choice anymore.
+  DB_CLIENT="postgres"
   POSTGRES_HOST="$DEFAULT_POSTGRES_HOST"
   POSTGRES_PORT="$DEFAULT_POSTGRES_PORT"
   POSTGRES_DB="$DEFAULT_POSTGRES_DB"
@@ -1288,66 +1278,53 @@ prompt_database_choice() {
   POSTGRES_URL="$DEFAULT_POSTGRES_URL"
   POSTGRES_SSL="$DEFAULT_POSTGRES_SSL"
 
-  printf "\n%bSelect Database Engine:%b\n" "$COLOR_LOG" "$COLOR_RESET"
-  printf "  1) SQLite (Default)\n"
-  printf "  2) PostgreSQL (Recommended for +500 Users)\n"
+  printf "\n%bPostgreSQL Connection (required — ChatDesk runs on PostgreSQL only):%b\n" "$COLOR_LOG" "$COLOR_RESET"
 
-  local choice=""
-  while true; do
-    prompt_read "Choice [1-2] (default 1): " choice
-    choice="${choice:-1}"
-    case "$choice" in
-      1)
-        DB_CLIENT="sqlite3"
-        break
-        ;;
-      2)
-        DB_CLIENT="postgres"
-        prompt_read "PostgreSQL Host or URL [$DEFAULT_POSTGRES_HOST]: " POSTGRES_HOST
-        POSTGRES_HOST="${POSTGRES_HOST#"${POSTGRES_HOST%%[![:space:]]*}"}"
-        POSTGRES_HOST="${POSTGRES_HOST%"${POSTGRES_HOST##*[![:space:]]}"}"
-        POSTGRES_HOST="${POSTGRES_HOST:-$DEFAULT_POSTGRES_HOST}"
+  prompt_read "PostgreSQL Host or URL [$DEFAULT_POSTGRES_HOST]: " POSTGRES_HOST
+  POSTGRES_HOST="${POSTGRES_HOST#"${POSTGRES_HOST%%[![:space:]]*}"}"
+  POSTGRES_HOST="${POSTGRES_HOST%"${POSTGRES_HOST##*[![:space:]]}"}"
+  POSTGRES_HOST="${POSTGRES_HOST:-$DEFAULT_POSTGRES_HOST}"
 
-        if [[ "$POSTGRES_HOST" =~ ^postgres(ql)?:// ]]; then
-          POSTGRES_URL="$POSTGRES_HOST"
-          if [[ "$POSTGRES_URL" == *"sslmode=require"* || "$POSTGRES_URL" == *"ssl=true"* ]]; then
-            POSTGRES_SSL="true"
-          fi
-          break
-        fi
+  if [[ "$POSTGRES_HOST" =~ ^postgres(ql)?:// ]]; then
+    POSTGRES_URL="$POSTGRES_HOST"
+    if [[ "$POSTGRES_URL" == *"sslmode=require"* || "$POSTGRES_URL" == *"ssl=true"* ]]; then
+      POSTGRES_SSL="true"
+    fi
+    return 0
+  fi
 
-        prompt_read "PostgreSQL Port [$DEFAULT_POSTGRES_PORT]: " POSTGRES_PORT
-        POSTGRES_PORT="${POSTGRES_PORT#"${POSTGRES_PORT%%[![:space:]]*}"}"
-        POSTGRES_PORT="${POSTGRES_PORT%"${POSTGRES_PORT##*[![:space:]]}"}"
-        POSTGRES_PORT="${POSTGRES_PORT:-$DEFAULT_POSTGRES_PORT}"
+  prompt_read "PostgreSQL Port [$DEFAULT_POSTGRES_PORT]: " POSTGRES_PORT
+  POSTGRES_PORT="${POSTGRES_PORT#"${POSTGRES_PORT%%[![:space:]]*}"}"
+  POSTGRES_PORT="${POSTGRES_PORT%"${POSTGRES_PORT##*[![:space:]]}"}"
+  POSTGRES_PORT="${POSTGRES_PORT:-$DEFAULT_POSTGRES_PORT}"
 
-        prompt_read "PostgreSQL Database Name [$DEFAULT_POSTGRES_DB]: " POSTGRES_DB
-        POSTGRES_DB="${POSTGRES_DB#"${POSTGRES_DB%%[![:space:]]*}"}"
-        POSTGRES_DB="${POSTGRES_DB%"${POSTGRES_DB##*[![:space:]]}"}"
-        POSTGRES_DB="${POSTGRES_DB:-$DEFAULT_POSTGRES_DB}"
+  prompt_read "PostgreSQL Database Name [$DEFAULT_POSTGRES_DB]: " POSTGRES_DB
+  POSTGRES_DB="${POSTGRES_DB#"${POSTGRES_DB%%[![:space:]]*}"}"
+  POSTGRES_DB="${POSTGRES_DB%"${POSTGRES_DB##*[![:space:]]}"}"
+  POSTGRES_DB="${POSTGRES_DB:-$DEFAULT_POSTGRES_DB}"
 
-        prompt_read "PostgreSQL Username [$DEFAULT_POSTGRES_USER]: " POSTGRES_USER
-        POSTGRES_USER="${POSTGRES_USER#"${POSTGRES_USER%%[![:space:]]*}"}"
-        POSTGRES_USER="${POSTGRES_USER%"${POSTGRES_USER##*[![:space:]]}"}"
-        POSTGRES_USER="${POSTGRES_USER:-$DEFAULT_POSTGRES_USER}"
+  prompt_read "PostgreSQL Username [$DEFAULT_POSTGRES_USER]: " POSTGRES_USER
+  POSTGRES_USER="${POSTGRES_USER#"${POSTGRES_USER%%[![:space:]]*}"}"
+  POSTGRES_USER="${POSTGRES_USER%"${POSTGRES_USER##*[![:space:]]}"}"
+  POSTGRES_USER="${POSTGRES_USER:-$DEFAULT_POSTGRES_USER}"
 
-        prompt_read "PostgreSQL Password [$DEFAULT_POSTGRES_PASSWORD]: " POSTGRES_PASSWORD
-        POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$DEFAULT_POSTGRES_PASSWORD}"
+  # Never install with the well-known "postgres" default. Generate a
+  # strong password and let the user override it by typing one in.
+  local generated_pg_password=""
+  generated_pg_password="$(generate_secret_hex 2>/dev/null || od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  POSTGRES_PASSWORD="$generated_pg_password"
+  prompt_read "PostgreSQL Password [press Enter to keep the generated one]: " POSTGRES_PASSWORD
+  POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-$generated_pg_password}"
 
-        local default_ssl="no"
-        if [[ "$POSTGRES_HOST" != "127.0.0.1" && "$POSTGRES_HOST" != "0.0.0.0" && "$POSTGRES_HOST" != "localhost" ]]; then
-          default_ssl="yes"
-        fi
-        if [[ "$(prompt_yes_no "Enable SSL for PostgreSQL connection?" "$default_ssl")" == "yes" ]]; then
-          POSTGRES_SSL="true"
-        else
-          POSTGRES_SSL="false"
-        fi
-        break
-        ;;
-      *) printf "Choose 1 or 2.\n" ;;
-    esac
-  done
+  local default_ssl="no"
+  if [[ "$POSTGRES_HOST" != "127.0.0.1" && "$POSTGRES_HOST" != "0.0.0.0" && "$POSTGRES_HOST" != "localhost" ]]; then
+    default_ssl="yes"
+  fi
+  if [[ "$(prompt_yes_no "Enable SSL for PostgreSQL connection?" "$default_ssl")" == "yes" ]]; then
+    POSTGRES_SSL="true"
+  else
+    POSTGRES_SSL="false"
+  fi
 }
 
 prompt_install_backup_restore() {
@@ -1398,10 +1375,8 @@ install_required_packages() {
   if [[ "$SOURCE_MODE" == "offline" ]]; then
     required_pkgs+=(unzip)
   fi
-  if [[ "$DB_CLIENT" == "postgres" || "$DB_CLIENT" == "postgresql" || "$DB_CLIENT" == "pg" ]]; then
-    required_pkgs+=(postgresql-client)
-  fi
-  if [[ "$DB_CLIENT" == "postgres" && -z "$POSTGRES_URL" && ( "$POSTGRES_HOST" == "127.0.0.1" || "$POSTGRES_HOST" == "0.0.0.0" || "$POSTGRES_HOST" == "localhost" ) ]]; then
+  required_pkgs+=(postgresql-client)
+  if [[ -z "$POSTGRES_URL" && ( "$POSTGRES_HOST" == "127.0.0.1" || "$POSTGRES_HOST" == "0.0.0.0" || "$POSTGRES_HOST" == "localhost" ) ]]; then
     required_pkgs+=(postgresql postgresql-contrib)
   fi
   if [[ "$CERT_MODE" == "certbot" && "$DEPLOY_MODE" == "domain" ]]; then
@@ -1450,7 +1425,12 @@ ensure_nodejs_from_nodesource() {
   if command -v node &>/dev/null; then
     local current_major
     current_major="$(node -e 'process.stdout.write(String(process.versions.node.split(".")[0]))')"
+    local current_minor
+    current_minor="$(node -e 'process.stdout.write(String(process.versions.node.split(".")[1]))')"
     if (( current_major >= NODE_MAJOR )); then
+      if (( current_major == NODE_MAJOR && current_minor < NODE_MINOR_FLOOR )); then
+        warn "Node.js ${current_major}.${current_minor}.x is installed, which is below the ${NODE_MAJOR}.${NODE_MINOR_FLOOR} floor required by package.json engines. Continuing anyway — update Node.js at your convenience."
+      fi
       log "Node.js ${current_major}.x already installed. Skipping."
       return 0
     fi
@@ -1629,6 +1609,12 @@ ensure_service_user_exists() {
 
   # Install a passwordless sudoers drop-in so the service process can
   # control its own systemd unit and read nginx/service logs via sudo -n.
+  # NOTE: journalctl is deliberately NOT granted via sudo. The service user is
+  # already in the systemd-journal group, which grants full read access to the
+  # journal (systemLogs.js tries direct journalctl first). A sudoers rule like
+  # "journalctl -u chatdesk *" would let the service user run arbitrary
+  # journalctl flags as root (--vacuum-*, --file=, -D) and, on systemd < 254,
+  # escape through the root pager — a local root-escalation vector.
   local sudoers_drop_in="/etc/sudoers.d/chatdesk"
   local sudoers_content="# ChatDesk — allow the service user to control its own unit
 # and read privileged logs without a password.
@@ -1636,10 +1622,9 @@ ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE_NAME}
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl stop ${SERVICE_NAME}
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${WORKER_SERVICE_NAME}
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl stop ${WORKER_SERVICE_NAME}
-${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/journalctl -u ${SERVICE_NAME} *
-${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/journalctl -u ${WORKER_SERVICE_NAME} *
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/cat /var/log/nginx/error.log
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/cat /var/log/nginx/access.log
+${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/cat /opt/chatdesk/logs/install.log
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/nginx -t
 ${SERVICE_USER} ALL=(root) NOPASSWD: /usr/bin/systemctl reload nginx
 "
@@ -1842,6 +1827,18 @@ detect_install_branch() {
 # the complete change set (dependencies, migrations, client build, CLI sync,
 # systemd units, service restart and health verification).
 finalize_chatdesk_source_change() {
+  # The finalization pipeline runs db:migrate, and db:migrate refuses to run
+  # while the server is up (PostgreSQL is a single writer — migrations must
+  # not race a live server, the guard in server/scripts/migrate.js). The update and channel-switch
+  # options stop the service themselves BEFORE calling this pipeline, but the
+  # Rebuild option calls it directly: without this stop the rebuild always
+  # failed with "Refusing to run db:migrate while ChatDesk is running on
+  # port 5174". Stopping here makes every caller safe and is idempotent —
+  # a service already stopped by the update flow simply stays stopped.
+  if ! stop_chatdesk_services_for_data_commands; then
+    return 1
+  fi
+
   log "Installing dependencies..."
   install_chatdesk_dependencies || return 1
   ensure_vapid_keys || return 1
@@ -2292,7 +2289,8 @@ get_existing_env_value_with_fallback() {
 }
 
 bytes_to_mb_rounded_up() {
-  local bytes="$(printf "%s" "$1" | tr -d '[:space:]')"
+  local bytes
+  bytes="$(printf "%s" "$1" | tr -d '[:space:]')"
   if [[ -z "$bytes" || ! "$bytes" =~ ^[0-9]+$ ]]; then
     return 1
   fi
@@ -2330,23 +2328,53 @@ get_existing_env_mb_value_with_fallback() {
   printf "%s" "$default"
 }
 
+# Replace (or append) KEY=VALUE in a .env file WITHOUT ever passing the value
+# through argv. run_silent logs "Running: $*" to the install log and the argv
+# of a process is readable via /proc, so the secret is written to a 0600 temp
+# file and read back inside the root-run helper. The log only ever shows the
+# temp file path.
 replace_env_value() {
   local env_file="$1"
   local key="$2"
   local value="$3"
-  local escaped
-  escaped="$(printf '%s' "$value" | sed 's/[&/]/\\&/g')"
-  if grep -qE "^${key}=" "$env_file"; then
-    run_silent run_as_root sed -i "s|^${key}=.*|${key}=${escaped}|" "$env_file"
-  else
-    run_silent run_as_root bash -lc "printf '%s\n' '${key}=${escaped}' >> '$env_file'"
+  local value_file=""
+  local replace_script=""
+
+  value_file="$(mktemp)" || return 1
+  if ! printf '%s' "$value" > "$value_file"; then
+    rm -f "$value_file"
+    return 1
   fi
+  chmod 600 "$value_file" 2>/dev/null || true
+
+  # Escaping notes: the sed expression uses '|' as its delimiter and both
+  # '&' and backslash are special, so escape backslash first, then the
+  # delimiter/metacharacters. The append branch writes the RAW value (the
+  # previous implementation wrote the sed-escaped form, corrupting values
+  # containing '&' or '/').
+  replace_script="$(cat <<'CHATDESK_REPLACE_ENV_SCRIPT'
+env_file="$1"; key="$2"; value_file="$3"
+value="$(cat "$value_file")"
+escaped="$(printf '%s' "$value" | sed -e 's/\\/\\\\/g' -e 's/[&|]/\\&/g')"
+if grep -qE "^${key}=" "$env_file"; then
+  sed -i "s|^${key}=.*|${key}=${escaped}|" "$env_file"
+else
+  printf '%s\n' "${key}=${value}" >> "$env_file"
+fi
+CHATDESK_REPLACE_ENV_SCRIPT
+)"
+
+  if run_silent run_as_root bash -c "$replace_script" chatdesk-replace-env "$env_file" "$key" "$value_file"; then
+    rm -f "$value_file"
+    return 0
+  fi
+  rm -f "$value_file"
+  return 1
 }
 
 write_env_from_example() {
   local env_file="${INSTALL_DIR}/.env"
   write_env_fallback "$env_file" || return 1
-  CURRENT_ENV_FILE="$env_file"
 }
 
 # 32 random bytes as lowercase hex.
@@ -2436,18 +2464,14 @@ postgres_has_tables() {
   [[ "$count" == "1" ]]
 }
 
-is_postgres_client() {
-  [[ "$DB_CLIENT" == "postgres" || "$DB_CLIENT" == "postgresql" || "$DB_CLIENT" == "pg" ]]
-}
-
 # Ensure one secret exists in .env without ever rotating a live value.
 # Generation happens only when no keyed source exists anywhere:
 #  - a non-empty .env value always wins (never rotate live secrets);
 #  - a restored backup is authoritative (the server restores from the DB);
 #  - a reachable database holding the key is adopted, not replaced;
 #  - an existing database with tables is left for the server to restore from;
-#  - otherwise the database must be provably fresh (absent sqlite file, or
-#    reachable postgres with no tables).
+#  - otherwise the database must be provably fresh (reachable postgres with
+#    no tables).
 # Anything uncertain is left empty for the server, which applies the same
 ensure_env_secret() {
   local key="$1"
@@ -2460,40 +2484,26 @@ ensure_env_secret() {
   fi
 
   local generated=""
-  if is_postgres_client; then
-    local db_value=""
-    if db_value="$(read_postgres_secret "$key")"; then
-      replace_env_value "$env_file" "$key" "$db_value" || return 1
-      log "Adopted existing ${key} from the database."
-      return 0
-    fi
-    if postgres_has_tables; then
-      log "Existing PostgreSQL tables found; leaving ${key} for the server to restore from it."
-      return 0
-    fi
-    # Reachable and confirmed empty of tables means provably fresh.
-    if postgres_is_reachable; then
-      if [[ "$format" == "hex" ]]; then
-        generated="$(generate_secret_hex || true)"
-      else
-        generated="$(generate_secret_base64url || true)"
-      fi
-    else
-      log "PostgreSQL is not reachable; leaving ${key} for the server to resolve on first boot."
-      return 0
-    fi
-  else
-    local data_dir=""
-    data_dir="$(get_existing_env_value "DATA_DIR" "${INSTALL_DIR}/data")"
-    if [[ -f "${data_dir}/chatdesk.db" ]]; then
-      log "Existing SQLite database found; leaving ${key} for the server to restore from it."
-      return 0
-    fi
+  local db_value=""
+  if db_value="$(read_postgres_secret "$key")"; then
+    replace_env_value "$env_file" "$key" "$db_value" || return 1
+    log "Adopted existing ${key} from the database."
+    return 0
+  fi
+  if postgres_has_tables; then
+    log "Existing PostgreSQL tables found; leaving ${key} for the server to restore from it."
+    return 0
+  fi
+  # Reachable and confirmed empty of tables means provably fresh.
+  if postgres_is_reachable; then
     if [[ "$format" == "hex" ]]; then
       generated="$(generate_secret_hex || true)"
     else
       generated="$(generate_secret_base64url || true)"
     fi
+  else
+    log "PostgreSQL is not reachable; leaving ${key} for the server to resolve on first boot."
+    return 0
   fi
 
   if [[ -z "$generated" ]]; then
@@ -2531,6 +2541,11 @@ write_env_fallback() {
   existing_public_key="$(get_existing_env_value "VAPID_PUBLIC_KEY" "")"
   existing_private_key="$(get_existing_env_value "VAPID_PRIVATE_KEY" "")"
   existing_subject="$(get_existing_env_value "VAPID_SUBJECT" "mailto:admin@example.com")"
+  # Secrets are NEVER interpolated into this heredoc (it would land in the
+  # install log via run_silent's "Running: $*" line and in /proc argv).
+  # Placeholder tokens are written first, then replace_env_value substitutes
+  # each secret from a 0600 temp file. Non-secret values (ports, hosts) stay
+  # inline because they are harmless to log.
   run_silent run_as_root bash -lc "cat > '$env_file' <<'EOF'
 # Server Configuration
 SERVER_PORT=${SERVER_PORT}
@@ -2540,29 +2555,29 @@ CLIENT_PORT=${CLIENT_PORT}
 APP_ENV=production
 
 # Database Configuration
-DB_CLIENT=${DB_CLIENT:-sqlite3}
+DB_CLIENT=postgres
 POSTGRES_HOST=${POSTGRES_HOST:-127.0.0.1}
 POSTGRES_PORT=${POSTGRES_PORT:-5432}
 POSTGRES_DB=${POSTGRES_DB:-chatdesk}
 POSTGRES_USER=${POSTGRES_USER:-postgres}
-POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
-POSTGRES_URL=${POSTGRES_URL:-}
+POSTGRES_PASSWORD=__CHATDESK_PLACEHOLDER_POSTGRES_PASSWORD__
+POSTGRES_URL=__CHATDESK_PLACEHOLDER_POSTGRES_URL__
 POSTGRES_SSL=${POSTGRES_SSL:-false}
 
 # Security & Encryption
 # Generated during install when safe to do so, otherwise auto-generated by
 # the server on first boot if left empty. Never edited while set: rotating
 # these would orphan encrypted data and desync the media worker.
-STORAGE_ENCRYPTION_KEY=${existing_storage_encryption_key}
+STORAGE_ENCRYPTION_KEY=__CHATDESK_PLACEHOLDER_STORAGE_ENCRYPTION_KEY__
 # Token gating the local-only admin endpoint. Same generation rules as above.
-ADMIN_API_TOKEN=${existing_admin_api_token}
+ADMIN_API_TOKEN=__CHATDESK_PLACEHOLDER_ADMIN_API_TOKEN__
 # Shared secret authenticating server <-> media worker callbacks.
-WEBHOOK_SECRET=${existing_webhook_secret}
+WEBHOOK_SECRET=__CHATDESK_PLACEHOLDER_WEBHOOK_SECRET__
 
 # Push Notifications
-VAPID_PUBLIC_KEY=${existing_public_key}
-VAPID_PRIVATE_KEY=${existing_private_key}
-VAPID_SUBJECT=${existing_subject}
+VAPID_PUBLIC_KEY=__CHATDESK_PLACEHOLDER_VAPID_PUBLIC_KEY__
+VAPID_PRIVATE_KEY=__CHATDESK_PLACEHOLDER_VAPID_PRIVATE_KEY__
+VAPID_SUBJECT=__CHATDESK_PLACEHOLDER_VAPID_SUBJECT__
 
 # Media Processing Worker
 WORKER_PORT=${WORKER_PORT}
@@ -2573,22 +2588,56 @@ WEBHOOK_URL=http://127.0.0.1:${SERVER_PORT}/api/uploads/webhook/processed
 # limits, remote channel, client tuning, push proxy, etc.) are configured from
 # the in-app Admin Panel after installation.
 EOF" || return 1
+  # Substitute the placeholders with the real values (never via argv).
+  # POSTGRES_PASSWORD must never fall back to a known default ("postgres"):
+  # generate a strong one when the value is empty.
+  replace_env_value "$env_file" "POSTGRES_PASSWORD" "${POSTGRES_PASSWORD:-$(generate_secret_hex 2>/dev/null || od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')}" || return 1
+  replace_env_value "$env_file" "POSTGRES_URL" "${POSTGRES_URL:-}" || return 1
+  replace_env_value "$env_file" "STORAGE_ENCRYPTION_KEY" "$existing_storage_encryption_key" || return 1
+  replace_env_value "$env_file" "ADMIN_API_TOKEN" "$existing_admin_api_token" || return 1
+  replace_env_value "$env_file" "WEBHOOK_SECRET" "$existing_webhook_secret" || return 1
+  replace_env_value "$env_file" "VAPID_PUBLIC_KEY" "$existing_public_key" || return 1
+  replace_env_value "$env_file" "VAPID_PRIVATE_KEY" "$existing_private_key" || return 1
   if [[ -n "$CERTBOT_EMAIL" ]]; then
     replace_env_value "$env_file" "VAPID_SUBJECT" "mailto:${CERTBOT_EMAIL}" || return 1
+  else
+    replace_env_value "$env_file" "VAPID_SUBJECT" "${existing_subject}" || return 1
   fi
+  # .env holds every generated secret — never world-readable, even for the
+  # window between this write and the later apply_ownership pass.
+  run_silent run_as_root chmod 600 "$env_file" || true
   if [[ "${ENABLE_COTURN:-no}" == "yes" ]]; then
     local turn_host="${COTURN_EXTERNAL_IP:-127.0.0.1}"
     if [[ "${DEPLOY_MODE:-}" == "domain" && ${#DOMAIN_NAMES[@]} -gt 0 ]]; then
       turn_host="${DOMAIN_NAMES[0]}"
     fi
-    run_silent run_as_root bash -lc "cat >> '$env_file' <<EOF
+    local turn_value_file=""
+    local turn_script=""
+    turn_value_file="$(mktemp)" || return 1
+    if ! printf '%s' "${COTURN_PASSWORD:-}" > "$turn_value_file"; then
+      rm -f "$turn_value_file"
+      return 1
+    fi
+    chmod 600 "$turn_value_file" 2>/dev/null || true
+    turn_script="$(cat <<'CHATDESK_TURN_ENV_SCRIPT'
+env_file="$1"; credential_file="$2"; turn_host="$3"; turn_port="$4"; turn_user="$5"
+turn_password="$(cat "$credential_file")"
+cat >> "$env_file" <<EOF
 
 # WebRTC / Voice & Video Calls (Coturn Relay)
-TURN_STUN_URL=\"stun:${turn_host}:${COTURN_PORT}\"
-TURN_URL=\"turn:${turn_host}:${COTURN_PORT}\"
-TURN_USERNAME=\"${COTURN_USER}\"
-TURN_CREDENTIAL=\"${COTURN_PASSWORD}\"
-EOF" || return 1
+TURN_STUN_URL="stun:${turn_host}:${turn_port}"
+TURN_URL="turn:${turn_host}:${turn_port}"
+TURN_USERNAME="${turn_user}"
+TURN_CREDENTIAL="${turn_password}"
+EOF
+CHATDESK_TURN_ENV_SCRIPT
+)"
+    if run_silent run_as_root bash -c "$turn_script" chatdesk-turn-env "$env_file" "$turn_value_file" "$turn_host" "${COTURN_PORT}" "${COTURN_USER}"; then
+      rm -f "$turn_value_file"
+    else
+      rm -f "$turn_value_file"
+      return 1
+    fi
   fi
   log "Wrote environment config to ${env_file}."
 }
@@ -2607,14 +2656,8 @@ ensure_vapid_keys() {
     log "Backup was restored; leaving VAPID keys for the server to restore from the database."
     return 0
   fi
-  if is_postgres_client && postgres_has_tables; then
+  if postgres_has_tables; then
     log "Existing PostgreSQL tables found; leaving VAPID keys for the server to restore from the database."
-    return 0
-  fi
-  local data_dir=""
-  data_dir="$(get_existing_env_value "DATA_DIR" "${INSTALL_DIR}/data")"
-  if ! is_postgres_client && [[ -f "${data_dir}/chatdesk.db" ]]; then
-    log "Existing SQLite database found; leaving VAPID keys for the server to restore from the database."
     return 0
   fi
   log "Generating VAPID keys..."
@@ -2688,36 +2731,46 @@ open_env_editor() {
 }
 
 sync_values_from_env() {
-  local env_file="$INSTALL_DIR/.env"
   SERVER_PORT="$(get_existing_env_value_with_fallback "SERVER_PORT" "PORT" "$DEFAULT_SERVER_PORT")"
   CLIENT_PORT="$(get_existing_env_value "CLIENT_PORT" "$DEFAULT_CLIENT_PORT")"
-  FILE_UPLOAD="$(get_existing_env_value "FILE_UPLOAD" "$DEFAULT_FILE_UPLOAD")"
   MAX_UPLOAD_MB="$(get_existing_env_mb_value_with_fallback "FILE_UPLOAD_MAX_TOTAL_SIZE_MB" "FILE_UPLOAD_MAX_TOTAL_SIZE" "$DEFAULT_MAX_UPLOAD_MB")"
-  RETENTION_DAYS="$(get_existing_env_value "MESSAGE_FILE_RETENTION" "$DEFAULT_RETENTION_DAYS")"
-  TEXT_RETENTION_DAYS="$(get_existing_env_value "MESSAGE_TEXT_RETENTION" "$DEFAULT_TEXT_RETENTION_DAYS")"
-  ACCOUNT_CREATION="$(get_existing_env_value_with_fallback "SIGN_UP" "ACCOUNT_CREATION" "$DEFAULT_SIGN_UP")"
-  DB_CLIENT="$(get_existing_env_value "DB_CLIENT" "$DEFAULT_DB_CLIENT")"
+  # ChatDesk is PostgreSQL-only: DB_CLIENT is always postgres, regardless of
+  # what a legacy .env may still contain.
+  DB_CLIENT="postgres"
   POSTGRES_HOST="$(get_existing_env_value "POSTGRES_HOST" "$DEFAULT_POSTGRES_HOST")"
   POSTGRES_PORT="$(get_existing_env_value "POSTGRES_PORT" "$DEFAULT_POSTGRES_PORT")"
   POSTGRES_DB="$(get_existing_env_value "POSTGRES_DB" "$DEFAULT_POSTGRES_DB")"
   POSTGRES_USER="$(get_existing_env_value "POSTGRES_USER" "$DEFAULT_POSTGRES_USER")"
-  POSTGRES_PASSWORD="$(get_existing_env_value "POSTGRES_PASSWORD" "$DEFAULT_POSTGRES_PASSWORD")"
+  # Keep the existing .env password; if there is none, generate a strong one
+  # (ensure_local_postgres_setup provisions the role with this value).
+  POSTGRES_PASSWORD="$(get_existing_env_value "POSTGRES_PASSWORD" "")"
+  if [[ -z "$POSTGRES_PASSWORD" ]]; then
+    POSTGRES_PASSWORD="$(generate_secret_hex 2>/dev/null || od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')"
+  fi
   POSTGRES_URL="$(get_existing_env_value "POSTGRES_URL" "$DEFAULT_POSTGRES_URL")"
   POSTGRES_SSL="$(get_existing_env_value "POSTGRES_SSL" "$DEFAULT_POSTGRES_SSL")"
-  CURRENT_ENV_FILE="$env_file"
 }
 
 ensure_local_postgres_setup() {
   sync_values_from_env
-  if [[ "$DB_CLIENT" != "postgres" && "$DB_CLIENT" != "postgresql" && "$DB_CLIENT" != "pg" ]]; then
-    return 0
-  fi
   if [[ -n "$POSTGRES_URL" ]]; then
     if [[ "$POSTGRES_URL" != *"@127.0.0.1"* && "$POSTGRES_URL" != *"@localhost"* && "$POSTGRES_URL" != *"@0.0.0.0"* ]]; then
+      # Remote PostgreSQL via URL: fail fast when unreachable.
+      if ! postgres_is_reachable; then
+        warn "PostgreSQL is not reachable through the configured POSTGRES_URL."
+        warn "ChatDesk requires PostgreSQL. Check the URL/credentials (or start the database) and retry."
+        return 1
+      fi
       return 0
     fi
   fi
   if [[ "$POSTGRES_HOST" != "127.0.0.1" && "$POSTGRES_HOST" != "0.0.0.0" && "$POSTGRES_HOST" != "localhost" ]]; then
+    # Remote PostgreSQL via host/port: fail fast when unreachable.
+    if ! postgres_is_reachable; then
+      warn "PostgreSQL is not reachable at ${POSTGRES_HOST}:${POSTGRES_PORT}."
+      warn "ChatDesk requires PostgreSQL. Check POSTGRES_HOST/PORT/DB/USER/PASSWORD (and SSL) and retry."
+      return 1
+    fi
     return 0
   fi
 
@@ -2753,14 +2806,27 @@ ensure_local_postgres_setup() {
   role_exists="$(run_as_root sudo -u postgres psql -t -A -c \
     "SELECT 1 FROM pg_roles WHERE rolname = '${safe_user_literal}';" 2>/dev/null || true)"
   role_exists="$(printf '%s' "$role_exists" | tr -d '[:space:]')"
+  # The SQL (containing the password) is written to a 0600 temp file and piped
+  # via STDIN — never passed through argv, which run_silent would log and
+  # /proc would expose.
+  local role_sql_file=""
+  role_sql_file="$(mktemp)" || return 1
+  chmod 600 "$role_sql_file" 2>/dev/null || true
   if [[ "$role_exists" != "1" ]]; then
-    run_silent run_as_root sudo -u postgres psql -v ON_ERROR_STOP=1 -c \
-      "CREATE ROLE \"${safe_user}\" WITH LOGIN PASSWORD '${safe_pass}';" || return 1
+    cat > "$role_sql_file" <<EOF
+CREATE ROLE "${safe_user}" WITH LOGIN PASSWORD '${safe_pass}';
+EOF
   else
     # Ensure password is set / updated for existing role
-    run_silent run_as_root sudo -u postgres psql -v ON_ERROR_STOP=1 -c \
-      "ALTER ROLE \"${safe_user}\" WITH LOGIN PASSWORD '${safe_pass}';" || return 1
+    cat > "$role_sql_file" <<EOF
+ALTER ROLE "${safe_user}" WITH LOGIN PASSWORD '${safe_pass}';
+EOF
   fi
+  if ! run_silent run_as_root bash -c 'sudo -u postgres psql -v ON_ERROR_STOP=1 < "$1"' chatdesk-pg-role "$role_sql_file"; then
+    rm -f "$role_sql_file"
+    return 1
+  fi
+  rm -f "$role_sql_file"
 
   # Create database if it does not exist
   local db_exists
@@ -3017,10 +3083,63 @@ write_full_env_with_defaults() {
   write_env_from_example || return 1
 }
 
+# Ownership model (security hardening):
+#   * ALL code under ${INSTALL_DIR} (server/, client/, worker/, scripts/,
+#     node_modules, client/dist, .git, systemd-launcher sources) is owned by
+#     root:root and world-readable/executable. npm installs, builds, git
+#     fetch/pull and migrations are therefore run AS ROOT over a root-owned
+#     tree: a compromise of the service user can no longer tamper with the
+#     code the installer/global command later executes with root privileges
+#     (npm lifecycle scripts, git hooks, migrations). Root-run steps stay
+#     root-run BY DESIGN under this model.
+#   * The service user owns only what it must write at runtime:
+#       - DATA_DIR (default ${INSTALL_DIR}/data; uploads, db, backups)
+#       - ${INSTALL_DIR}/logs
+#       - ${INSTALL_DIR}/.env (the server materializes generated secrets
+#         into .env on first boot, so the file stays service-user-writable
+#         and 0600).
+#   * The safe.directory entry is kept for root's git config: during the
+#     one-time transition on existing installs the tree is still
+#     chatdesk-owned when git fetch/pull runs (before apply_ownership
+#     re-roots it), and git refuses "dubious ownership" trees without it.
+#     Once the tree is root-owned the entry grants nothing extra.
 apply_ownership() {
-  log "Ensuring service user file ownership..."
-  run_silent run_as_root chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "$INSTALL_DIR" || return 1
-  run_silent run_as_root git config --global --add safe.directory "$INSTALL_DIR" || return 1
+  log "Ensuring root-owned code tree and service-user data ownership..."
+  run_silent run_as_root chown -R "root:root" "$INSTALL_DIR" || return 1
+  # World-readable/executable code so the service user (and nginx) can run
+  # it; write access stays root-only (u+rwX).
+  run_silent run_as_root chmod -R "u+rwX,go+rX" "$INSTALL_DIR" || return 1
+  run_silent run_as_root git config --global --add safe.directory "$INSTALL_DIR" || true
+
+  # Runtime-writable areas go back to the service user.
+  run_silent run_as_root mkdir -p "${INSTALL_DIR}/data" "${INSTALL_DIR}/logs" || return 1
+  run_silent run_as_root chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${INSTALL_DIR}/data" "${INSTALL_DIR}/logs" || return 1
+  run_silent run_as_root chmod 700 "${INSTALL_DIR}/data" || true
+  run_silent run_as_root chmod 755 "${INSTALL_DIR}/logs" || true
+  # Honor a customized DATA_DIR from .env (must be writable by the service).
+  local service_data_dir=""
+  service_data_dir="$(get_existing_env_value "DATA_DIR" "${INSTALL_DIR}/data")"
+  if [[ -n "$service_data_dir" \
+    && "$service_data_dir" != "${INSTALL_DIR}/data" \
+    && -d "$service_data_dir" \
+    && "$service_data_dir" != "/" && "$service_data_dir" != "/opt" \
+    && "$service_data_dir" != "$INSTALL_DIR" ]]; then
+    run_silent run_as_root chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "$service_data_dir" || true
+    run_silent run_as_root chmod 700 "$service_data_dir" || true
+  fi
+  # .env stays service-user-writable (the server writes generated secrets
+  # into it) and private.
+  if [[ -f "${INSTALL_DIR}/.env" ]]; then
+    run_silent run_as_root chown "${SERVICE_USER}:${SERVICE_GROUP}" "${INSTALL_DIR}/.env" || true
+    run_silent run_as_root chmod 600 "${INSTALL_DIR}/.env" || true
+  fi
+  # The recursive chown/chmod above reset the install log to root:root 0644;
+  # restore invoking-user ownership (streaming tee appends as that user) and
+  # keep it 0600 — it records installer command lines.
+  if [[ -f "$LOG_FILE" ]]; then
+    run_as_root chown "$(id -u):$(id -g)" "$LOG_FILE" 2>/dev/null || true
+    run_as_root chmod 600 "$LOG_FILE" 2>/dev/null || true
+  fi
 }
 
 # Wait for the server to materialize generated secrets on first boot.
@@ -3043,10 +3162,104 @@ wait_for_server_secrets() {
   return 1
 }
 
+# ─── Node.js heap sizing ────────────────────────────────────────────────────
+# Without --max-old-space-size, Node.js caps its JavaScript heap at ~half of
+# physical RAM on small machines (4 GB server → ~2.1 GB ceiling). The other
+# half of the RAM stays unreachable for the app no matter how idle the system
+# is, and busy servers die with "JavaScript heap out of memory" while GBs are
+# still free. These helpers detect total RAM and derive explicit, larger
+# ceilings for the server and media worker, always leaving headroom for the
+# OS, PostgreSQL and native add-ons (sharp/libvips use memory OUTSIDE the
+# V8 heap). Ceilings are not reservations — the heap only grows under load.
+CHATDESK_MEMINFO_FILE="${CHATDESK_MEMINFO_FILE:-/proc/meminfo}"
+
+detect_total_ram_mb() {
+  local kb=""
+  if [[ -r "$CHATDESK_MEMINFO_FILE" ]]; then
+    kb="$(awk '/^MemTotal:/ {print $2; exit}' "$CHATDESK_MEMINFO_FILE" 2>/dev/null || true)"
+  fi
+  if [[ -z "$kb" ]] && have_cmd getconf; then
+    local pages page_size
+    pages="$(getconf _PHYS_PAGES 2>/dev/null || true)"
+    page_size="$(getconf PAGE_SIZE 2>/dev/null || true)"
+    if [[ -n "$pages" && -n "$page_size" && "$pages" =~ ^[0-9]+$ && "$page_size" =~ ^[0-9]+$ ]]; then
+      kb=$(( pages * page_size / 1024 ))
+    fi
+  fi
+  if [[ ! "$kb" =~ ^[0-9]+$ ]] || (( kb <= 0 )); then
+    printf "0"
+    return 0
+  fi
+  printf "%s" "$(( kb / 1024 ))"
+}
+
+# Pure: given total RAM in MB, echo "<server_mb> <worker_mb>".
+# "0 0" means "too little RAM to override — keep Node's own default",
+# which is the protective choice on tiny boxes.
+compute_heap_sizes_mb() {
+  local total_mb="$1"
+  if [[ ! "$total_mb" =~ ^[0-9]+$ ]] || (( total_mb <= 1024 )); then
+    printf "0 0"
+    return 0
+  fi
+  local server=$(( total_mb * 65 / 100 ))
+  local worker=$(( total_mb * 15 / 100 ))
+  if (( worker < 256 )); then worker=256; fi
+  if (( worker > 1024 )); then worker=1024; fi
+  printf "%s %s" "$server" "$worker"
+}
+
+# Sets SERVER_MAX_OLD_SPACE_MB / WORKER_MAX_OLD_SPACE_MB (empty = keep Node
+# default). Explicit admin overrides in .env win:
+#   CHATDESK_SERVER_MAX_OLD_SPACE_MB=...
+#   CHATDESK_WORKER_MAX_OLD_SPACE_MB=...
+configure_node_heap_flags() {
+  SERVER_MAX_OLD_SPACE_MB=""
+  WORKER_MAX_OLD_SPACE_MB=""
+
+  local total_mb heap_defaults default_server default_worker
+  total_mb="$(detect_total_ram_mb)"
+  heap_defaults="$(compute_heap_sizes_mb "$total_mb")"
+  default_server="${heap_defaults%% *}"
+  default_worker="${heap_defaults##* }"
+
+  local override_server override_worker
+  override_server="$(get_existing_env_value "CHATDESK_SERVER_MAX_OLD_SPACE_MB" "" | tr -d '[:space:]')"
+  override_worker="$(get_existing_env_value "CHATDESK_WORKER_MAX_OLD_SPACE_MB" "" | tr -d '[:space:]')"
+  if [[ "$override_server" =~ ^[0-9]+$ ]] && (( override_server > 0 )); then
+    SERVER_MAX_OLD_SPACE_MB="$override_server"
+  else
+    SERVER_MAX_OLD_SPACE_MB="$default_server"
+  fi
+  if [[ "$override_worker" =~ ^[0-9]+$ ]] && (( override_worker > 0 )); then
+    WORKER_MAX_OLD_SPACE_MB="$override_worker"
+  else
+    WORKER_MAX_OLD_SPACE_MB="$default_worker"
+  fi
+
+  if [[ -n "$SERVER_MAX_OLD_SPACE_MB" && "$SERVER_MAX_OLD_SPACE_MB" != "0" ]]; then
+    log "Node heap ceiling: server ${SERVER_MAX_OLD_SPACE_MB} MB, worker ${WORKER_MAX_OLD_SPACE_MB} MB (detected ${total_mb} MB RAM)."
+  else
+    log "RAM too small to override the Node heap ceiling — keeping Node.js defaults."
+    SERVER_MAX_OLD_SPACE_MB=""
+    WORKER_MAX_OLD_SPACE_MB=""
+  fi
+  return 0
+}
+
 configure_systemd_service() {
   log "Creating systemd service at ${SERVICE_FILE}..."
   if [[ -z "$NODE_EXEC_PATH" ]]; then
     resolve_node_exec_path || return 1
+  fi
+  configure_node_heap_flags || true
+  local server_exec_line="${NODE_EXEC_PATH} ${INSTALL_DIR}/server/index.js"
+  local worker_exec_line="${NODE_EXEC_PATH} ${INSTALL_DIR}/worker/index.js"
+  if [[ -n "$SERVER_MAX_OLD_SPACE_MB" ]]; then
+    server_exec_line="${NODE_EXEC_PATH} --max-old-space-size=${SERVER_MAX_OLD_SPACE_MB} ${INSTALL_DIR}/server/index.js"
+  fi
+  if [[ -n "$WORKER_MAX_OLD_SPACE_MB" ]]; then
+    worker_exec_line="${NODE_EXEC_PATH} --max-old-space-size=${WORKER_MAX_OLD_SPACE_MB} ${INSTALL_DIR}/worker/index.js"
   fi
   if ! run_silent run_as_root tee "$SERVICE_FILE" >/dev/null <<EOF
 [Unit]
@@ -3059,7 +3272,7 @@ User=${SERVICE_USER}
 Group=${SERVICE_GROUP}
 EnvironmentFile=${INSTALL_DIR}/.env
 WorkingDirectory=${INSTALL_DIR}/server
-ExecStart=${NODE_EXEC_PATH} ${INSTALL_DIR}/server/index.js
+ExecStart=${server_exec_line}
 Restart=on-failure
 RestartSec=5
 
@@ -3082,7 +3295,7 @@ User=${SERVICE_USER}
 Group=${SERVICE_GROUP}
 EnvironmentFile=${INSTALL_DIR}/.env
 WorkingDirectory=${INSTALL_DIR}/worker
-ExecStart=${NODE_EXEC_PATH} ${INSTALL_DIR}/worker/index.js
+ExecStart=${worker_exec_line}
 Restart=on-failure
 RestartSec=5
 
@@ -3113,6 +3326,12 @@ write_nginx_site_config() {
   local acme_block=""
   local redirect_server_block=""
   local config_body=""
+  # Referenced by the :80 redirect/ACME server blocks below. Under set -u an
+  # unassigned variable aborts the $(cat <<EOF) subshell and silently yields
+  # an EMPTY redirect block — losing both the HTTP→HTTPS redirect and the
+  # port-80 ACME webroot that the lego HTTP-01 renewal of the 6-day IP
+  # certificate depends on.
+  local server_name_line="server_name ${NGINX_SERVER_NAME};"
   local listen_line="listen ${CLIENT_PORT} default_server;"
   local alternate_listen_line="listen ${CLIENT_PORT};"
   local domain_group_csv=""
@@ -3121,6 +3340,11 @@ write_nginx_site_config() {
   local cert_line_path="$cert_path"
   local key_line_path="$key_path"
   local current_listen_line=""
+  # nginx add_header directives do NOT inherit into a location that defines its
+  # own (the /api/events block sets X-Accel-Buffering), so HSTS must also be
+  # emitted inside that location. Empty in http mode (never on the :80 block).
+  local hsts_events_line=""
+  [[ "$mode" == "ssl" ]] && hsts_events_line='    add_header Strict-Transport-Security "max-age=15552000; includeSubDomains" always;'
 
   if [[ "$mode" == "http" && "$CERT_MODE" == "certbot" ]]; then
     listen_line="listen 80 default_server;"
@@ -3135,6 +3359,8 @@ write_nginx_site_config() {
   ssl_certificate_key ${key_path};
   ssl_session_cache shared:SSL:10m;
   ssl_session_timeout 1d;
+  # HSTS — HTTPS server block only (never on the :80 block).
+  add_header Strict-Transport-Security "max-age=15552000; includeSubDomains" always;
 EOF
 )
 
@@ -3212,6 +3438,8 @@ EOF
   ssl_certificate_key ${key_line_path};
   ssl_session_cache shared:SSL:10m;
   ssl_session_timeout 1d;
+  # HSTS — HTTPS server block only (never on the :80 block).
+  add_header Strict-Transport-Security "max-age=15552000; includeSubDomains" always;
 EOF
 )
       elif [[ "$mode" == "ssl" && "$CERT_MODE" == "files" ]]; then
@@ -3222,6 +3450,8 @@ EOF
   ssl_certificate_key ${key_line_path};
   ssl_session_cache shared:SSL:10m;
   ssl_session_timeout 1d;
+  # HSTS — HTTPS server block only (never on the :80 block).
+  add_header Strict-Transport-Security "max-age=15552000; includeSubDomains" always;
 EOF
 )
       fi
@@ -3245,6 +3475,7 @@ ${ssl_block}
     proxy_buffering off;
     proxy_cache off;
     add_header X-Accel-Buffering no;
+${hsts_events_line}
   }
 
   location / {
@@ -3284,6 +3515,7 @@ ${acme_block}
     proxy_buffering off;
     proxy_cache off;
     add_header X-Accel-Buffering no;
+${hsts_events_line}
   }
 
   location / {
@@ -3461,7 +3693,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 Group=root
-ExecStart=${LEGO_BIN} run --accept-tos --email ${CERTBOT_EMAIL} --path ${LEGO_STATE_DIR} --http --http.webroot ${ACME_WEBROOT} --domains ${CERTBOT_IP_ADDRESS} --profile shortlived
+ExecStart=${LEGO_BIN} renew --days 3 --accept-tos --email ${CERTBOT_EMAIL} --path ${LEGO_STATE_DIR} --http --http.webroot ${ACME_WEBROOT} --domains ${CERTBOT_IP_ADDRESS} --profile shortlived
 ExecStartPost=/bin/bash -lc 'cat "${LEGO_STATE_DIR}/certificates/${CERTBOT_IP_ADDRESS}.crt" > "${CERT_INSTALL_DIR}/fullchain.pem" && if [[ -f "${LEGO_STATE_DIR}/certificates/${CERTBOT_IP_ADDRESS}.issuer.crt" ]]; then cat "${LEGO_STATE_DIR}/certificates/${CERTBOT_IP_ADDRESS}.issuer.crt" >> "${CERT_INSTALL_DIR}/fullchain.pem"; fi && cp -Lf "${LEGO_STATE_DIR}/certificates/${CERTBOT_IP_ADDRESS}.key" "${CERT_INSTALL_DIR}/privkey.pem" && chmod 644 "${CERT_INSTALL_DIR}/fullchain.pem" && chmod 600 "${CERT_INSTALL_DIR}/privkey.pem" && systemctl reload nginx'
 
 [Install]
@@ -3644,6 +3876,25 @@ lt-cred-mech
 realm=${COTURN_REALM}
 user=${COTURN_USER}:${COTURN_PASSWORD}
 external-ip=${COTURN_EXTERNAL_IP}
+# Relay targets: never allow peers on internal / infrastructure networks.
+# Without these ranges any holder of the shared long-term credential can
+# relay traffic into the host's private network or the cloud metadata
+# endpoint (169.254.169.254) — an open proxy into internal services.
+# IPv4 reserved / private ranges:
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+# IPv6 unique-local, link-local and IPv4-mapped equivalents:
+denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=::ffff:0:0-::ffff:ffff:ffff
+# Belt-and-braces: coturn built-in peer filters.
+no-loopback-peers
+no-multicast-peers
 no-cli
 no-tls
 no-dtls
@@ -3791,13 +4042,199 @@ setTimeout(() => process.exit(1), 800).unref();
   return 1
 }
 
-ensure_chatdesk_stopped_for_update() {
+# Resolved API port for local health checks: SERVER_PORT from the install's
+# .env (legacy PORT fallback), sanitized, else the built-in default.
+chatdesk_configured_port() {
   local port=""
   port="$(get_existing_env_value_with_fallback "SERVER_PORT" "PORT" "$DEFAULT_SERVER_PORT")"
   port="$(sanitize_input_value "$port")"
   if [[ ! "$port" =~ ^[0-9]+$ ]]; then
     port="$DEFAULT_SERVER_PORT"
   fi
+  printf "%s" "$port"
+}
+
+# PIDs listening on <port>, one per line (empty when unknown). Uses ss with
+# an exact sport filter so substring collisions (5174 vs 51740) are impossible.
+chatdesk_port_listener_pids() {
+  local port="$1" listeners=""
+  have_cmd ss || return 1
+  listeners="$(run_as_root ss -H -tulpn "sport = :${port}" 2>/dev/null || true)"
+  [[ -z "$listeners" ]] && return 1
+  printf "%s\n" "$listeners" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u
+  return 0
+}
+
+# Full command line of a PID (may be empty for zombies/kernel threads).
+chatdesk_pid_cmdline() {
+  tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null || true
+}
+
+# Working directory of a PID (empty when unreadable, e.g. foreign user).
+chatdesk_pid_cwd() {
+  run_as_root readlink "/proc/$1/cwd" 2>/dev/null || true
+}
+
+# Ownership test for a port holder: may we stop this process automatically?
+# /proc/PID/cmdline is NOT reliable for our server — server/index.js sets
+# process.title = "chatdesk-server", and Node writes that title OVER the
+# argv memory, so the original "node /opt/chatdesk/server/index.js" command
+# line is gone and the cmdline is just "chatdesk-server" + NUL padding.
+# Three signals, any ONE is enough; all are anchored to THIS install:
+#   1. cmdline references the install directory directly (node/npm chains).
+#   2. cmdline begins with the "chatdesk-server" process title.
+#   3. process cwd lives under the install directory AND the process is a
+#      node/npm/chatdesk process (an unrelated program that merely cd'd into
+#      the install tree is still not ours).
+chatdesk_pid_is_ours() {
+  local pid="$1" cmdline="" cwd=""
+  cmdline="$(chatdesk_pid_cmdline "$pid")"
+  [[ "$cmdline" == *"$INSTALL_DIR"* ]] && return 0
+  [[ "$cmdline" == "chatdesk-server"* ]] && return 0
+  cwd="$(chatdesk_pid_cwd "$pid")"
+  [[ "$cwd" == "$INSTALL_DIR" || "$cwd" == "$INSTALL_DIR"/* ]] || return 1
+  [[ "$cmdline" == *node* || "$cmdline" == *npm* || "$cmdline" == *chatdesk* ]] && return 0
+  return 1
+}
+
+# Last-resort auto-heal: when everything listening on the API port is one of
+# OUR OWN orphaned ChatDesk processes (started outside systemd — typical
+# after a hand-started server or a crashed unit), stop it instead of failing
+# the whole pipeline. SIGTERM first with a short wait, then SIGKILL. Foreign
+# processes are never touched; unknown holders bail out. Returns 0 only when
+# the port is free.
+chatdesk_stop_orphan_port_holder() {
+  local port="$1" pids="" pid="" any_holder="no" all_ours="yes"
+  local wait_budget="${CHATDESK_PORT_FREE_WAIT_SECONDS:-15}"
+
+  pids="$(chatdesk_port_listener_pids "$port" || true)"
+  for pid in $pids; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || { any_holder="no"; break; }
+    any_holder="yes"
+    chatdesk_pid_is_ours "$pid" || all_ours="no"
+  done
+  [[ "$any_holder" == "yes" && "$all_ours" == "yes" ]] || return 1
+
+  warn "Port ${port} is held by an orphaned ChatDesk process outside systemd. Stopping it..."
+  for pid in $pids; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    run_as_root kill "$pid" 2>/dev/null || true
+  done
+
+  local waited=0
+  while chatdesk_healthcheck_responds "$port" && [[ "$waited" -lt "$wait_budget" ]]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if chatdesk_healthcheck_responds "$port"; then
+    warn "Orphaned ChatDesk process ignored SIGTERM; sending SIGKILL..."
+    for pid in $pids; do
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+      run_as_root kill -9 "$pid" 2>/dev/null || true
+    done
+    sleep 1
+  fi
+
+  if chatdesk_healthcheck_responds "$port"; then
+    return 1
+  fi
+  log "Orphaned ChatDesk process stopped; port ${port} is free."
+  return 0
+}
+
+# Show WHICH process holds the API port so the operator can decide what to
+# stop instead of guessing from a bare "still running" warning.
+chatdesk_report_port_holders() {
+  local port="$1" pids="" pid="" cmdline="" cwd=""
+  pids="$(chatdesk_port_listener_pids "$port" || true)"
+  if [[ -z "${pids//[[:space:]]/}" ]]; then
+    warn "The listener on port ${port} could not be identified (ss unavailable or missing permissions)."
+    return 0
+  fi
+  for pid in $pids; do
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    cmdline="$(chatdesk_pid_cmdline "$pid")"
+    cwd="$(chatdesk_pid_cwd "$pid")"
+    warn "Port ${port} is held by PID ${pid}: ${cmdline:-<unknown command line>} (cwd: ${cwd:-unknown})"
+  done
+  return 0
+}
+
+# Shared port-release core for every flow that must not race a live API
+# server (update, rebuild, db:migrate, db:backup, db:restore). Returns 0 only
+# when nothing answers on the API port anymore:
+#   1. A just-stopped systemd service gets a grace period to release the
+#      port (systemctl stop is synchronous, but the kernel can take a beat
+#      to drop the listener after graceful shutdown).
+#   2. If something still answers, it is an orphaned process outside systemd;
+#      our own leftovers are stopped automatically (see
+#      chatdesk_stop_orphan_port_holder), foreign processes never touched.
+#   3. When the holder is foreign or cannot be identified, print the exact
+#      PID + command line and fail so the caller aborts instead of racing
+#      the migration writer.
+chatdesk_release_api_port() {
+  local port="$1"
+  local service_was_stopped="${2:-no}"
+  local wait_budget="${CHATDESK_PORT_FREE_WAIT_SECONDS:-15}"
+
+  if [[ "$service_was_stopped" == "yes" ]]; then
+    local waited=0
+    while chatdesk_healthcheck_responds "$port" && [[ "$waited" -lt "$wait_budget" ]]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+  fi
+
+  if chatdesk_healthcheck_responds "$port"; then
+    chatdesk_stop_orphan_port_holder "$port" || true
+  fi
+
+  if chatdesk_healthcheck_responds "$port"; then
+    return 1
+  fi
+  return 0
+}
+
+# Non-interactive, idempotent stop of the ChatDesk services before any
+# command that must not race them (db:migrate, db:backup, db:restore):
+# stops chatdesk.service and chatdesk-worker.service when active, then
+# verifies the API port is actually free. Returns 1 when something outside
+# systemd still answers on the port — that needs manual intervention and the
+# caller must abort instead of racing the migration writer.
+stop_chatdesk_services_for_data_commands() {
+  local stopped_service="no"
+  if have_cmd systemctl && systemctl list-unit-files 2>/dev/null | grep -q "^chatdesk.service"; then
+    if chatdesk_service_is_running; then
+      log "Stopping ChatDesk service before database operations..."
+      if ! run_as_root systemctl stop chatdesk.service; then
+        warn "Failed to stop ChatDesk service."
+        return 1
+      fi
+      stopped_service="yes"
+    fi
+    if systemctl is-active --quiet chatdesk-worker.service 2>/dev/null; then
+      run_as_root systemctl stop chatdesk-worker.service || true
+    fi
+    log "ChatDesk service stopped."
+  fi
+
+  local port=""
+  port="$(chatdesk_configured_port)"
+
+  if ! chatdesk_release_api_port "$port" "$stopped_service"; then
+    warn "ChatDesk is still running on port ${port} (a non-systemd process may hold it)."
+    warn "Stop it manually (ss -tulpn | grep ${port}) and retry."
+    chatdesk_report_port_holders "$port"
+    return 1
+  fi
+
+  return 0
+}
+
+ensure_chatdesk_stopped_for_update() {
+  local port=""
+  port="$(chatdesk_configured_port)"
+  local stopped_service="no"
 
   log "Checking whether ChatDesk is running before update..."
 
@@ -3808,14 +4245,16 @@ ensure_chatdesk_stopped_for_update() {
       press_enter_to_continue
       return 1
     fi
+    stopped_service="yes"
     if have_cmd systemctl && systemctl is-active --quiet chatdesk-worker.service 2>/dev/null; then
       run_as_root systemctl stop chatdesk-worker.service || true
     fi
     log "ChatDesk service stopped."
   fi
 
-  if chatdesk_healthcheck_responds "$port"; then
+  if ! chatdesk_release_api_port "$port" "$stopped_service"; then
     warn "ChatDesk is still running on port ${port}. Stop it before updating."
+    chatdesk_report_port_holders "$port"
     press_enter_to_continue
     return 1
   fi
@@ -3846,11 +4285,7 @@ restore_chatdesk_service_after_update() {
   run_as_root systemctl reload nginx || true
 
   local port=""
-  port="$(get_existing_env_value_with_fallback "SERVER_PORT" "PORT" "$DEFAULT_SERVER_PORT")"
-  port="$(sanitize_input_value "$port")"
-  if [[ ! "$port" =~ ^[0-9]+$ ]]; then
-    port="$DEFAULT_SERVER_PORT"
-  fi
+  port="$(chatdesk_configured_port)"
   local restored="no"
   for _ in $(seq 1 20); do
     if chatdesk_healthcheck_responds "$port"; then
@@ -3875,11 +4310,7 @@ verify_chatdesk_service_health() {
     return 0
   fi
   local port=""
-  port="$(get_existing_env_value_with_fallback "SERVER_PORT" "PORT" "$DEFAULT_SERVER_PORT")"
-  port="$(sanitize_input_value "$port")"
-  if [[ ! "$port" =~ ^[0-9]+$ ]]; then
-    port="$DEFAULT_SERVER_PORT"
-  fi
+  port="$(chatdesk_configured_port)"
   local healthy="no"
   for _ in $(seq 1 15); do
     if chatdesk_healthcheck_responds "$port"; then
@@ -3903,7 +4334,8 @@ update_nginx_runtime_values() {
     return 1
   fi
 
-  local backup_file="${NGINX_SITE_FILE}.bak.$(date +%Y%m%d%H%M%S)"
+  local backup_file
+  backup_file="${NGINX_SITE_FILE}.bak.$(date +%Y%m%d%H%M%S)"
   run_silent run_as_root cp "$NGINX_SITE_FILE" "$backup_file"
 
   run_silent run_as_root sed -i -E \
@@ -4303,7 +4735,7 @@ edit_settings() {
   fi
 
   local before_server before_client before_max
-  before_server="$(get_existing_env_value_with_fallback "SERVER_PORT" "PORT" "$DEFAULT_SERVER_PORT")"
+  before_server="$(chatdesk_configured_port)"
   before_client="$(get_existing_env_value "CLIENT_PORT" "$DEFAULT_CLIENT_PORT")"
   before_max="$(get_existing_env_mb_value_with_fallback "FILE_UPLOAD_MAX_TOTAL_SIZE_MB" "FILE_UPLOAD_MAX_TOTAL_SIZE" "$DEFAULT_MAX_UPLOAD_MB")"
 
@@ -4320,7 +4752,7 @@ edit_settings() {
   fi
 
   local after_server after_client after_max
-  after_server="$(get_existing_env_value_with_fallback "SERVER_PORT" "PORT" "$DEFAULT_SERVER_PORT")"
+  after_server="$(chatdesk_configured_port)"
   after_client="$(get_existing_env_value "CLIENT_PORT" "$DEFAULT_CLIENT_PORT")"
   after_max="$(get_existing_env_mb_value_with_fallback "FILE_UPLOAD_MAX_TOTAL_SIZE_MB" "FILE_UPLOAD_MAX_TOTAL_SIZE" "$DEFAULT_MAX_UPLOAD_MB")"
 
@@ -5084,7 +5516,7 @@ Backup & repair:
         Prompts: none
         Passes: (no arguments)
   6     Restore backup
-        Prompts: backup .db (SQLite) or .dump (PostgreSQL) path, restore confirmation
+        Prompts: backup .dump (PostgreSQL) path, restore confirmation
         Passes: -y --file
   7     Vacuum database
         Prompts: confirmation
@@ -5151,8 +5583,8 @@ Notes:
   - "Verify/unverify user" is a toggle: run it again to remove verification.
   - "Verify/unverify chat" is a toggle: run it again to remove verification.
   - Public chats always allow member invites. Invite settings only apply to private chats.
-  - Backups are timestamped .db copies for SQLite or .dump archives for PostgreSQL, saved to data/backups/.
-  - Restore replaces the active database with the selected backup format.
+  - Backups are timestamped .dump archives (pg_dump) saved to data/backups/.
+  - Restore replaces the active database with the selected backup.
 EOF
 }
 
@@ -5171,7 +5603,7 @@ db_help() {
 }
 
 db_vacuum() {
-  if [[ "$(prompt_yes_no "This will run VACUUM and rewrite the database file. Continue?" "no")" != "yes" ]]; then
+  if [[ "$(prompt_yes_no "This will run VACUUM ANALYZE against the PostgreSQL database. Continue?" "no")" != "yes" ]]; then
     log "VACUUM canceled."
     press_enter_to_continue
     return 0
@@ -5413,7 +5845,8 @@ db_chat_create() {
     configure_remote="$(prompt_yes_no "Configure remote channel for this channel?" "no")"
     
     if [[ "$configure_remote" == "yes" ]]; then
-      local remote_enabled="$(get_existing_env_value "REMOTE_CHANNEL" "false")"
+      local remote_enabled
+      remote_enabled="$(get_existing_env_value "REMOTE_CHANNEL" "false")"
       remote_enabled="${remote_enabled,,}"
       if [[ "$remote_enabled" != "true" ]]; then
         warn "Remote channel feature is disabled. Configure it first."
@@ -5482,7 +5915,8 @@ db_chat_edit() {
   configure_remote="$(prompt_yes_no "Update remote channel configuration?" "no")"
   
   if [[ "$configure_remote" == "yes" ]]; then
-    local remote_enabled="$(get_existing_env_value "REMOTE_CHANNEL" "false")"
+    local remote_enabled
+    remote_enabled="$(get_existing_env_value "REMOTE_CHANNEL" "false")"
     remote_enabled="${remote_enabled,,}"
     if [[ "$remote_enabled" != "true" ]]; then
       warn "Remote channel feature is disabled. Configure it first."

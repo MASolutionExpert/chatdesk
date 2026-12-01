@@ -7,7 +7,7 @@ ChatDesk is a self-hosted real-time communication platform built as a Node.js/Re
 Every agent (and any AI/human contributor) working on this project MUST follow these rules. Read this section BEFORE doing anything else, on every session:
 
 1. **Read the rules first**: Always read `AGENTS.md` and `DESIGN.md` before making any change.
-2. **Use only the project's native stack**: Work exclusively with the project's existing language, frameworks, libraries, and patterns (React 19 + Vite client, Express 5 + Knex server, SQLite/Postgres). Never introduce your own alternatives, new frameworks, or side solutions.
+2. **Use only the project's native stack**: Work exclusively with the project's existing language, frameworks, libraries, and patterns (React 19 + Vite client, Express 5 + Knex server, PostgreSQL). Never introduce your own alternatives, new frameworks, or side solutions.
 3. **Absolutely NOTHING fake**: Never fabricate, mock, stub, hardcode, or simulate data or behavior. ChatDesk is a REAL organizational messenger. Every feature must work end-to-end, full-stack: real database reads/writes, real API endpoints, real realtime events. A UI that only "displays" without a working backend is forbidden.
 4. **No demo/display-only features**: Nothing purely decorative or "fancy". Every screen must be backed by real, persistent, secure server-side functionality — powerful and robust, no theater.
 5. **Security is the absolute top priority**: Treat security as first-class in every change — authentication, authorization (role checks on every endpoint), input validation, SQL injection prevention (parameterized queries only), XSS prevention, secrets handling. When in doubt, choose the secure path.
@@ -90,7 +90,7 @@ The development sandbox used for coding is EPHEMERAL and UNSTABLE — it resets 
 ## Workspace Architecture
 
 - **`client/`**: React 19 SPA (Vite, Tailwind CSS 4, Vitest + Playwright).
-- **`server/`**: Node.js Express 5 backend (SSE realtime updates, in-memory SQLite via `sql.js`, Vitest + Supertest).
+- **`server/`**: Node.js Express 5 backend (SSE realtime updates, PostgreSQL via Knex — Postgres is the only supported database, Vitest + Supertest).
 - **`docs/`**: Dual-language VitePress documentation (English & Persian/Farsi).
 
 ## Essential Commands

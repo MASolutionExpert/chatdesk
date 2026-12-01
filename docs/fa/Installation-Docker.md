@@ -71,8 +71,10 @@ cp .env.example .env
 nano .env
 ```
 
-:::info استفاده از PostgreSQL در Docker
-پایگاه داده پیشفرض ChatDesk بر پایه SQLite است (`DB_CLIENT=sqlite3`). برای استفاده از PostgreSQL، فایل `.env` را ویرایش کرده و `DB_CLIENT=postgres` را به همراه متغیرهای `POSTGRES_*` تنظیم کنید، یا سرویس و volume اختیاری `postgres` را در `docker-compose.yaml` از حالت کامنت خارج کنید.
+:::info PostgreSQL در Docker
+ChatDesk فقط روی PostgreSQL اجرا می‌شود. متغیرهای `POSTGRES_*` را در فایل `.env` تنظیم کنید (یا از رشته اتصال `POSTGRES_URL` استفاده کنید)، یا سرویس همراه `postgres` و بلوک volume ‏`postgres-data` را در `docker-compose.yaml` از حالت کامنت خارج کنید تا Compose خودش پایگاه داده را اجرا کند.
+
+دو قاعده امنیتی اعمال می‌شود: `POSTGRES_PASSWORD` الزامی است (فایل compose به‌جای بازگشت به یک مقدار پیش‌فرض شناخته‌شده، بلافاصله با خطا متوقف می‌شود) و سرویس همراه `postgres` پورت `5432` را فقط روی `127.0.0.1` منتشر می‌کند — برنامه از طریق شبکه داخلی compose به آن متصل می‌شود، پس نیازی به افشای این پورت برای سایر ماشین‌ها نیست.
 :::
 
 :::info کانتینر Media Worker

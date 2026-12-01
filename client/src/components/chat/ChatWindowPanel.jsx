@@ -24,7 +24,7 @@ import Avatar from "../common/Avatar.jsx";
 import UserRoleBadge from "../common/UserRoleBadge.jsx";
 import VerifiedBadge from "../common/VerifiedBadge.jsx";
 import ChannelBadge from "../common/ChannelBadge.jsx";
-import { setTicketStatus, fetchReferCandidates, referTicket } from "../../api/chatApi.js";
+import { setTicketStatus, fetchReferCandidates, referTicket, escalateTicketToHuman } from "../../api/chatApi.js";
 import { hasPermission } from "../../utils/permissions.js";
 import Tooltip from "../common/Tooltip.jsx";
 import {
@@ -1060,7 +1060,43 @@ export default function ChatWindowPanel({
       : "open"
     : null;
   const ticketClosed = ticketStatus === "closed";
+  // Ticket AI layer (migration 051): the responder flag lives on the ticket
+  // row — 1 while the assistant answers, 0 once a human took over. While it
+  // is on, the customer sees the "AI assistant is answering" status plus the
+  // "request human support" affordance instead of staff-only actions.
+  const isAiHandledTicket =
+    Number(activeChat?.ticket_ai_active) === 1 ||
+    activeChat?.ticket_ai_active === true;
   const [ticketActionBusy, setTicketActionBusy] = useState(false);
+  const [escalateBusy, setEscalateBusy] = useState(false);
+  // Field review: the escalate button used to swallow every error silently —
+  // a stale strip plus a dead button with zero feedback. Any non-success
+  // outcome now surfaces here.
+  const [escalateNotice, setEscalateNotice] = useState("");
+
+  const handleEscalateToHuman = async () => {
+    if (!activeChatId || escalateBusy) return;
+    setEscalateBusy(true);
+    setEscalateNotice("");
+    try {
+      const result = await escalateTicketToHuman({
+        chatId: activeChatId,
+        creator: user?.username,
+      });
+      if (result?.alreadyHuman || result?.escalated === false) {
+        setEscalateNotice(t("common.ticketAlreadyHuman"));
+      }
+      // A successful hand-off is announced in-thread by the server (the
+      // hand-off note + ticket_updated + chat_list_changed); the strip
+      // flips via the refreshed chat payload.
+    } catch (e) {
+      // Server keeps the authority (403 non-member / 400 closed /
+      // 503 no operator available) — but the customer must SEE that.
+      setEscalateNotice(e?.message || t("common.ticketEscalateFailed"));
+    } finally {
+      setEscalateBusy(false);
+    }
+  };
 
   const handleTicketAction = async (action) => {
     if (!activeChatId || ticketActionBusy) return;
@@ -1821,9 +1857,33 @@ export default function ChatWindowPanel({
                   className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"
                   aria-hidden="true"
                 />
-                {t("common.ticketStatusOpen")}
+                {isAiHandledTicket
+                  ? t("common.ticketStatusAi")
+                  : t("common.ticketStatusOpen")}
               </span>
               <span className="flex shrink-0 items-center gap-1.5">
+                {/* Ticket AI layer: any member (typically the customer) can
+                    hand an AI-handled ticket to the fair operator routing. */}
+                {isAiHandledTicket ? (
+                  <button
+                    type="button"
+                    onClick={handleEscalateToHuman}
+                    disabled={escalateBusy}
+                    data-testid="ticket-escalate-button"
+                    className="rounded-full border border-orange-200 bg-orange-50 px-3 py-1 font-semibold text-orange-600 transition hover:bg-orange-100 disabled:opacity-50 dark:border-orange-500/30 dark:bg-orange-500/10 dark:text-orange-300 dark:hover:bg-orange-500/20"
+                  >
+                    {t("common.ticketRequestHuman")}
+                  </button>
+                ) : null}
+                {escalateNotice ? (
+                  <span
+                    role="status"
+                    className="max-w-[240px] truncate text-[11px] font-medium text-orange-600 dark:text-orange-300"
+                    title={escalateNotice}
+                  >
+                    {escalateNotice}
+                  </span>
+                ) : null}
                 {/* Permission-gated (1.7.0): the close action needs
                     'ticket.close'; refer needs 'ticket.refer'. */}
                 {canReferTickets ? (

@@ -7,7 +7,7 @@ export const migration013MessageReads = {
       CREATE TABLE IF NOT EXISTS chat_message_reads (
         message_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
-        read_at TEXT NOT NULL DEFAULT (datetime('now')),
+        read_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         PRIMARY KEY (message_id, user_id),
         FOREIGN KEY (message_id) REFERENCES chat_messages (id),
         FOREIGN KEY (user_id) REFERENCES users (id)

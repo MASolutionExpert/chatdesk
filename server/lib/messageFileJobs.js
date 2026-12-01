@@ -120,6 +120,15 @@ export function createMessageFileJobs({
               deletedByChat.set(chatId, list);
             });
 
+            // NOTE (PG limitation, reviewed in 1.8.0-dev.4): historically on
+            // BEGIN/COMMIT statements run on the single shared connection and
+            // ARE atomic. On Postgres, adminRun returns a promise and the
+            // statements below are fire-and-forget, so the BEGIN/COMMIT pair
+            // is not a real transaction there (pooled connections). Converting
+            // this helper to adminTransaction requires an async signature —
+            // the sync result contract (cleanup.changed) is consumed
+            // synchronously by GET /api/messages, GET /api/chats and the
+            // retention service — deferred to a dedicated async-rework ticket.
             adminRun("BEGIN");
             try {
               chunkArray(uniqueTargetIds, 500).forEach((chunk) => {
@@ -281,6 +290,26 @@ export function createMessageFileJobs({
     }
 
     let removed = 0;
+    // Security: thumb_storage_key lives in the DB (written by the media-worker
+    // webhook and older rows), so a poisoned key like "../../.env" must never
+    // escape the upload root when retention unlinks files. Use the basename
+    // AND a resolved-path containment check (mirrors the GET
+    // /api/uploads/thumbs/:fileId defense in uploadsRemote.js): candidates
+    // outside uploadRootDir are skipped, and without a resolvable root
+    // nothing is deleted (fail closed).
+    const resolvedRoot =
+      uploadRootDir && path && typeof path.resolve === "function"
+        ? path.resolve(String(uploadRootDir))
+        : null;
+    const isInsideUploadRoot = (candidate) => {
+      if (!resolvedRoot || !path || typeof path.resolve !== "function") {
+        return false;
+      }
+      const resolved = path.resolve(candidate);
+      return (
+        resolved === resolvedRoot || resolved.startsWith(resolvedRoot + path.sep)
+      );
+    };
     thumbKeys.forEach((thumbKey) => {
       if (stillReferenced.has(thumbKey)) return;
       const base = path.basename(String(thumbKey));
@@ -293,6 +322,7 @@ export function createMessageFileJobs({
           : [path.join(uploadRootDir, String(thumbKey))];
       for (const candidate of candidates) {
         try {
+          if (!isInsideUploadRoot(candidate)) continue;
           if (fs.existsSync(candidate)) {
             fs.unlinkSync(candidate);
             removed += 1;
@@ -347,6 +377,12 @@ export function createMessageFileJobs({
           const activeProvider =
             (options && options.storageProvider) || storageProvider;
 
+          // NOTE (PG limitation, reviewed in 1.8.0-dev.4): same pooled-
+          // connection caveat as cleanupMissingMessageFiles above — atomic
+          // synchronous store, fire-and-forget statements on Postgres. The public
+          // caller (index.js retention timer) awaits, but the sync return
+          // shape is asserted by existing tests; async conversion deferred
+          // to the same ticket.
           adminRun("BEGIN");
           try {
             chunkArray(uniqueMsgIds, 500).forEach((chunk) => {

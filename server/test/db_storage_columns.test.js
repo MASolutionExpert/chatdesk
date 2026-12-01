@@ -1,5 +1,22 @@
-import { describe, test, expect, beforeAll } from "vitest";
-import {
+import { describe, test, expect, beforeAll, afterAll } from "vitest";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Database Storage and Media Columns (Migration 035) — Postgres driver.
+//
+// Guarantees under test:
+//   * users table has avatar storage columns (local driver, no encryption)
+//   * createMessageFiles inserts default storage/media fields
+//   * createMessageFiles inserts custom storage/media fields and
+//     findMessageFileById reads them back
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { setupPgTestDb, dropPgTestDb } from "./helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("storageColumns");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
+
+const {
   createMessageFiles,
   findMessageFileById,
   listMessageFilesByMessageIds,
@@ -8,26 +25,26 @@ import {
   createMessage,
   createUser,
   createChat,
-} from "../db.js";
+} = await import("../db.js");
 
 describe("Database Storage and Media Columns (Migration 035)", () => {
   let testUserId;
   let testChatId;
   let testMessageId;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     // Create prerequisite test entities
-    testUserId = createUser(`storage_user_${Date.now()}`, "password123");
-    testChatId = createChat("Storage Test Chat", "group");
-    testMessageId = createMessage(
+    testUserId = await createUser(`storage_user_${Date.now()}`, "password123");
+    testChatId = await createChat("Storage Test Chat", "group");
+    testMessageId = await createMessage(
       testChatId,
       testUserId,
       "Test message for files",
     );
   });
 
-  test("users table has avatar storage columns", () => {
-    const user = getRow("SELECT * FROM users WHERE id = ?", [testUserId]);
+  test("users table has avatar storage columns", async () => {
+    const user = await getRow("SELECT * FROM users WHERE id = ?", [testUserId]);
     expect(user).toBeDefined();
     expect(user.avatar_storage_driver).toBeDefined();
     expect(user.avatar_storage_driver).toBe("local");
@@ -36,8 +53,8 @@ describe("Database Storage and Media Columns (Migration 035)", () => {
     expect(user.avatar_encryption_type).toBe("none");
   });
 
-  test("createMessageFiles inserts default storage and media fields", () => {
-    createMessageFiles(testMessageId, [
+  test("createMessageFiles inserts default storage and media fields", async () => {
+    await createMessageFiles(testMessageId, [
       {
         kind: "image",
         originalName: "test.png",
@@ -47,7 +64,7 @@ describe("Database Storage and Media Columns (Migration 035)", () => {
       },
     ]);
 
-    const files = listMessageFilesByMessageIds([testMessageId]);
+    const files = await listMessageFilesByMessageIds([testMessageId]);
     expect(files.length).toBeGreaterThan(0);
     const file = files.find((f) => f.stored_name === "test_stored.png");
     expect(file).toBeDefined();
@@ -60,8 +77,8 @@ describe("Database Storage and Media Columns (Migration 035)", () => {
     expect(file.encryption_type).toBe("none");
   });
 
-  test("createMessageFiles inserts custom storage and media fields", () => {
-    createMessageFiles(testMessageId, [
+  test("createMessageFiles inserts custom storage and media fields", async () => {
+    await createMessageFiles(testMessageId, [
       {
         kind: "audio",
         originalName: "voice.ogg",
@@ -78,7 +95,7 @@ describe("Database Storage and Media Columns (Migration 035)", () => {
       },
     ]);
 
-    const files = listMessageFilesByMessageIds([testMessageId]);
+    const files = await listMessageFilesByMessageIds([testMessageId]);
     const file = files.find((f) => f.stored_name === "voice_stored.ogg");
     expect(file).toBeDefined();
     expect(file.storage_driver).toBe("remote");
@@ -90,7 +107,7 @@ describe("Database Storage and Media Columns (Migration 035)", () => {
     expect(file.encryption_type).toBe("aes-256-gcm");
 
     // Test findMessageFileById
-    const fetchedById = findMessageFileById(file.id);
+    const fetchedById = await findMessageFileById(file.id);
     expect(fetchedById).toBeDefined();
     expect(fetchedById.id).toBe(file.id);
     expect(fetchedById.storage_driver).toBe("remote");

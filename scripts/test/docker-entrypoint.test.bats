@@ -8,6 +8,7 @@ setup() {
   cat << 'EOF' > "$TEST_DIR/bin/node"
 #!/bin/sh
 echo "node_started: $@"
+echo "node_node_options: ${NODE_OPTIONS:-}"
 EOF
   chmod +x "$TEST_DIR/bin/node"
 }
@@ -84,5 +85,85 @@ teardown() {
   run "$ENTRYPOINT_SCRIPT" echo "app_started"
   [ "$status" -eq 0 ]
   [[ ! "$output" =~ "Starting local ChatDesk Media Worker" ]]
+  [[ "$output" =~ "app_started" ]]
+}
+
+# ─── Node.js heap ceiling ───────────────────────────────────────────────────
+@test "entrypoint computes heap ceilings from cgroup v2 memory.max" {
+  export PATH="$TEST_DIR/bin:$PATH"
+  printf "4294967296\n" > "$TEST_DIR/memory.max"   # 4 GB
+  export CGROUP_V2_MEM_MAX_FILE="$TEST_DIR/memory.max"
+  export CGROUP_V1_MEM_LIMIT_FILE="$TEST_DIR/no-such-v1"
+  export MEMINFO_FILE="$TEST_DIR/no-such-meminfo"
+  export STORAGE_PROCESSING_MODE=local
+
+  run "$ENTRYPOINT_SCRIPT" echo "app_started"
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "Node heap ceiling: server 2662 MB, worker 614 MB (detected 4096 MB)" ]]
+  # The worker node gets its own (smaller) cap; the server cap is exported via
+  # NODE_OPTIONS for the exec'd server process.
+  [[ "$output" =~ "node_node_options: --max-old-space-size=614" ]]
+  [[ "$output" =~ "node_started: /app/worker/index.js" ]]
+}
+
+@test "entrypoint ignores cgroup v1 unlimited value and falls back to meminfo" {
+  export PATH="$TEST_DIR/bin:$PATH"
+  printf "9223372036854771712\n" > "$TEST_DIR/limit_in_bytes"   # v1 "unlimited"
+  export CGROUP_V2_MEM_MAX_FILE="$TEST_DIR/no-such-v2"
+  export CGROUP_V1_MEM_LIMIT_FILE="$TEST_DIR/limit_in_bytes"
+  printf "MemTotal:       4194304 kB\n" > "$TEST_DIR/meminfo"
+  export MEMINFO_FILE="$TEST_DIR/meminfo"
+  export STORAGE_PROCESSING_MODE=local
+
+  run "$ENTRYPOINT_SCRIPT" echo "app_started"
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "server 2662 MB" ]]
+}
+
+@test "entrypoint respects preset NODE_OPTIONS and does not add its own heap flag" {
+  export PATH="$TEST_DIR/bin:$PATH"
+  printf "4294967296\n" > "$TEST_DIR/memory.max"
+  export CGROUP_V2_MEM_MAX_FILE="$TEST_DIR/memory.max"
+  export CGROUP_V1_MEM_LIMIT_FILE="$TEST_DIR/no-such-v1"
+  export MEMINFO_FILE="$TEST_DIR/no-such-meminfo"
+  export NODE_OPTIONS="--max-old-space-size=1234 --trace-gc"
+  export STORAGE_PROCESSING_MODE=local
+
+  run "$ENTRYPOINT_SCRIPT" echo "app_started"
+  [ "$status" -eq 0 ]
+  [[ ! "$output" =~ "Node heap ceiling" ]]
+  [[ ! "$output" =~ "max-old-space-size=2662" ]]
+  [[ "$output" =~ "node_node_options: --max-old-space-size=1234 --trace-gc" ]]
+  [[ "$output" =~ "node_started: /app/worker/index.js" ]]
+  [[ "$output" =~ "node_node_options: --max-old-space-size=1234 --trace-gc" ]]
+}
+
+@test "entrypoint honors CHATDESK_SERVER/WORKER_MAX_OLD_SPACE_MB overrides" {
+  export PATH="$TEST_DIR/bin:$PATH"
+  printf "MemTotal:       4194304 kB\n" > "$TEST_DIR/meminfo"
+  export CGROUP_V2_MEM_MAX_FILE="$TEST_DIR/no-such-v2"
+  export CGROUP_V1_MEM_LIMIT_FILE="$TEST_DIR/no-such-v1"
+  export MEMINFO_FILE="$TEST_DIR/meminfo"
+  export CHATDESK_SERVER_MAX_OLD_SPACE_MB=3500
+  export CHATDESK_WORKER_MAX_OLD_SPACE_MB=400
+  export STORAGE_PROCESSING_MODE=local
+
+  run "$ENTRYPOINT_SCRIPT" echo "app_started"
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "Node heap ceiling: server 3500 MB, worker 400 MB (detected 4096 MB)" ]]
+  [[ "$output" =~ "node_node_options: --max-old-space-size=400" ]]
+}
+
+@test "entrypoint keeps Node defaults on tiny cgroup limits" {
+  export PATH="$TEST_DIR/bin:$PATH"
+  printf "536870912\n" > "$TEST_DIR/memory.max"   # 512 MB
+  export CGROUP_V2_MEM_MAX_FILE="$TEST_DIR/memory.max"
+  export CGROUP_V1_MEM_LIMIT_FILE="$TEST_DIR/no-such-v1"
+  export MEMINFO_FILE="$TEST_DIR/no-such-meminfo"
+  export STORAGE_PROCESSING_MODE=local
+
+  run "$ENTRYPOINT_SCRIPT" echo "app_started"
+  [ "$status" -eq 0 ]
+  [[ ! "$output" =~ "max-old-space-size" ]]
   [[ "$output" =~ "app_started" ]]
 }

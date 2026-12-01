@@ -15,6 +15,7 @@ import { registerApiRoutes } from "./api/index.js";
 import { ensureValidVapidKeys } from "./lib/vapid.js";
 import { createPermissionService } from "./lib/permissionService.js";
 import { createBrandingService } from "./lib/branding.js";
+import { createTicketAiService } from "./lib/ticketAi.js";
 import { createSseHub } from "./lib/sse.js";
 import { createWebSocketGateway } from "./lib/websocketGateway.js";
 import { createPresenceTracker } from "./lib/presenceTracker.js";
@@ -23,6 +24,7 @@ import { createPushService } from "./lib/push.js";
 import { createUploadTools } from "./lib/uploads.js";
 import { resolveAppOrigins, ensureBucketCors } from "./lib/bucketCors.js";
 import { resolveWebhookCallbackUrl } from "./lib/webhookUrl.js";
+import { ensureWebhookSecret } from "./lib/webhookSecret.js";
 import { createVideoTranscodeManager } from "./lib/videoTranscode.js";
 import { createMessageFileJobs } from "./lib/messageFileJobs.js";
 import { createInspector } from "./lib/inspect.js";
@@ -38,12 +40,13 @@ import { initAutoAddWorker } from "./lib/workers/autoAddWorker.js";
 import { ensureLocalWorkerRunning } from "./lib/localWorkerManager.js";
 import { buildTimestampSchedule } from "./lib/timeUtils.js";
 import { isLoopbackRequest, parseUploadFileMetadata } from "./lib/requestUtils.js";
+import { buildCspHeader } from "./lib/csp.js";
 import { USERNAME_REGEX } from "./lib/validation.js";
 import { USER_COLORS, setUserColor } from "./settings/colors.js";
 import { readDbConfig, parseEnv } from "./settings/env.js";
 import { createPostgresMaintenance } from "./lib/postgresMaintenance.js";
 import { dbKnex } from "./db/knex.js";
-import { getAll, run } from "./db.js";
+import { getAll, run, getRow } from "./db.js";
 import {
   addAllEligibleChatMembers,
   addChatMember,
@@ -87,6 +90,7 @@ import {
   recordPendingPresignedUpload,
   removePendingPresignedUploads,
   listPendingPresignedUploads,
+  getPendingPresignedUploads,
   rewriteStorageKeys,
   listMessageFilesByMessageIds,
   listChatFilesForUser,
@@ -175,6 +179,8 @@ import {
   setTicketStatusByChatId,
   convertSupportChatToGroup,
   setTicketOperatorByChatId,
+  setTicketAiStateByChatId,
+  incrementTicketAiReplies,
   setTicketDepartmentByChatId,
   listStaffReferCandidates,
   isUserOwner,
@@ -197,6 +203,8 @@ import {
   restoreDatabase,
   adminClearAllMessages,
   adminResetDatabase,
+  adminCleanupPreview,
+  adminCleanupExecute,
   dbGetAllSettings,
   dbSetSetting,
   dbDeleteSetting,
@@ -223,6 +231,13 @@ const serverDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRootDir = path.resolve(serverDir, "..");
 dotenv.config({ path: path.join(projectRootDir, ".env"), override: true, quiet: true });
 dotenv.config({ path: path.join(serverDir, ".env"), override: true, quiet: true });
+
+// Guarantee a webhook secret exists (generated + persisted to .env when
+// missing) so the worker-callback endpoint is never reachable without one.
+// Without this, deployments that enable remote storage but never set
+// WEBHOOK_SECRET would have the webhook route fail closed (503) and the
+// worker could never report processed transcodes back.
+ensureWebhookSecret({ projectRootDir });
 
 // Load runtime settings from DB (env vars remain as fallback defaults).
 // Must run after dotenv and after the DB module (which runs migrations).
@@ -310,6 +325,19 @@ app.use((req, res, next) => {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+  next();
+});
+
+// Content-Security-Policy (Stage 4 LOW): defense-in-depth for the SPA. The
+// header is set globally next to the other security headers above — JSON API
+// responses, SSE streams and file-serving routes are unaffected by a CSP
+// header (CSP only restricts document loads and subresources). CSP_REPORT_ONLY=1
+// switches to the Report-Only header; CSP_HEADER overrides the policy verbatim.
+app.use((req, res, next) => {
+  const csp = buildCspHeader(process.env);
+  if (csp.headerName && csp.header) {
+    res.setHeader(csp.headerName, csp.header);
+  }
   next();
 });
 
@@ -693,6 +721,7 @@ const messageFileJobs = createMessageFileJobs({
   adminGetRow,
   adminRun,
   adminSave,
+  adminTransaction,
   listMessageFilesByMessageIds,
   listChatFilesForUser,
   countChatFilesForUser,
@@ -736,15 +765,100 @@ const mediaQueueManager = createMediaQueueManager({
   getSetting,
 });
 
-async function createSessionCombined(userId, token) {
-  await createSession(userId, token);
+// Pass the trailing `options` through (migration 046): POST
+// /api/admin/users/:id/impersonate calls createSession(user.id, token,
+// { impersonatedBy }) and the options argument MUST reach db.createSession,
+// otherwise `impersonated_by` is never stored — /api/me loses its
+// `impersonatedBy` banner and /api/admin/impersonate/return can no longer
+// tell a real impersonation session apart from a fresh login.
+async function createSessionCombined(userId, token, options = {}) {
+  await createSession(userId, token, options);
   await redisSessionStore.createSession(userId, token);
 }
 
+// Server-side session expiry (review F2): the session cookie carries
+// Max-Age=14d, but nothing rejected or pruned sessions on the server, so a
+// leaked token worked forever. The TTL matches the cookie window by default
+// and is env-overridable. A session whose last_seen (fallback created_at)
+// is older than the TTL is rejected, its row deleted, and its Redis cache
+// entry dropped; a periodic prune removes such rows outright. If a row's
+// timestamps cannot be parsed the session is kept — the client cookie
+// Max-Age still bounds it, and we never lock users out over a bad clock.
+const SESSION_TTL_DAYS = (() => {
+  const raw = Number(process.env.SESSION_TTL_DAYS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 14;
+})();
+const SESSION_TTL_MS = SESSION_TTL_DAYS * 24 * 60 * 60 * 1000;
+const SESSION_PRUNE_INTERVAL_MS = (() => {
+  const raw = Number(process.env.SESSION_PRUNE_INTERVAL_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 6 * 60 * 60 * 1000;
+})();
+
+function parseSessionTimestampMs(value) {
+  if (value instanceof Date) {
+    const t = value.getTime();
+    return Number.isFinite(t) ? t : null;
+  }
+  if (typeof value !== "string" || !value.trim()) return null;
+  // Postgres TEXT stamps come in two shapes: the legacy 'YYYY-MM-DD HH:MM:SS'
+  // (UTC, no zone marker) written by the app layer, and CURRENT_TIMESTAMP::text
+  // values ending with a '+00' style offset.
+  let normalized = value.trim().replace(" ", "T");
+  normalized = normalized.replace(/([+-]\d{2})$/, "$1:00");
+  if (!/(?:Z|[+-]\d{2}:\d{2})$/.test(normalized)) normalized += "Z";
+  const t = Date.parse(normalized);
+  return Number.isFinite(t) ? t : null;
+}
+
+function isSessionRowExpired(row) {
+  const stamp =
+    parseSessionTimestampMs(row?.last_seen) ??
+    parseSessionTimestampMs(row?.created_at);
+  if (stamp === null) return false;
+  return stamp < Date.now() - SESSION_TTL_MS;
+}
+
+async function enforceSessionExpiry(session, token) {
+  if (!session) return null;
+  try {
+    const rawRow = adminGetRow(
+      dbKnex("sessions")
+        .select("last_seen", "created_at")
+        .where("token", token)
+        .first(),
+    );
+    const row = rawRow && typeof rawRow.then === "function" ? await rawRow : rawRow;
+    if (isSessionRowExpired(row)) {
+      await deleteSession(token);
+      await redisSessionStore.deleteSession(token);
+      return null;
+    }
+  } catch (_) {
+    // Age lookup failed — keep the session rather than lock the user out.
+  }
+  return session;
+}
+
 function getSessionCombined(token) {
-  const cached = redisSessionStore.getSession(token);
-  if (cached && typeof cached.then !== "function") return cached;
-  return getSession(token);
+  const rawSession = getSession(token);
+  if (rawSession && typeof rawSession.then === "function") {
+    return rawSession.then((session) => enforceSessionExpiry(session, token));
+  }
+  return enforceSessionExpiry(rawSession, token);
+}
+
+async function pruneExpiredSessions() {
+  // Cutoff in the TEXT stamp format ('YYYY-MM-DD HH:MM:SS', migration 039
+  // keeps CURRENT_TIMESTAMP::text defaults); both stored formats sort
+  // lexically by chronological prefix.
+  const cutoff = new Date(Date.now() - SESSION_TTL_MS)
+    .toISOString()
+    .slice(0, 19)
+    .replace("T", " ");
+  const deleted = await run(
+    dbKnex("sessions").where("last_seen", "<", cutoff).del(),
+  );
+  return typeof deleted === "number" ? deleted : null;
 }
 
 async function touchSessionCombined(token) {
@@ -978,6 +1092,10 @@ const apiDeps = {
   getRemoteChannelQueueSummary,
   getRemoteChannelSourceByChatId,
   getRemoteChannelSourceById,
+  // adminPanel's impersonate/return endpoint resolves the parked admin_sid
+  // cookie and the working session through getSession — without it the route
+  // throws a TypeError and returns 500 (the owner can never get back).
+  getSession: getSessionCombined,
   getSessionFromRequest,
   getUploadKind,
   getUserPresence,
@@ -1053,6 +1171,7 @@ const apiDeps = {
   recordPendingPresignedUpload,
   removePendingPresignedUploads,
   listPendingPresignedUploads,
+  getPendingPresignedUploads,
   pruneOrphanRemoteObjects,
   pruneOrphanAvatarObjects,
   setUserColor,
@@ -1130,6 +1249,8 @@ const apiDeps = {
   restoreDatabase,
   adminClearAllMessages,
   adminResetDatabase,
+  adminCleanupPreview,
+  adminCleanupExecute,
   // Settings
   loadSettings,
   getSetting,
@@ -1330,6 +1451,40 @@ const brandingService = createBrandingService({
 });
 apiDeps.brandingService = brandingService;
 
+// ── Ticket AI layer (qragy-style minimal RAG) ──────────────────────────────
+// One service instance feeds three consumers: the /api/admin/ticket-ai
+// routes (owner configuration + knowledge management), the support-request
+// route (AI-handled ticket creation) and the messages route (the reply
+// hook). Raw SQL helpers are injected so the module stays dependency-free
+// and stub-friendly in tests.
+const ticketAiService = createTicketAiService({
+  dbGetSetting,
+  dbSetSetting,
+  dbGetRow: getRow,
+  dbGetAll: getAll,
+  dbRun: run,
+  findUserByUsername,
+  findUserById,
+  createUser,
+  getTicketByChatId,
+  setTicketAiStateByChatId,
+  incrementTicketAiReplies,
+  setTicketOperatorByChatId,
+  pickOperatorForDepartment,
+  getDepartmentById,
+  listChatMembers,
+  findChatById,
+  createMessage,
+  listRecentMessages: (chatId, limit) =>
+    getMessages(chatId, { limit: Math.max(2, Number(limit || 8) + 2) }),
+  emitChatEvent,
+  emitSseEvent: sseHub.emitSseEvent,
+  sendPushNotificationToUsers,
+  isUserConnected: (username) => presenceTracker.isConnected(username),
+  writeAdminAuditLog,
+});
+apiDeps.ticketAiService = ticketAiService;
+
 registerApiRoutes(app, apiDeps);
 
 if (isProduction) {
@@ -1429,7 +1584,7 @@ async function cleanupExpiredTextOnlyMessages() {
       .whereNotNull("expires_at")
       .where("expires_at", "!=", "")
       .whereNull("hidden_everyone_at")
-      .whereRaw("julianday(expires_at) <= julianday(?)", [new Date().toISOString()])
+      .whereRaw("expires_at <= ?", [new Date().toISOString()])
       .whereNotExists(
         dbKnex("chat_message_files")
           .select(1)
@@ -1454,17 +1609,45 @@ async function cleanupExpiredTextOnlyMessages() {
     deletedByChat.set(chatId, list);
   });
 
-  adminRun("BEGIN");
-  try {
-    chunkArray(messageIds, 500).forEach((chunk) => {
-      adminRun(dbKnex("chat_message_reads").whereIn("message_id", chunk).del());
-      adminRun(dbKnex("hidden_chat_messages").whereIn("message_id", chunk).del());
-      adminRun(dbKnex("chat_messages").whereIn("id", chunk).del());
+  // Atomic purge: BEGIN/COMMIT sent as plain statements through the pooled
+  // adminRun can land on DIFFERENT pool connections, so the "transaction"
+  // and its ROLLBACK were silently ineffective. adminTransaction pins a
+  // single connection (knex trx). Builders must be stringified before
+  // entering the transaction path.
+  const toSql = (builder, p = []) => {
+    if (builder && typeof builder.toSQL === "function") {
+      const c = builder.toSQL();
+      return { sql: c.sql, params: c.bindings || [] };
+    }
+    return { sql: builder, params: p };
+  };
+  if (typeof adminTransaction === "function") {
+    await adminTransaction(async (transactionRun) => {
+      for (const chunk of chunkArray(messageIds, 500)) {
+        for (const table of ["chat_message_reads", "hidden_chat_messages", "chat_messages"]) {
+          // The two join tables key on message_id; chat_messages keys on
+          // id. Using message_id for chat_messages made the final DELETE
+          // fail with `column "message_id" does not exist` on EVERY run —
+          // the text-retention purge never deleted anything (review A3).
+          const keyColumn = table === "chat_messages" ? "id" : "message_id";
+          const { sql, params } = toSql(dbKnex(table).whereIn(keyColumn, chunk).del());
+          await transactionRun(sql, params);
+        }
+      }
     });
-    adminRun("COMMIT");
-  } catch (error) {
-    adminRun("ROLLBACK");
-    throw error;
+  } else {
+    adminRun("BEGIN");
+    try {
+      chunkArray(messageIds, 500).forEach((chunk) => {
+        adminRun(dbKnex("chat_message_reads").whereIn("message_id", chunk).del());
+        adminRun(dbKnex("hidden_chat_messages").whereIn("message_id", chunk).del());
+        adminRun(dbKnex("chat_messages").whereIn("id", chunk).del());
+      });
+      adminRun("COMMIT");
+    } catch (error) {
+      adminRun("ROLLBACK");
+      throw error;
+    }
   }
 
   adminSave();
@@ -1520,7 +1703,7 @@ async function backfillTextMessageExpiry() {
           .whereRaw("chat_message_files.message_id = chat_messages.id"),
       )
       .update({
-        expires_at: dbKnex.raw("datetime(created_at, '+' || ? || ' days')", [textRetentionDays]),
+        expires_at: dbKnex.raw("(created_at::timestamptz + (? || ' days')::interval)::text", [textRetentionDays]),
       }),
   );
 
@@ -1582,6 +1765,26 @@ const textCleanupTimer = setInterval(async () => {
 
 if (typeof textCleanupTimer.unref === "function") {
   textCleanupTimer.unref();
+}
+
+// Server-side session prune (review F2): expired sessions are also deleted
+// lazily on lookup, but rows that are never presented again would linger
+// forever — sweep them on a fixed interval. Timer is unref'd so it never
+// keeps a test process alive, and failures never crash the server.
+try {
+  await pruneExpiredSessions();
+} catch (_) {
+  // best effort startup cleanup
+}
+const sessionPruneTimer = setInterval(async () => {
+  try {
+    await pruneExpiredSessions();
+  } catch (_) {
+    // keep server alive if prune fails
+  }
+}, SESSION_PRUNE_INTERVAL_MS);
+if (typeof sessionPruneTimer.unref === "function") {
+  sessionPruneTimer.unref();
 }
 
 // Defer the storage encryption backfill so it doesn't block the event loop

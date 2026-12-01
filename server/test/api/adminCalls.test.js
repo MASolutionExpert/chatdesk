@@ -1,11 +1,30 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterAll } from "vitest";
 import request from "supertest";
-import {
-  makeApp,
-  makeSessionStore,
-  makeUserStore,
-} from "../helpers/makeApp.js";
-import { parseCallMessageBody } from "../../db.js";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /api/admin/calls — stub-harness route tests + parseCallMessageBody
+// unit tests.
+//
+// The route tests never touch a real database (adminListCalls is a stub), so
+// the app runs on the makeApp stub harness with dbConfig pinned to postgres.
+// The db.js import (for parseCallMessageBody) goes through the real Postgres
+// test harness so the module boots in postgres mode.
+//
+// NOTE: setupPgTestDb MUST run before makeApp/db.js are imported — makeApp
+// pulls in the whole api/ route chain, which creates the shared knex pool
+// (db/knex.js) at module-load time from POSTGRES_URL.
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("adminCalls");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
+
+const { parseCallMessageBody } = await import("../../db.js");
+const { makeApp, makeSessionStore, makeUserStore } = await import(
+  "../helpers/makeApp.js"
+);
 
 function makeAdminApp(adminDeps = {}) {
   const admin = {
@@ -21,6 +40,7 @@ function makeAdminApp(adminDeps = {}) {
     userStore: makeUserStore([admin]),
     deps: {
       isUserOwner: (userId) => userId === admin.id,
+      dbConfig: { client: "postgres" },
       ...adminDeps,
     },
   });
@@ -42,6 +62,7 @@ describe("GET /api/admin/calls (call-history report)", () => {
       userStore: makeUserStore([user]),
       deps: {
         isUserOwner: () => false,
+        dbConfig: { client: "postgres" },
         adminListCalls: vi.fn(),
       },
     });
@@ -53,7 +74,9 @@ describe("GET /api/admin/calls (call-history report)", () => {
   });
 
   it("requires authentication", async () => {
-    const { app } = makeApp({ deps: { adminListCalls: vi.fn() } });
+    const { app } = makeApp({
+      deps: { dbConfig: { client: "postgres" }, adminListCalls: vi.fn() },
+    });
     const res = await request(app).get("/api/admin/calls");
     expect(res.status).toBe(401);
   });

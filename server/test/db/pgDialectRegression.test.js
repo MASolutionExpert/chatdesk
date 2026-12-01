@@ -1,11 +1,34 @@
-import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, test, expect, vi, beforeEach, afterEach, afterAll } from "vitest";
 import request from "supertest";
 import bcrypt from "bcryptjs";
 import { makeApp } from "../helpers/makeApp.js";
 import { createSessionHelpers } from "../../lib/sessions.js";
 import { loadSettings } from "../../lib/appSettings.js";
-import { dbKnex } from "../../db/knex.js";
-import {
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Postgres DB driver regression tests. Formerly "dual driver": every
+// function/route is exercised in Postgres mode (promise-returning DB helpers)
+// — the SQLite legs were removed with the SQLite driver, the Postgres legs
+// and their guarantees are kept 1:1.
+//
+// The db.js / knex.js imports are dynamic and happen AFTER the harness has
+// provisioned the per-file Postgres database, because the dbKnex singleton
+// captures its connection settings at module load.
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("pgDialectRegression");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
+
+// makeApp's static import chain (appSettings → knex.js) evaluates knex.js
+// BEFORE the harness sets POSTGRES_URL, so the shared dbKnex singleton would
+// capture a broken connection string. Reset the module registry so the
+// dynamic imports below re-evaluate knex.js bound to the harness database.
+vi.resetModules();
+
+const {
   findUserByUsername,
   findUserById,
   listUsers,
@@ -56,13 +79,15 @@ import {
   run,
   getAll,
   getRow,
-  createMessage,
   listCallHistoryForUser,
   setMessageForwardOrigin,
   deleteChatById,
-} from "../../db.js";
+} = await import("../../db.js");
+// knex.js must be imported AFTER the harness has set POSTGRES_URL — the
+// dbKnex singleton captures the connection settings at module load.
+const { dbKnex } = await import("../../db/knex.js");
 
-describe("Dual Database Driver Regression Tests (SQLite & Postgres)", () => {
+describe("Postgres DB Driver Regression Tests", () => {
   let originalDbClient;
 
   beforeEach(() => {
@@ -78,8 +103,8 @@ describe("Dual Database Driver Regression Tests (SQLite & Postgres)", () => {
     vi.restoreAllMocks();
   });
 
-  // 1. Dual-engine behavior under SQLite and Postgres modes
-  describe("DB helper functions under Postgres vs SQLite modes", () => {
+  // 1. DB helper behavior under the Postgres driver
+  describe("DB helper functions under Postgres mode", () => {
     test("createMessage generates UUID and returns it directly without RETURNING in PostgreSQL mode", async () => {
       process.env.DB_CLIENT = "postgres";
       let capturedSql = null;
@@ -189,13 +214,11 @@ describe("Dual Database Driver Regression Tests (SQLite & Postgres)", () => {
       expect(unknown).toBeNull();
     });
 
-    test("isMember resolves booleans correctly under both SQLite and Postgres modes", async () => {
-      // SQLite Mode
-      delete process.env.DB_CLIENT;
-      const resSqliteFalse = await isMember(99999, 99999);
-      expect(resSqliteFalse).toBe(false);
-
-      // Postgres Mode
+    test("isMember resolves booleans correctly under Postgres mode", async () => {
+      // Postgres Mode. The former SQLite leg asserted isMember === false for
+      // a nonexistent chat against the raw DB; the same "no membership row →
+      // false" guarantee is pinned here via the empty-rows branch below
+      // ((1, 999)) plus the undefined/NaN parameter-safety checks.
       process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockImplementation(async (sql, params) => {
         if (params[0] === 1 && params[1] === 2) {
@@ -331,7 +354,7 @@ describe("Dual Database Driver Regression Tests (SQLite & Postgres)", () => {
 
   // 2. getSessionFromRequest and requireSession resolution
   describe("getSessionFromRequest and requireSession helper resolution", () => {
-    test("handles synchronous session store (SQLite)", () => {
+    test("handles synchronous session store", () => {
       const { getSessionFromRequest, requireSession } = createSessionHelpers({
         getSession: (token) =>
           token === "valid" ? { id: 1, username: "sync_user" } : null,
@@ -503,6 +526,9 @@ describe("Dual Database Driver Regression Tests (SQLite & Postgres)", () => {
           id: 7,
           username: "banneduser",
           banned: true,
+          // Password must validate first (1.8.0): banned status is only
+          // revealed AFTER valid credentials, closing the username/ban oracle.
+          password_hash: bcrypt.hashSync("password123", 10),
         }),
       );
 

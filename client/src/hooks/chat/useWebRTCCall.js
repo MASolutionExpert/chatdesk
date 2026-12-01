@@ -69,6 +69,33 @@ export const CALL_EXIT_MS = 250;
 export const ICE_RESTART_WINDOW_MS = 10000;
 
 /**
+ * True when an offer/answer/ICE candidate/camera/screen-share signal should
+ * be processed. Signals for an existing call are accepted only while a call
+ * is actually active in this session AND belongs to the chat the signal
+ * names. Previously the chat-id guard alone passed whenever the chat-id ref
+ * was empty (idle), so a stray `call:offer` created an orphan peer connection
+ * and stray ICE candidates queued up and flushed into the next call.
+ */
+export function isSignalForActiveCall(callState, activeChatId, payloadChatId) {
+  if (callState === "idle" || !activeChatId) return false;
+  return String(payloadChatId) === String(activeChatId);
+}
+
+/**
+ * True when a `call:incoming` is a duplicate notification for the call this
+ * session is already ringing for. The mount-time fetchIncomingCall() probe
+ * can race the WebSocket broadcast for the same call; the second copy must be
+ * ignored, not answered with `reject ... busy` for our own ringing call.
+ */
+export function isDuplicateIncomingRing(callState, activeChatId, payloadChatId) {
+  return (
+    callState === "ringing" &&
+    Boolean(activeChatId) &&
+    String(payloadChatId) === String(activeChatId)
+  );
+}
+
+/**
  * Capture the local media stream for a call. A video request fails on
  * camera-less devices (NotFoundError) or when the camera is otherwise
  * unusable; fall back to an audio-only call.
@@ -84,6 +111,26 @@ export async function acquireLocalMedia(wantsVideo) {
     if (!wantsVideo) throw err;
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     return { stream, hasVideo: false };
+  }
+}
+
+/**
+ * Stop screen-share tracks — the screen's video track and, when the picker
+ * granted it, the display-audio track. Both must be stopped on teardown or
+ * the display-audio track keeps capturing after hang-up. stop() failures are
+ * swallowed (tracks may already be stopped by the browser).
+ */
+export function stopScreenShareTracks(screenTrack, screenAudioTrack) {
+  if (screenTrack) {
+    screenTrack.onended = null;
+    try {
+      screenTrack.stop();
+    } catch (_) {}
+  }
+  if (screenAudioTrack) {
+    try {
+      screenAudioTrack.stop();
+    } catch (_) {}
   }
 }
 
@@ -154,6 +201,27 @@ export async function swapCameraTrack({ pc, stream, newTrack, videoEl }) {
     } catch (_) {}
     throw err;
   }
+}
+
+/**
+ * Decide whether a media stream that was just acquired still belongs to a
+ * live call. getUserMedia can take arbitrarily long (permission prompt), and
+ * the call may be torn down while it is pending — by the user hanging up, by
+ * the peer cancelling, or by any signal that resets the call state. When that
+ * happens the freshly captured mic/camera stream must be stopped immediately
+ * instead of being adopted by the dead call (it would otherwise never be
+ * released and the mic indicator would stay on).
+ *
+ * @param {number} epoch captured before the await
+ * @param {number} currentEpoch the ref value after the await
+ * @param {{callState?: string, callEndReason?: string|null, exitTimerPending?: *}} call
+ */
+export function isCallMediaStale(epoch, currentEpoch, call = {}) {
+  if (epoch !== currentEpoch) return true;
+  if (call.callState === "idle") return true;
+  if (call.callEndReason) return true;
+  if (call.exitTimerPending) return true;
+  return false;
 }
 
 /**
@@ -244,6 +312,11 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
   // server's ring-ended broadcast for its own call (the SSE event can arrive
   // before the HTTP accept response does).
   const isAcceptingRef = useRef(false);
+  // Bumped on every call teardown (resetCallState / finishCall). Media
+  // acquisition captures it before the await and re-checks afterwards, so a
+  // stream granted while the permission prompt was open is dropped instead of
+  // being attached to a call that already ended.
+  const callEpochRef = useRef(0);
 
   // Mirrors of state used inside stable callbacks so they never read stale values
   const callStateRef = useRef(callState);
@@ -350,16 +423,17 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
   const releaseScreenShare = useCallback(() => {
     const track = screenTrackRef.current;
     screenTrackRef.current = null;
-    if (track) {
-      track.onended = null;
-      try {
-        track.stop();
-      } catch (_) {}
-    }
+    // The display-audio track must be stopped too, and the sender ref reset:
+    // otherwise the track keeps capturing after hang-up and the next call's
+    // share would call replaceTrack on a sender from a closed peer connection.
+    const screenAudioTrack = screenAudioSenderRef.current?.track;
+    stopScreenShareTracks(track, screenAudioTrack);
+    screenAudioSenderRef.current = null;
     videoSenderRef.current = null;
   }, []);
 
   const resetCallState = useCallback(() => {
+    callEpochRef.current += 1;
     if (durationTimerRef.current) {
       clearInterval(durationTimerRef.current);
       durationTimerRef.current = null;
@@ -462,6 +536,7 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
         endExitTimerRef.current
       )
         return;
+      callEpochRef.current += 1;
       callEndReasonRef.current = reason;
       callEndDetailRef.current = detail;
       setCallEndReason(reason);
@@ -605,6 +680,14 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
       }
       if (pc.connectionState === "failed" || pc.connectionState === "closed") {
         if (pc.connectionState === "failed") {
+          // The 5s "disconnected" grace timer must not outlive this point:
+          // browsers transition connected → disconnected → failed, and the
+          // timer would otherwise fire mid-restart and end the call before
+          // the ICE restart gets its full recovery window.
+          if (disconnectTimerRef.current) {
+            clearTimeout(disconnectTimerRef.current);
+            disconnectTimerRef.current = null;
+          }
           void logIceDiagnostics(pc, "failed");
           // One automatic ICE restart before giving up — see the refs above.
           // Both sides may attempt it at once; the polite/impolite offer
@@ -763,9 +846,23 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
       });
 
       try {
+        const callEpoch = callEpochRef.current;
         const { stream: gotStream, hasVideo } = await acquireLocalMedia(
           type === "video",
         );
+        // The call may have been torn down while the permission prompt was
+        // open (user hung up, peer cancelled): stop the fresh capture right
+        // away and bail out before touching refs or ringing the callee.
+        if (
+          isCallMediaStale(callEpoch, callEpochRef.current, {
+            callState: callStateRef.current,
+            callEndReason: callEndReasonRef.current,
+            exitTimerPending: endExitTimerRef.current,
+          })
+        ) {
+          gotStream?.getTracks().forEach((t) => t.stop());
+          return;
+        }
         localStreamRef.current = gotStream;
         // A video call started on a device without a usable camera joins
         // audio-only with the camera off.
@@ -902,10 +999,24 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
 
     isAcceptingRef.current = true;
     try {
+      const callEpoch = callEpochRef.current;
       const acceptedType = callTypeRef.current;
       const { stream, hasVideo } = await acquireLocalMedia(
         acceptedType === "video",
       );
+      // The ring may have been resolved elsewhere (caller cancelled, another
+      // session accepted) while the permission prompt was open: drop the
+      // fresh capture instead of building a peer connection for a dead call.
+      if (
+        isCallMediaStale(callEpoch, callEpochRef.current, {
+          callState: callStateRef.current,
+          callEndReason: callEndReasonRef.current,
+          exitTimerPending: endExitTimerRef.current,
+        })
+      ) {
+        stream?.getTracks().forEach((t) => t.stop());
+        return;
+      }
       localStreamRef.current = stream;
       // Voice calls start with camera off; a video call without a usable
       // camera joins audio-only with the camera off.
@@ -1146,13 +1257,7 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
     const audioTrack = screenAudioSenderRef.current?.track;
     const sender = videoSenderRef.current;
     screenTrackRef.current = null;
-    track.onended = null;
-    try {
-      track.stop();
-    } catch (_) {}
-    try {
-      audioTrack?.stop();
-    } catch (_) {}
+    stopScreenShareTracks(track, audioTrack);
     setIsScreenSharing(false);
     const pc = peerConnectionRef.current;
     if (sender && pc && pc.signalingState !== "closed") {
@@ -1274,8 +1379,21 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
             return;
           }
 
-          // Busy: reject second call if already active
+          // Busy handling: a duplicate notification for the call we are
+          // already ringing for (mount-time fetchIncomingCall racing the
+          // WebSocket broadcast) must be ignored — rejecting it would hang up
+          // our own incoming ring. Any other incoming call while we are in a
+          // call is genuinely busy.
           if (callStateRef.current !== "idle") {
+            if (
+              isDuplicateIncomingRing(
+                callStateRef.current,
+                callChatIdRef.current,
+                payload.chatId,
+              )
+            ) {
+              return;
+            }
             void postSignal("reject", { chatId: payload.chatId, reason: "busy" });
             return;
           }
@@ -1328,8 +1446,11 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
 
         case "call:offer": {
           if (
-            callChatIdRef.current &&
-            String(payload.chatId) !== String(callChatIdRef.current)
+            !isSignalForActiveCall(
+              callStateRef.current,
+              callChatIdRef.current,
+              payload.chatId,
+            )
           ) {
             return;
           }
@@ -1392,8 +1513,11 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
 
         case "call:answer": {
           if (
-            callChatIdRef.current &&
-            String(payload.chatId) !== String(callChatIdRef.current)
+            !isSignalForActiveCall(
+              callStateRef.current,
+              callChatIdRef.current,
+              payload.chatId,
+            )
           ) {
             return;
           }
@@ -1435,8 +1559,11 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
 
         case "call:ice-candidate": {
           if (
-            callChatIdRef.current &&
-            String(payload.chatId) !== String(callChatIdRef.current)
+            !isSignalForActiveCall(
+              callStateRef.current,
+              callChatIdRef.current,
+              payload.chatId,
+            )
           ) {
             return;
           }
@@ -1457,8 +1584,11 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
 
         case "call:camera-state": {
           if (
-            callChatIdRef.current &&
-            String(payload.chatId) !== String(callChatIdRef.current)
+            !isSignalForActiveCall(
+              callStateRef.current,
+              callChatIdRef.current,
+              payload.chatId,
+            )
           ) {
             return;
           }
@@ -1473,8 +1603,11 @@ export function useWebRTCCall({ realtimeSenderRef } = {}) {
 
         case "call:screen-share-state": {
           if (
-            callChatIdRef.current &&
-            String(payload.chatId) !== String(callChatIdRef.current)
+            !isSignalForActiveCall(
+              callStateRef.current,
+              callChatIdRef.current,
+              payload.chatId,
+            )
           ) {
             return;
           }

@@ -8,22 +8,22 @@ export const migration001InitialSchema = {
       );
 
       CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         username TEXT UNIQUE NOT NULL,
         nickname TEXT,
         avatar_url TEXT,
         color TEXT,
         status TEXT NOT NULL DEFAULT 'online',
         password_hash TEXT NOT NULL,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         last_seen TEXT
       );
 
       CREATE TABLE IF NOT EXISTS chats (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         name TEXT,
         type TEXT NOT NULL DEFAULT 'dm',
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text)
       );
 
       CREATE TABLE IF NOT EXISTS chat_members (
@@ -36,12 +36,12 @@ export const migration001InitialSchema = {
       );
 
       CREATE TABLE IF NOT EXISTS chat_messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         chat_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
         body TEXT NOT NULL,
         client_request_id TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         read_at TEXT,
         read_by_user_id INTEGER,
         FOREIGN KEY (chat_id) REFERENCES chats (id),
@@ -51,18 +51,18 @@ export const migration001InitialSchema = {
       CREATE TABLE IF NOT EXISTS hidden_chats (
         user_id INTEGER NOT NULL,
         chat_id INTEGER NOT NULL,
-        hidden_at TEXT NOT NULL DEFAULT (datetime('now')),
+        hidden_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         PRIMARY KEY (user_id, chat_id),
         FOREIGN KEY (user_id) REFERENCES users (id),
         FOREIGN KEY (chat_id) REFERENCES chats (id)
       );
 
       CREATE TABLE IF NOT EXISTS sessions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         user_id INTEGER NOT NULL,
         token TEXT UNIQUE NOT NULL,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        last_seen TEXT NOT NULL DEFAULT (datetime('now')),
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
+        last_seen TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         FOREIGN KEY (user_id) REFERENCES users (id)
       );
 

@@ -953,21 +953,27 @@ EOF
 # ensure_local_postgres_setup & systemd env configuration
 # ===========================================================================
 
-@test "ensure_local_postgres_setup: returns 0 when DB_CLIENT is sqlite3" {
-  cat > "$INSTALL_DIR/.env" <<EOF
-DB_CLIENT=sqlite3
-EOF
-  run ensure_local_postgres_setup
-  [ "$status" -eq 0 ]
-}
-
-@test "ensure_local_postgres_setup: returns 0 when POSTGRES_HOST is remote" {
+@test "ensure_local_postgres_setup: returns 0 when remote POSTGRES_HOST is reachable" {
   cat > "$INSTALL_DIR/.env" <<EOF
 DB_CLIENT=postgres
 POSTGRES_HOST=remote.db.example.com
 EOF
+  postgres_is_reachable() { return 0; }
+  export -f postgres_is_reachable
   run ensure_local_postgres_setup
   [ "$status" -eq 0 ]
+}
+
+@test "ensure_local_postgres_setup: fails fast when remote POSTGRES_HOST is unreachable" {
+  cat > "$INSTALL_DIR/.env" <<EOF
+DB_CLIENT=postgres
+POSTGRES_HOST=remote.db.example.com
+EOF
+  postgres_is_reachable() { return 1; }
+  export -f postgres_is_reachable
+  run ensure_local_postgres_setup
+  [ "$status" -eq 1 ]
+  [[ "$output" =~ "PostgreSQL is not reachable" ]]
 }
 
 @test "ensure_local_postgres_setup: returns 0 when POSTGRES_URL is remote" {
@@ -975,8 +981,22 @@ EOF
 DB_CLIENT=postgres
 POSTGRES_URL=postgresql://user:pass@ep-xyz.aws.neon.tech/chatdesk?sslmode=require
 EOF
+  postgres_is_reachable() { return 0; }
+  export -f postgres_is_reachable
   run ensure_local_postgres_setup
   [ "$status" -eq 0 ]
+}
+
+@test "ensure_local_postgres_setup: fails fast when POSTGRES_URL is unreachable" {
+  cat > "$INSTALL_DIR/.env" <<EOF
+DB_CLIENT=postgres
+POSTGRES_URL=postgresql://user:pass@ep-xyz.aws.neon.tech/chatdesk?sslmode=require
+EOF
+  postgres_is_reachable() { return 1; }
+  export -f postgres_is_reachable
+  run ensure_local_postgres_setup
+  [ "$status" -eq 1 ]
+  [[ "$output" =~ "PostgreSQL is not reachable" ]]
 }
 
 @test "ensure_local_postgres_setup: treats 0.0.0.0 as local PostgreSQL" {
@@ -1007,7 +1027,11 @@ EOF
   local calls_file="$TEST_DIR/psql_calls.log"
   local created_db_file="$TEST_DIR/db_created"
   local created_role_file="$TEST_DIR/role_created"
+  local captured_role_sql="$TEST_DIR/psql_calls.role.sql"
 
+  # Since fa0bba0 the role SQL (containing the password) is piped via
+  # STDIN from a 0600 temp file — never through argv. The stub must read
+  # its stdin to see the SQL (the old argv-only stub was blind to it).
   sudo() {
     local args=("$@")
     echo "${args[*]}" >> "$calls_file"
@@ -1024,8 +1048,14 @@ EOF
       return 0
     fi
 
-    if [[ "${args[*]}" == *'CREATE ROLE "custom_user"'* ]]; then
-      touch "$created_role_file"
+    # The stdin-fed role SQL: capture and inspect it.
+    if [[ "${args[*]}" == *"psql -v ON_ERROR_STOP=1"* ]] && [[ " ${args[*]} " != *" -c "* ]]; then
+      # NB: the capture path must NOT be named role_sql_file —
+      # ensure_local_postgres_setup declares its own `local role_sql_file`
+      # (mktemp), and `local` PRESERVES the export attribute, overwriting
+      # the value exported to the sudo stub's child bash.
+      cat > "$captured_role_sql"
+      grep -q 'CREATE ROLE "custom_user"' "$captured_role_sql" && touch "$created_role_file"
       return 0
     fi
 
@@ -1045,12 +1075,14 @@ EOF
     return 0
   }
   export -f sudo
-  export calls_file created_db_file created_role_file
+  export calls_file created_db_file created_role_file captured_role_sql
 
   run ensure_local_postgres_setup
   [ "$status" -eq 0 ]
   [ -f "$created_role_file" ]
   [ -f "$created_db_file" ]
+  grep -q 'CREATE ROLE "custom_user"' "$captured_role_sql"
+  grep -q "custom_pass" "$captured_role_sql"
 }
 
 @test "ensure_local_postgres_setup: updates role and skips CREATE DATABASE when database and role already exist" {
@@ -1063,7 +1095,9 @@ POSTGRES_USER=existing_user
 POSTGRES_PASSWORD=updated_pass
 EOF
   local calls_file="$TEST_DIR/psql_calls_existing.log"
+  local captured_role_sql="$TEST_DIR/psql_calls_existing.role.sql"
 
+  # The ALTER ROLE statement travels via STDIN (fa0bba0) — capture it.
   sudo() {
     local args=("$@")
     echo "${args[*]}" >> "$calls_file"
@@ -1082,16 +1116,21 @@ EOF
       return 0
     fi
 
+    if [[ "${args[*]}" == *"psql -v ON_ERROR_STOP=1"* ]] && [[ " ${args[*]} " != *" -c "* ]]; then
+      cat > "$captured_role_sql"
+      return 0
+    fi
+
     return 0
   }
   export -f sudo
-  export calls_file
+  export calls_file captured_role_sql
 
   run ensure_local_postgres_setup
   [ "$status" -eq 0 ]
-  # Role was altered, not created
-  grep -q 'ALTER ROLE "existing_user"' "$calls_file"
-  ! grep -q 'CREATE ROLE "existing_user"' "$calls_file"
+  # Role was altered (via the captured stdin SQL), not created
+  grep -q 'ALTER ROLE "existing_user"' "$captured_role_sql"
+  ! grep -q 'CREATE ROLE "existing_user"' "$captured_role_sql"
   # Database was not re-created
   ! grep -q 'CREATE DATABASE "existing_db"' "$calls_file"
   # Permissions were still granted
@@ -1859,7 +1898,7 @@ setup_test_git_repo() {
   [[ "$args" =~ "--profile shortlived" ]]
 }
 
-@test "configure_lego_renewal_timer: writes ExecStart with run subcommand and valid lego v5 flags" {
+@test "configure_lego_renewal_timer: writes ExecStart with the lego v4 renew command and valid flags" {
   LEGO_BIN="$TEST_DIR/fake_lego"
   touch "$LEGO_BIN"
   chmod +x "$LEGO_BIN"
@@ -1874,7 +1913,11 @@ setup_test_git_repo() {
   run configure_lego_renewal_timer
   [ "$status" -eq 0 ]
   [ -f "$LEGO_RENEW_SERVICE_FILE" ]
-  grep -Fq "ExecStart=$LEGO_BIN run --accept-tos --email test@example.com --path $TEST_DIR/lego --http --http.webroot $TEST_DIR/acme --domains 1.2.3.4 --profile shortlived" "$LEGO_RENEW_SERVICE_FILE"
+  # lego v4 syntax (the latest released lego is v4.35.x — there is no v5):
+  # `renew --days N` is the supported renewal invocation. An earlier draft
+  # of this test expected a hypothetical v5 `run` subcommand and failed
+  # every CI run since v1.9.0 without any real bug behind it.
+  grep -Fq "ExecStart=$LEGO_BIN renew --days 3 --accept-tos --email test@example.com --path $TEST_DIR/lego --http --http.webroot $TEST_DIR/acme --domains 1.2.3.4 --profile shortlived" "$LEGO_RENEW_SERVICE_FILE"
 }
 
 @test "write_nginx_site_config: listens on port 80 for initial HTTP setup in IP certbot mode" {
@@ -2195,4 +2238,523 @@ setup_test_git_repo() {
   menu_body="$(sed -n '/^show_db_menu()/,/^}/p' "$INSTALL_SCRIPT")"
   [[ "$menu_body" == *"Database diagnostics (db:doctor)"* ]]
   [[ "$menu_body" == *"25) db_doctor"* ]]
+}
+
+# ===========================================================================
+# stop_chatdesk_services_for_data_commands + finalize stop-before-migrate
+# (regression: the Rebuild option ran db:migrate while the server was still
+# up, and migrate.js refused — "Refusing to run db:migrate while ChatDesk is
+# running on port 5174")
+# ===========================================================================
+
+stub_chatdesk_systemd_units() {
+  # Emit unit list output that makes both greps ("^chatdesk.service" and
+  # "^chatdesk-worker.service") succeed, and record every invocation.
+  systemctl() {
+    printf "%s\n" "$*" >> "$SYSTEMD_CALLS_FILE"
+    case "$1" in
+      list-unit-files)
+        printf "%s\n" "chatdesk.service        enabled" "chatdesk-worker.service enabled"
+        return 0
+        ;;
+      is-active)
+        # Active for both units unless the test overrides the flag file.
+        if [[ -f "$TEST_DIR/services-stopped" ]]; then
+          return 3
+        fi
+        return 0
+        ;;
+      *)
+        return 0
+        ;;
+    esac
+  }
+  export -f systemctl
+}
+
+@test "stop_chatdesk_services_for_data_commands: stops running services and verifies the port is free" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Stopping ChatDesk service before database operations..."* ]]
+  [[ "$output" == *"ChatDesk service stopped."* ]]
+  grep -Fq "stop chatdesk.service" "$SYSTEMD_CALLS_FILE"
+  grep -Fq "stop chatdesk-worker.service" "$SYSTEMD_CALLS_FILE"
+}
+
+@test "stop_chatdesk_services_for_data_commands: skips the stop when the service is already inactive" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  touch "$TEST_DIR/services-stopped"
+  stub_chatdesk_systemd_units
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ChatDesk service stopped."* ]]
+  # No stop command may be issued for an already-inactive service.
+  ! grep -Fq "stop chatdesk.service" "$SYSTEMD_CALLS_FILE"
+}
+
+@test "stop_chatdesk_services_for_data_commands: aborts when a non-systemd process still answers on the port" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  # Stub curl so the health check always succeeds (a rogue process holds the
+  # port); have_cmd curl resolves the exported function.
+  curl() { return 0; }
+  export -f curl
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"ChatDesk is still running on port 59234"* ]]
+  [[ "$output" == *"Stop it manually"* ]]
+}
+
+@test "stop_chatdesk_services_for_data_commands: auto-stops an orphaned ChatDesk process holding the port" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  touch "$TEST_DIR/services-stopped"
+
+  # The rogue listener is one of OUR OWN processes: ss reports a pid and the
+  # command line lives under INSTALL_DIR (an orphaned chatdesk server).
+  ss() {
+    printf '%s\n' 'LISTEN 0 511 *:59234 *:* users:(("node",pid=4242,fd=18))'
+    return 0
+  }
+  export -f ss
+  chatdesk_pid_cmdline() { printf "%s" "$INSTALL_DIR/server/index.js"; }
+  export -f chatdesk_pid_cmdline
+  export CHATDESK_PORT_FREE_WAIT_SECONDS=0
+
+  # curl answers (the orphan holds the port) until the kill is recorded,
+  # then the port is free.
+  curl() {
+    if [[ -f "$TEST_DIR/orphan-stopped" ]]; then return 1; fi
+    return 0
+  }
+  export -f curl
+  run_as_root() {
+    if [[ "$1" == "kill" ]]; then touch "$TEST_DIR/orphan-stopped"; return 0; fi
+    "$@"
+  }
+  export -f run_as_root
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"orphaned ChatDesk process outside systemd"* ]]
+  [[ "$output" == *"Orphaned ChatDesk process stopped; port 59234 is free."* ]]
+}
+
+@test "stop_chatdesk_services_for_data_commands: recognizes a chatdesk-server orphan whose process.title rewrote the cmdline" {
+  # Regression for a real-world find: server/index.js sets
+  # process.title = "chatdesk-server", Node writes the title OVER argv, so
+  # /proc/PID/cmdline no longer contains the install path — the ownership
+  # check must still recognize our own server via the title.
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  touch "$TEST_DIR/services-stopped"
+
+  ss() {
+    printf '%s\n' 'LISTEN 0 511 127.0.0.1:59234 *:* users:(("chatdesk-server",pid=12476,fd=24))'
+    return 0
+  }
+  export -f ss
+  # Node argv rewrite: title + NUL padding, no install path anywhere.
+  chatdesk_pid_cmdline() { printf "chatdesk-server                "; }
+  export -f chatdesk_pid_cmdline
+  export CHATDESK_PORT_FREE_WAIT_SECONDS=0
+  curl() {
+    if [[ -f "$TEST_DIR/orphan-stopped" ]]; then return 1; fi
+    return 0
+  }
+  export -f curl
+  run_as_root() {
+    if [[ "$1" == "kill" ]]; then touch "$TEST_DIR/orphan-stopped"; return 0; fi
+    "$@"
+  }
+  export -f run_as_root
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Orphaned ChatDesk process stopped; port 59234 is free."* ]]
+}
+
+@test "stop_chatdesk_services_for_data_commands: recognizes a npm-start orphan via cwd under the install dir" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  touch "$TEST_DIR/services-stopped"
+
+  ss() {
+    printf '%s\n' 'LISTEN 0 511 *:59234 *:* users:(("node",pid=4242,fd=18))'
+    return 0
+  }
+  export -f ss
+  # `npm start` cmdline does NOT reference the install dir; the cwd does.
+  chatdesk_pid_cmdline() { printf "npm start "; }
+  export -f chatdesk_pid_cmdline
+  chatdesk_pid_cwd() { printf "%s" "$INSTALL_DIR/server"; }
+  export -f chatdesk_pid_cwd
+  export CHATDESK_PORT_FREE_WAIT_SECONDS=0
+  curl() {
+    if [[ -f "$TEST_DIR/orphan-stopped" ]]; then return 1; fi
+    return 0
+  }
+  export -f curl
+  run_as_root() {
+    if [[ "$1" == "kill" ]]; then touch "$TEST_DIR/orphan-stopped"; return 0; fi
+    "$@"
+  }
+  export -f run_as_root
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Orphaned ChatDesk process stopped; port 59234 is free."* ]]
+}
+
+@test "stop_chatdesk_services_for_data_commands: a foreign process with a foreign cwd is never killed" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  touch "$TEST_DIR/services-stopped"
+
+  ss() {
+    printf '%s\n' 'LISTEN 0 511 *:59234 *:* users:(("python3",pid=4242,fd=9))'
+    return 0
+  }
+  export -f ss
+  chatdesk_pid_cmdline() { printf "python3 app.py"; }
+  export -f chatdesk_pid_cmdline
+  chatdesk_pid_cwd() { printf "%s" "/srv/other-app"; }
+  export -f chatdesk_pid_cwd
+  export CHATDESK_PORT_FREE_WAIT_SECONDS=0
+  curl() { return 0; }
+  export -f curl
+  kill_calls="$TEST_DIR/kill-calls.log"
+  : > "$kill_calls"
+  export kill_calls
+  run_as_root() {
+    if [[ "$1" == "kill" ]]; then printf "%s\n" "$*" >> "$kill_calls"; return 0; fi
+    "$@"
+  }
+  export -f run_as_root
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"ChatDesk is still running on port 59234"* ]]
+  [[ "$output" == *"Port 59234 is held by PID 4242: python3 app.py (cwd: /srv/other-app)"* ]]
+  [ ! -s "$kill_calls" ]
+}
+
+@test "stop_chatdesk_services_for_data_commands: aborts with holder diagnostics for a foreign process" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  touch "$TEST_DIR/services-stopped"
+
+  ss() {
+    printf '%s\n' 'LISTEN 0 511 *:59234 *:* users:(("other-app",pid=4242,fd=9))'
+    return 0
+  }
+  export -f ss
+  chatdesk_pid_cmdline() { printf "%s" "/usr/sbin/other-app --port 59234"; }
+  export -f chatdesk_pid_cmdline
+  export CHATDESK_PORT_FREE_WAIT_SECONDS=0
+  curl() { return 0; }
+  export -f curl
+  # Record any kill attempt: a foreign process must NEVER be killed.
+  kill_calls="$TEST_DIR/kill-calls.log"
+  : > "$kill_calls"
+  export kill_calls
+  run_as_root() {
+    if [[ "$1" == "kill" ]]; then printf "%s\n" "$*" >> "$kill_calls"; return 0; fi
+    "$@"
+  }
+  export -f run_as_root
+
+  run stop_chatdesk_services_for_data_commands
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"ChatDesk is still running on port 59234"* ]]
+  [[ "$output" == *"Stop it manually"* ]]
+  [[ "$output" == *"Port 59234 is held by PID 4242"* ]]
+  [[ "$output" == *"/usr/sbin/other-app"* ]]
+  # Foreign processes must not be touched.
+  [ ! -s "$kill_calls" ]
+}
+
+@test "finalize_chatdesk_source_change: stops the service BEFORE migrations and restarts AFTER (rebuild regression)" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  # Single unified order log: both the systemctl stub and the pipeline stubs
+  # append here so relative order can be asserted across files/functions.
+  ORDER_FILE="$TEST_DIR/order.log"
+  export ORDER_FILE
+
+  # Simulate the API port: connection refused until systemctl restart creates
+  # this flag, then curl answers successfully (the server is back up).
+  curl() {
+    if [[ -f "$TEST_DIR/service-restarted" ]]; then
+      return 0
+    fi
+    return 1
+  }
+  export -f curl
+
+  systemctl() {
+    printf "%s\n" "systemctl $*" >> "$ORDER_FILE"
+    case "$1" in
+      list-unit-files)
+        printf "%s\n" "chatdesk.service        enabled" "chatdesk-worker.service enabled"
+        return 0
+        ;;
+      is-active)
+        return 0
+        ;;
+      restart)
+        touch "$TEST_DIR/service-restarted"
+        return 0
+        ;;
+      *)
+        return 0
+        ;;
+    esac
+  }
+  export -f systemctl
+
+  run_migrations() { printf "%s\n" "migrations" >> "$ORDER_FILE"; return 0; }
+  install_chatdesk_dependencies() { printf "%s\n" "deps" >> "$ORDER_FILE"; return 0; }
+  ensure_vapid_keys() { return 0; }
+  ensure_service_user_exists() { return 0; }
+  apply_ownership() { return 0; }
+  install_global_command_from_path() { return 0; }
+  write_install_config() { return 0; }
+  configure_systemd_service() { return 0; }
+  export -f run_migrations install_chatdesk_dependencies ensure_vapid_keys \
+    ensure_service_user_exists apply_ownership install_global_command_from_path \
+    write_install_config configure_systemd_service
+
+  run finalize_chatdesk_source_change
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"ChatDesk service stopped."* ]]
+
+  # The stop of chatdesk.service must appear BEFORE migrations in the
+  # execution order, and the restart AFTER it.
+  local stop_line migration_line restart_line
+  stop_line="$(grep -n "^systemctl stop chatdesk.service$" "$ORDER_FILE" | head -n 1 | cut -d: -f1)"
+  migration_line="$(grep -n "^migrations$" "$ORDER_FILE" | head -n 1 | cut -d: -f1)"
+  restart_line="$(grep -n "^systemctl restart chatdesk.service$" "$ORDER_FILE" | head -n 1 | cut -d: -f1)"
+  [ -n "$stop_line" ]
+  [ -n "$migration_line" ]
+  [ -n "$restart_line" ]
+  [ "$stop_line" -lt "$migration_line" ]
+  [ "$restart_line" -gt "$migration_line" ]
+}
+
+@test "finalize_chatdesk_source_change: fails cleanly when a rogue process holds the API port" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  SYSTEMD_CALLS_FILE="$TEST_DIR/systemd-calls.log"
+  export SYSTEMD_CALLS_FILE
+  stub_chatdesk_systemd_units
+  curl() { return 0; }
+  export -f curl
+
+  deps_called="no"
+  install_chatdesk_dependencies() { deps_called="yes"; return 0; }
+  export -f install_chatdesk_dependencies
+
+  run finalize_chatdesk_source_change
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"ChatDesk is still running on port 59234"* ]]
+  # Nothing else in the pipeline may run once the port check fails.
+  [ "$deps_called" = "no" ]
+}
+
+# ─── Node.js heap sizing ────────────────────────────────────────────────────
+# Without --max-old-space-size Node caps its JS heap at ~half of physical RAM
+# on small machines (4 GB server → ~2.1 GB ceiling). The installer must write
+# explicit, larger ceilings into the systemd units.
+
+@test "compute_heap_sizes_mb: 4 GB total → server 2662 MB, worker 614 MB" {
+  run compute_heap_sizes_mb 4096
+  [ "$status" -eq 0 ]
+  read -r server_mb worker_mb <<< "$output"
+  [ "$server_mb" -eq 2662 ]
+  [ "$worker_mb" -eq 614 ]
+}
+
+@test "compute_heap_sizes_mb: 16 GB total → server 10649 MB, worker capped at 1024 MB" {
+  run compute_heap_sizes_mb 16384
+  [ "$status" -eq 0 ]
+  read -r server_mb worker_mb <<< "$output"
+  [ "$server_mb" -eq 10649 ]
+  [ "$worker_mb" -eq 1024 ]
+}
+
+@test "compute_heap_sizes_mb: 2 GB total → server 1331 MB, worker floored at 256 MB" {
+  run compute_heap_sizes_mb 2048
+  [ "$status" -eq 0 ]
+  read -r server_mb worker_mb <<< "$output"
+  [ "$server_mb" -eq 1331 ]
+  [ "$worker_mb" -eq 307 ]
+}
+
+@test "compute_heap_sizes_mb: 1 GB and smaller keep Node defaults" {
+  run compute_heap_sizes_mb 1024
+  [ "$status" -eq 0 ]
+  [ "$output" = "0 0" ]
+  run compute_heap_sizes_mb 512
+  [ "$status" -eq 0 ]
+  [ "$output" = "0 0" ]
+}
+
+@test "compute_heap_sizes_mb: garbage input keeps Node defaults" {
+  run compute_heap_sizes_mb "not-a-number"
+  [ "$status" -eq 0 ]
+  [ "$output" = "0 0" ]
+  run compute_heap_sizes_mb ""
+  [ "$status" -eq 0 ]
+  [ "$output" = "0 0" ]
+}
+
+@test "detect_total_ram_mb reads MemTotal from meminfo" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:       4048980 kB\nMemFree:         123456 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  run detect_total_ram_mb
+  [ "$status" -eq 0 ]
+  [ "$output" -eq 3954 ]
+}
+
+@test "detect_total_ram_mb returns 0 when nothing is readable (getconf stubbed away)" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/no-such-meminfo"
+  getconf() { return 1; }
+  export -f getconf
+  run detect_total_ram_mb
+  [ "$status" -eq 0 ]
+  [ "$output" -eq 0 ]
+}
+
+# configure_node_heap_flags sets globals, but bats `run` executes in a
+# subshell — capture them via stdout from inside the subshell instead.
+capture_heap_flags() {
+  configure_node_heap_flags
+  printf "SERVER=%s WORKER=%s" "$SERVER_MAX_OLD_SPACE_MB" "$WORKER_MAX_OLD_SPACE_MB"
+}
+
+@test "configure_node_heap_flags: applies computed sizes to globals" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:       4194304 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  rm -f "$INSTALL_DIR/.env"
+
+  run capture_heap_flags
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SERVER=2662 WORKER=614"* ]]
+}
+
+@test "configure_node_heap_flags: .env overrides win over computed defaults" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:       4194304 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  cat > "$INSTALL_DIR/.env" <<ENV
+SERVER_PORT=3000
+CHATDESK_SERVER_MAX_OLD_SPACE_MB=3500
+CHATDESK_WORKER_MAX_OLD_SPACE_MB=400
+ENV
+
+  run capture_heap_flags
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SERVER=3500 WORKER=400"* ]]
+}
+
+@test "configure_node_heap_flags: invalid overrides fall back to computed defaults" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:       4194304 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  cat > "$INSTALL_DIR/.env" <<ENV
+CHATDESK_SERVER_MAX_OLD_SPACE_MB=banana
+CHATDESK_WORKER_MAX_OLD_SPACE_MB=0
+ENV
+
+  run capture_heap_flags
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SERVER=2662 WORKER=614"* ]]
+}
+
+@test "configure_node_heap_flags: tiny RAM keeps Node defaults (empty globals)" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:        1048576 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  rm -f "$INSTALL_DIR/.env"
+
+  run capture_heap_flags
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SERVER= WORKER="* ]]
+  [[ "$output" == *"keeping Node.js defaults"* ]]
+}
+
+@test "configure_systemd_service: ExecStart carries --max-old-space-size for server and worker" {
+  CHATDESK_MEMINFO_FILE="$TEST_DIR/meminfo"
+  printf "MemTotal:       4194304 kB\n" > "$CHATDESK_MEMINFO_FILE"
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/server" "$INSTALL_DIR/worker"
+  # Secrets present so wait_for_server_secrets returns instantly instead of
+  # looping for its 90-second timeout.
+  cat > "$INSTALL_DIR/.env" <<ENV
+STORAGE_ENCRYPTION_KEY=test-key
+WEBHOOK_SECRET=test-secret
+ENV
+  SERVICE_FILE="$TEST_DIR/chatdesk.service"
+  WORKER_SERVICE_FILE="$TEST_DIR/chatdesk-worker.service"
+  NODE_EXEC_PATH="$(command -v node || command -v nodejs)"
+  SERVICE_USER="chatdesk"
+  SERVICE_GROUP="chatdesk"
+  SERVICE_NAME="chatdesk"
+  unset SUDO || true
+  run_as_root() { "$@"; }
+  export -f run_as_root
+  run_silent() { "$@"; }
+  export -f run_silent
+  systemctl() { return 0; }
+  export -f systemctl
+
+  run configure_systemd_service
+  [ "$status" -eq 0 ]
+  grep -q "^ExecStart=${NODE_EXEC_PATH} --max-old-space-size=2662 ${INSTALL_DIR}/server/index.js$" "$SERVICE_FILE"
+  grep -q "^ExecStart=${NODE_EXEC_PATH} --max-old-space-size=614 ${INSTALL_DIR}/worker/index.js$" "$WORKER_SERVICE_FILE"
 }

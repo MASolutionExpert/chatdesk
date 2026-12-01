@@ -247,7 +247,7 @@ describe("ChatsListPanel — DM chat card badges", () => {
       <ChatsListPanel {...BASE_PROPS} visibleChats={[makeDmChat(peer)]} />,
     );
     const verified = page.getByLabelText("Verified");
-    const admin = page.getByLabelText("Server Admin");
+    const admin = page.getByLabelText("Support Operator");
     await expect.element(verified).toBeInTheDocument();
     await expect.element(admin).toBeInTheDocument();
     const verifiedEl = verified.element();
@@ -310,7 +310,7 @@ describe("ChatsListPanel — group/channel chat card badges", () => {
       .element(page.getByLabelText("Server Owner"))
       .not.toBeInTheDocument();
     await expect
-      .element(page.getByLabelText("Server Admin"))
+      .element(page.getByLabelText("Support Operator"))
       .not.toBeInTheDocument();
   });
 });

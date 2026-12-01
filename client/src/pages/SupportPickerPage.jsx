@@ -1,33 +1,41 @@
 import { useEffect, useState } from "react";
 import { LoaderCircle, LifeBuoy } from "../icons/lucide.js";
-import { hasPersian } from "../utils/fontUtils.js";
 import { listDepartments, createSupportRequest } from "../api/chatApi.js";
 import { OPEN_CHAT_ID_KEY } from "../utils/chatPageConstants.js";
+import { useI18n } from "../i18n/index.js";
 
 /**
  * SupportPickerPage — shown right after a customer signs up (and reachable
- * any time at /departments). The customer picks a department and sends the
- * first message; the server fairly-routes the conversation to the operator
- * with the fewest open conversations in that department.
+ * any time at /departments). The customer picks a department and the server
+ * fairly-routes the conversation to the operator with the fewest open
+ * conversations in that department. No message field: the ticket opens with
+ * the assistant's welcome message and the customer writes directly in the
+ * ticket window (AI-first flow).
  */
 export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
+  const { t } = useI18n();
   const [departments, setDepartments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selectedDept, setSelectedDept] = useState(null);
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const messageHasPersian = hasPersian(message || "");
+  // Whether the assistant will greet new tickets. When OFF the ticket needs
+  // a first message (the server refuses empty operator tickets — field
+  // review R1), so the picker shows a message box.
+  const [aiHandled, setAiHandled] = useState(false);
+  const [message, setMessage] = useState("");
 
   useEffect(() => {
     let isMounted = true;
     listDepartments()
       .then((res) => res.json())
       .then((data) => {
-        if (isMounted) setDepartments(Array.isArray(data?.departments) ? data.departments : []);
+        if (!isMounted) return;
+        setDepartments(Array.isArray(data?.departments) ? data.departments : []);
+        setAiHandled(Boolean(data?.aiHandled));
       })
       .catch(() => {
-        if (isMounted) setError("Could not load departments.");
+        if (isMounted) setError(t("modals.support.loadError"));
       })
       .finally(() => {
         if (isMounted) setLoading(false);
@@ -35,21 +43,28 @@ export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [t]);
 
   async function submit() {
-    if (!selectedDept || !message.trim() || submitting) return;
+    if (!selectedDept || submitting) return;
+    if (!aiHandled && !message.trim()) {
+      setError(t("modals.support.messageRequired"));
+      return;
+    }
     setSubmitting(true);
     setError("");
     try {
       const res = await createSupportRequest({
         departmentId: selectedDept.id,
-        message: message.trim(),
         creator: user?.username,
+        message: message.trim() || undefined,
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data?.error || "Unable to start the conversation.");
+        if (data?.code === "message_required") {
+          throw new Error(t("modals.support.messageRequired"));
+        }
+        throw new Error(data?.error || t("modals.support.startError"));
       }
       if (data?.chatId) {
         window.sessionStorage.setItem(OPEN_CHAT_ID_KEY, String(data.chatId));
@@ -68,11 +83,11 @@ export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
           <LifeBuoy size={20} className="text-emerald-600 dark:text-emerald-300" />
         </div>
         <div>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-            Welcome, {user?.nickname || user?.username}!
+          <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100" dir="auto">
+            {t("modals.support.welcome", { name: user?.nickname || user?.username })}
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Which department can help you today?
+          <p className="text-xs text-slate-500 dark:text-slate-400" dir="auto">
+            {t("modals.support.pickerSubtitle")}
           </p>
         </div>
       </div>
@@ -81,7 +96,7 @@ export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-10 text-sm text-slate-500 dark:text-slate-400">
             <LoaderCircle size={18} className="animate-spin" />
-            Loading departments...
+            {t("modals.support.loadingDepartments")}
           </div>
         ) : departments.length ? (
           <div className="app-scroll max-h-64 space-y-2 overflow-y-auto pr-1">
@@ -115,33 +130,33 @@ export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
             ))}
           </div>
         ) : (
-          <p className="py-6 text-center text-sm text-slate-500 dark:text-slate-400">
-            No departments are available yet. You can start one later from the
-            chat screen via <span className="font-semibold">Contact support</span>.
+          <p className="py-6 text-center text-sm text-slate-500 dark:text-slate-400" dir="auto">
+            {t("modals.support.noDepartmentsPage", {
+              support: t("modals.support.title"),
+            })}
           </p>
         )}
       </div>
 
-      {selectedDept ? (
-        <div className="mt-5">
-          <label className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-            Your message to {selectedDept.name}
+      {!aiHandled && !loading && departments.length ? (
+        <div className="mt-6">
+          <label
+            htmlFor="support-picker-message"
+            className="block text-sm font-semibold text-slate-700 dark:text-slate-200"
+          >
+            {t("modals.support.messageLabel")}
           </label>
           <textarea
+            id="support-picker-message"
+            className="mt-1.5 min-h-20 w-full rounded-2xl border border-emerald-200 bg-white px-4 py-3 text-sm text-slate-700 outline-hidden transition focus:border-emerald-400 focus:ring-2 focus:ring-emerald-300/60 dark:border-emerald-500/30 dark:bg-slate-900 dark:text-slate-100"
             value={message}
-            onChange={(event) => {
-              setMessage(event.target.value);
-              setError("");
-            }}
-            placeholder="Describe your issue..."
-            rows={3}
-            lang={messageHasPersian ? "fa" : "en"}
-            dir={messageHasPersian ? "rtl" : "ltr"}
-            className={`mt-2 w-full resize-none rounded-2xl border border-emerald-200 bg-white px-4 py-3 text-sm text-slate-700 outline-hidden transition focus:border-emerald-400 focus:ring-2 focus:ring-emerald-300/60 dark:border-emerald-500/30 dark:bg-slate-900 dark:text-slate-100 ${
-              messageHasPersian ? "font-fa text-right" : "text-left"
-            }`}
-            style={{ fontSize: "16px", unicodeBidi: "plaintext" }}
+            onChange={(e) => setMessage(e.target.value)}
+            maxLength={4000}
+            dir="auto"
           />
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400" dir="auto">
+            {t("modals.support.messageHint")}
+          </p>
         </div>
       ) : null}
 
@@ -155,18 +170,18 @@ export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
         <button
           type="button"
           onClick={submit}
-          disabled={!selectedDept || !message.trim() || submitting}
+          disabled={!selectedDept || submitting}
           className="flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-emerald-500/30 transition hover:bg-emerald-400 hover:shadow-[0_0_20px_rgba(16,185,129,0.4)] disabled:cursor-not-allowed disabled:opacity-60"
         >
           {submitting ? <LoaderCircle size={16} className="animate-spin" /> : null}
-          Start conversation
+          {t("modals.support.start")}
         </button>
         <button
           type="button"
           onClick={() => onSkip?.()}
           className="w-full rounded-2xl border border-slate-200 px-4 py-2.5 text-xs font-medium text-slate-500 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-900"
         >
-          I&apos;ll do this later
+          {t("modals.support.skipLater")}
         </button>
       </div>
     </section>

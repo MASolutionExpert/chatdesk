@@ -63,11 +63,11 @@ describe("POST /api/register", () => {
     }
   });
 
-  test("returns 409 when username is already taken", async () => {
+  test("returns 409 when the national ID is already registered", async () => {
     const userStore = makeUserStore([
       {
         id: UUID_ALICE,
-        username: "alice",
+        username: "1000000001",
         password_hash: "x",
         nickname: null,
         avatar_url: null,
@@ -79,7 +79,7 @@ describe("POST /api/register", () => {
     ]);
     const { app } = makeApp({ userStore });
     const res = await request(app).post("/api/register").send({
-      username: "alice",
+      username: "1000000001",
       password: "secret123",
     });
     expect(res.status).toBe(409);
@@ -135,6 +135,105 @@ describe("POST /api/register", () => {
       .send({ username: "alice", password: "secret123" });
     expect(res.status).toBe(403);
     expect(res.body.error).toMatch(/disabled/i);
+  });
+
+  // ── National-ID rule (1.8.0): regular users register with a 10-digit NID ──
+
+  test("creates a regular user from a 10-digit national ID after the owner exists", async () => {
+    const { app } = makeApp();
+    // First account on a fresh install = owner (free-form ID still allowed).
+    const ownerRes = await request(app).post("/api/register").send({
+      username: "owner",
+      password: "secret123",
+    });
+    expect(ownerRes.status).toBe(200);
+    expect(ownerRes.body.role).toBe("owner");
+
+    const res = await request(app).post("/api/register").send({
+      username: "1000000001",
+      password: "secret123",
+      nickname: "Alice",
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ username: "1000000001", nickname: "Alice", role: "user" });
+  });
+
+  test("rejects a free-form username for a regular user once the owner exists", async () => {
+    const { app } = makeApp();
+    await request(app)
+      .post("/api/register")
+      .send({ username: "owner", password: "secret123" });
+
+    const res = await request(app)
+      .post("/api/register")
+      .send({ username: "alice", password: "secret123" });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/national ID/i);
+  });
+
+  test("rejects an all-same-digit national ID", async () => {
+    const { app } = makeApp();
+    await request(app)
+      .post("/api/register")
+      .send({ username: "owner", password: "secret123" });
+
+    const res = await request(app)
+      .post("/api/register")
+      .send({ username: "1111111111", password: "secret123" });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/national ID/i);
+  });
+
+  test("rejects a 9-digit or 11-digit number for a regular user", async () => {
+    const { app } = makeApp();
+    await request(app)
+      .post("/api/register")
+      .send({ username: "owner", password: "secret123" });
+
+    for (const nid of ["100000000", "10000000001"]) {
+      const res = await request(app)
+        .post("/api/register")
+        .send({ username: nid, password: "secret123" });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/national ID/i);
+    }
+  });
+
+  test("normalizes Persian digits in the national ID", async () => {
+    const { app } = makeApp();
+    await request(app)
+      .post("/api/register")
+      .send({ username: "owner", password: "secret123" });
+
+    const res = await request(app).post("/api/register").send({
+      username: "۱۰۰۰۰۰۰۰۰۱",
+      password: "secret123",
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.username).toBe("1000000001");
+  });
+
+  test("login normalizes Persian digits to the stored ASCII national ID", async () => {
+    const hash = bcrypt.hashSync("secret123", 4);
+    const userStore = makeUserStore([
+      {
+        id: UUID_ALICE,
+        username: "1000000001",
+        password_hash: hash,
+        nickname: "Alice",
+        avatar_url: null,
+        color: "#10b981",
+        status: "online",
+        role: "user",
+        banned: false,
+      },
+    ]);
+    const { app } = makeApp({ userStore });
+    const res = await request(app)
+      .post("/api/login")
+      .send({ username: "۱۰۰۰۰۰۰۰۰۱", password: "secret123" });
+    expect(res.status).toBe(200);
+    expect(res.body.username).toBe("1000000001");
   });
 });
 

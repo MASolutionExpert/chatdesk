@@ -11,6 +11,7 @@ import {
   ScrollText,
   Settings,
   ShieldCheck,
+  Sparkles,
   Users,
   Wrench,
 } from "../../icons/lucide.js";
@@ -29,11 +30,13 @@ import PermissionsTab from "./PermissionsTab.jsx";
 import BrandingTab from "./BrandingTab.jsx";
 import ServicesTab from "./ServicesTab.jsx";
 import HelpdeskTab from "./HelpdeskTab.jsx";
+import AiTab from "./AiTab.jsx";
 
 // `label` holds an i18n key (admin.tabs.*) — translated at render time.
 const TABS = [
   { id: "dashboard", label: "admin.tabs.dashboard", icon: GaugeIcon,         anim: "" },
   { id: "helpdesk",  label: "admin.tabs.helpdesk",  icon: Headset,            anim: "icon-anim-bob" },
+  { id: "ai",        label: "admin.tabs.ai",        icon: Sparkles,           anim: "icon-anim-bob" },
   { id: "users",     label: "admin.tabs.users",     icon: Users,             anim: "icon-anim-pop" },
   { id: "chats",     label: "admin.tabs.chats",     icon: Chat,              anim: "icon-anim-bob" },
   { id: "actions",   label: "admin.tabs.actions",   icon: Wrench,            anim: "icon-anim-wiggle" },
@@ -355,6 +358,9 @@ export default function AdminPanel({ user, onBack }) {
                   invalidate("supportOverview");
                 }}
               />
+            </Activity>
+            <Activity mode={tab === "ai" ? "visible" : "hidden"}>
+              <AiTab />
             </Activity>
             <Activity mode={tab === "services" ? "visible" : "hidden"}>
               <ServicesTab

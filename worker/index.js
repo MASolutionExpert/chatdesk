@@ -202,12 +202,16 @@ export async function downloadWithRetry(
   throw lastErr;
 }
 
+// Returns true when the webhook was delivered (HTTP 2xx), false when it was
+// skipped (no URL) or every retry failed. Callers use this to decide whether
+// it is safe to act on the server's behalf — e.g. deleting the original raw
+// video, which the server's DB keeps pointing at until the webhook lands.
 async function notifyCallback(url, payload, secret, maxRetries = 5) {
   if (!url) {
     console.warn(
       `[worker] Callback notification skipped for file ${payload?.fileId}: no callbackUrl provided or configured.`,
     );
-    return;
+    return false;
   }
   const effectiveSecret = secret || WEBHOOK_SECRET || "";
   for (let attempt = 1; attempt <= maxRetries; attempt += 1) {
@@ -226,7 +230,7 @@ async function notifyCallback(url, payload, secret, maxRetries = 5) {
         console.log(
           `[worker] Callback webhook delivered successfully to ${url} for file ${payload.fileId}`,
         );
-        return;
+        return true;
       }
       const errText = await res.text();
       console.warn(
@@ -247,9 +251,10 @@ async function notifyCallback(url, payload, secret, maxRetries = 5) {
       await new Promise((r) => setTimeout(r, delayMs));
     }
   }
+  return false;
 }
 
-async function processTranscodeJob({
+export async function processTranscodeJob({
   fileId,
   storageKey,
   storedName,
@@ -260,15 +265,23 @@ async function processTranscodeJob({
   downloadUrl,
   uploadUrl,
   thumbUploadUrl,
+  callbackMaxRetries = 5,
 }) {
   const defaultLocalCallback = `http://127.0.0.1:${process.env.PORT || process.env.SERVER_PORT || "5174"}/api/uploads/webhook/processed`;
   const targetCallback = callbackUrl || defaultLocalCallback;
+  // A downloadUrl-only payload is legal (the /transcode validation accepts
+  // "fileId and storageKey (or storedName/downloadUrl)") but the storage key
+  // is still needed for the thumb / transcoded-object keys below — deriving
+  // it from fileId here turned a guaranteed TypeError crash into a working
+  // job.
+  const effectiveStorageKey =
+    storageKey || storedName || `worker-transcode-${fileId || "video"}.mp4`;
   const isEncrypted =
     String(encryptionType || "").toLowerCase() === "local" ||
     String(encryptionType || "").toLowerCase() === "aes-256-gcm" ||
     String(encryptionType || "").toLowerCase() === "app";
 
-  const ext = path.extname(storedName || storageKey || "video.mp4");
+  const ext = path.extname(storedName || effectiveStorageKey || "video.mp4");
   const inputPath = tempPath(ext || ".mp4");
   const outputPath = tempPath(".mp4");
   const thumbPath = tempPath(".jpg");
@@ -278,7 +291,7 @@ async function processTranscodeJob({
     : storage;
 
   console.log(
-    `[worker] Starting transcode job for file ${fileId} (${storageKey})`,
+    `[worker] Starting transcode job for file ${fileId} (${effectiveStorageKey})`,
   );
 
   try {
@@ -353,7 +366,7 @@ async function processTranscodeJob({
         if (thumbEncrypted) {
           console.log(`[worker] Thumbnail encrypted for file ${fileId}`);
         }
-        thumbStorageKey = `${storageKey.replace(/\.[^.]*$/, "")}-thumb.jpg`;
+        thumbStorageKey = `${effectiveStorageKey.replace(/\.[^.]*$/, "")}-thumb.jpg`;
         if (thumbUploadUrl) {
           const res = await fetch(thumbUploadUrl, {
             method: "PUT",
@@ -380,14 +393,14 @@ async function processTranscodeJob({
         thumbStorageKey = null;
       }
 
-      let transcodedStorageKey = storageKey;
+      let transcodedStorageKey = effectiveStorageKey;
       if (usedTranscodedFile) {
         if (isEncrypted) {
           const rawOutput = fs.readFileSync(finalOutputPath);
           const encryptedOutput = encryptBuffer(rawOutput);
           fs.writeFileSync(finalOutputPath, encryptedOutput);
         }
-        transcodedStorageKey = `${storageKey.replace(/(\.[^.]*)?$/, "")}-h264-${crypto
+        transcodedStorageKey = `${effectiveStorageKey.replace(/(\.[^.]*)?$/, "")}-h264-${crypto
           .randomBytes(4)
           .toString("hex")}.mp4`;
 
@@ -411,13 +424,11 @@ async function processTranscodeJob({
           );
         }
 
-        // Delete the original raw file from remote storage to avoid storing duplicate orphaned video files
-        if (transcodedStorageKey !== storageKey && !uploadUrl) {
-          await effectiveStorage.deleteFile(storageKey);
-          console.log(
-            `[worker] Deleted original raw video ${storageKey} from storage`,
-          );
-        }
+        // NOTE: the original raw video is NOT deleted here. The server's DB
+        // still points at the original `storageKey` until the webhook below
+        // is acknowledged — deleting first used to lose the file whenever
+        // every callback retry failed. Deletion now happens after delivery
+        // (see below).
       }
 
       console.log("[worker] Process completed for file %s:", fileId, {
@@ -427,7 +438,7 @@ async function processTranscodeJob({
         transcoded: details.needsTranscode,
       });
 
-      await notifyCallback(targetCallback, {
+      const callbackDelivered = await notifyCallback(targetCallback, {
         fileId,
         status: "ready",
         transcodedStorageKey,
@@ -435,7 +446,50 @@ async function processTranscodeJob({
         width: Number(meta?.widthPx || meta?.width || 0) || null,
         height: Number(meta?.heightPx || meta?.height || 0) || null,
         duration: Number(meta?.durationSeconds || meta?.duration || 0) || null,
-      }, webhookSecret);
+      }, webhookSecret, callbackMaxRetries);
+
+      // Storage cleanup is bounded in BOTH directions:
+      // - Webhook delivered → the server DB now points at the transcoded
+      //   copy, so the original raw video is deleted (no duplicates).
+      // - Webhook never delivered → the server DB still points at the
+      //   ORIGINAL key; deleting it would lose the file. The just-uploaded
+      //   transcoded copy is rolled back instead (best effort), so a broken
+      //   callback endpoint cannot leak an unbounded number of orphaned
+      //   duplicates. The original stays intact and the job can be retried.
+      if (usedTranscodedFile && transcodedStorageKey !== effectiveStorageKey && !uploadUrl) {
+        if (callbackDelivered) {
+          // Only delete the original when it actually lives in the worker's
+          // storage (a downloadUrl-only job has no storageKey to delete — the
+          // raw file belongs to whoever served the download).
+          if (storageKey) {
+            try {
+              await effectiveStorage.deleteFile(storageKey);
+              console.log(
+                `[worker] Deleted original raw video ${storageKey} from storage (callback acknowledged)`,
+              );
+            } catch (deleteErr) {
+              console.warn(
+                "[worker] Failed to delete original raw video %s after callback:",
+                storageKey,
+                deleteErr?.message || deleteErr,
+              );
+            }
+          }
+        } else {
+          try {
+            await effectiveStorage.deleteFile(transcodedStorageKey);
+            console.warn(
+              `[worker] Callback for file ${fileId} was never delivered — kept the original raw video ${storageKey || effectiveStorageKey} (DB still points at it) and rolled back the orphaned transcoded copy ${transcodedStorageKey}`,
+            );
+          } catch (rollbackErr) {
+            console.warn(
+              "[worker] Failed to roll back orphaned transcoded copy %s:",
+              transcodedStorageKey,
+              rollbackErr?.message || rollbackErr,
+            );
+          }
+        }
+      }
     } finally {
       decryptCleanup();
     }

@@ -6,7 +6,7 @@ Whether deployed as a built-in background process or as a standalone cloud micro
 
 ## Overview & Key Capabilities
 
-- **Stateless & Database-Agnostic**: The Media Worker does not connect directly to SQLite or PostgreSQL. All communication with ChatDesk occurs over HTTP REST endpoints (`POST /transcode`) and webhook callbacks (`POST /api/uploads/webhook/processed`). It operates identically across all database configurations.
+- **Stateless & Database-Agnostic**: The Media Worker does not connect directly to PostgreSQL. All communication with ChatDesk occurs over HTTP REST endpoints (`POST /transcode`) and webhook callbacks (`POST /api/uploads/webhook/processed`).
 - **Dual Storage Engine Support**: Native support for both local filesystem storage (`STORAGE_DRIVER=local`) and S3-compatible remote object storage (`STORAGE_DRIVER=remote` — Cloudflare R2, AWS S3, MinIO, ArvanCloud, Wasabi, etc.).
 - **Intelligent Transcoding**:
   - Automatically probes video format, codecs, dimensions, and duration using `ffprobe`.
@@ -112,7 +112,7 @@ To disable video transcoding or save CPU and memory resources on low-spec server
 ChatDesk provides an official, lightweight standalone Media Worker container image on Docker Hub:
 
 ```txt
-MASolutionExpert/chatdesk-worker:latest
+masolutionexpert/chatdesk-worker:latest
 ```
 
 This dedicated Alpine Linux-based image (~120 MB) comes pre-configured with Node.js 24 and FFmpeg, running under a non-root user with an active healthcheck.
@@ -123,7 +123,7 @@ This dedicated Alpine Linux-based image (~120 MB) comes pre-configured with Node
 docker run -d \
   --name chatdesk-media-worker \
   --restart unless-stopped \
-  -p 8080:8080 \
+  -p 127.0.0.1:8080:8080 \
   -e WORKER_PORT=8080 \
   -e WORKER_CONCURRENCY=2 \
   -e WEBHOOK_SECRET=your-secure-webhook-secret \
@@ -134,7 +134,7 @@ docker run -d \
   -e STORAGE_ACCESS_KEY_ID=your-access-key \
   -e STORAGE_SECRET_ACCESS_KEY=your-secret-key \
   -e STORAGE_FORCE_PATH_STYLE=true \
-  MASolutionExpert/chatdesk-worker:latest
+  masolutionexpert/chatdesk-worker:latest
 ```
 
 #### Running with Docker Compose
@@ -168,7 +168,11 @@ STORAGE_FORCE_PATH_STYLE=true
 docker compose -f docker-compose.yaml up -d
 ```
 
-The pre-built `MASolutionExpert/chatdesk-worker:latest` image will be pulled automatically. (If you prefer to build from source locally, uncomment the `build:` section in `worker/docker-compose.yaml`).
+The pre-built `masolutionexpert/chatdesk-worker:latest` image will be pulled automatically. (If you prefer to build from source locally, uncomment the `build:` section in `worker/docker-compose.yaml`).
+
+:::warning `WEBHOOK_SECRET` is mandatory
+The worker's compose file refuses to start (`WEBHOOK_SECRET is required`) when the secret is empty, and it publishes the API port on `127.0.0.1` only. The worker's HTTP API accepts transcode/mirror jobs with an arbitrary callback URL, so an unauthenticated, publicly reachable worker is an SSRF vector into your network. Use the same high-entropy secret on both the ChatDesk server and the worker. If (and only if) the worker runs on a dedicated host and is fronted by TLS/reverse proxy with its own authentication, set `WORKER_BIND=0.0.0.0` in the worker's `.env` to expose the port on all interfaces.
+:::
 
 ### 3. Deploying on Cloud Platforms (Render, Railway, Fly.io, Koyeb)
 

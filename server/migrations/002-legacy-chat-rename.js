@@ -5,7 +5,7 @@ export const migration002LegacyChatRename = {
 
     if (tableExists("conversations")) {
       db.run(`
-      INSERT OR IGNORE INTO chats (id, name, type, created_at)
+      INSERT INTO chats (id, name, type, created_at)
       SELECT
         id,
         name,
@@ -13,16 +13,18 @@ export const migration002LegacyChatRename = {
           WHEN type = 'direct' THEN 'dm'
           ELSE COALESCE(type, 'dm')
         END,
-        COALESCE(created_at, datetime('now'))
+        COALESCE(created_at, CURRENT_TIMESTAMP::text)
       FROM conversations
+      ON CONFLICT DO NOTHING
     `);
     }
 
     if (tableExists("conversation_members")) {
       db.run(`
-      INSERT OR IGNORE INTO chat_members (chat_id, user_id, role)
+      INSERT INTO chat_members (chat_id, user_id, role)
       SELECT conversation_id, user_id, COALESCE(role, 'member')
       FROM conversation_members
+      ON CONFLICT DO NOTHING
     `);
     }
 
@@ -35,11 +37,11 @@ export const migration002LegacyChatRename = {
 
       db.run(`
       CREATE TABLE chat_messages (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         chat_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
         body TEXT NOT NULL,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        created_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         read_at TEXT,
         read_by_user_id INTEGER,
         FOREIGN KEY (chat_id) REFERENCES chats (id),
@@ -54,7 +56,7 @@ export const migration002LegacyChatRename = {
         conversation_id,
         user_id,
         body,
-        COALESCE(created_at, datetime('now')),
+        COALESCE(created_at, CURRENT_TIMESTAMP::text),
         read_at,
         read_by_user_id
       FROM chat_messages_legacy
@@ -74,7 +76,7 @@ export const migration002LegacyChatRename = {
       CREATE TABLE hidden_chats (
         user_id INTEGER NOT NULL,
         chat_id INTEGER NOT NULL,
-        hidden_at TEXT NOT NULL DEFAULT (datetime('now')),
+        hidden_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         PRIMARY KEY (user_id, chat_id),
         FOREIGN KEY (user_id) REFERENCES users (id),
         FOREIGN KEY (chat_id) REFERENCES chats (id)
@@ -82,9 +84,10 @@ export const migration002LegacyChatRename = {
     `);
 
       db.run(`
-      INSERT OR IGNORE INTO hidden_chats (user_id, chat_id, hidden_at)
-      SELECT user_id, conversation_id, COALESCE(hidden_at, datetime('now'))
+      INSERT INTO hidden_chats (user_id, chat_id, hidden_at)
+      SELECT user_id, conversation_id, COALESCE(hidden_at, CURRENT_TIMESTAMP::text)
       FROM hidden_chats_legacy
+      ON CONFLICT DO NOTHING
     `);
 
       db.run("DROP TABLE hidden_chats_legacy");

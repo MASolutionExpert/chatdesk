@@ -16,7 +16,8 @@ import {
   Wifi,
 } from "../../icons/lucide.js";
 import { api, cardCls, fmtBytes, fmtUptime } from "./adminShared.js";
-import { appMemoryPct, appMemoryCeiling } from "../../utils/dashboardMetrics.js";
+import { appMemoryPct, appMemoryCeiling, appMemoryLimitIsDefault } from "../../utils/dashboardMetrics.js";
+import { formatCompactCount, formatFullCount } from "../../utils/numerals.js";
 import { SectionHeading } from "./AdminCommon.jsx";
 import Tooltip from "../common/Tooltip.jsx";
 import { useI18n } from "../../i18n/index.js";
@@ -64,7 +65,14 @@ function CountUp({ value }) {
   const numeric = typeof value === "number" && Number.isFinite(value);
   const animated = useCountUp(numeric ? value : NaN);
   if (!numeric) return value ?? "—";
-  return Math.round(animated).toLocaleString();
+  // Scale-proof display: exact number up to six digits, then compact
+  // ("1.2M") so a nine-digit message count can never spill out of the stat
+  // card. The exact value stays one hover/tap away via the title attribute.
+  return (
+    <span title={formatFullCount(Math.round(animated))}>
+      {formatCompactCount(Math.round(animated))}
+    </span>
+  );
 }
 
 const GAUGE_COLORS = {
@@ -203,6 +211,7 @@ const DashboardTab = forwardRef(function DashboardTab({ stats, onStatsChange }, 
   // process read 85-95% red forever.
   const heapPct = displaySys ? appMemoryPct(displaySys.memory) : 0;
   const heapCeiling = displaySys ? appMemoryCeiling(displaySys.memory) : 0;
+  const heapLimitIsDefault = displaySys ? appMemoryLimitIsDefault(displaySys.memory) : false;
   const load1 = displaySys?.loadAvg?.[0] ?? null;
   const loadPct = displaySys
     ? Math.round(Math.min(100, (load1 / (displaySys.cpuCount || 1)) * 100))
@@ -335,7 +344,9 @@ const DashboardTab = forwardRef(function DashboardTab({ stats, onStatsChange }, 
               pct={heapPct}
               color={gaugeColor(heapPct)}
               label={t("admin.dashboard.appMemory")}
-              sublabel={displaySys ? `${fmtBytes(displaySys.memory.heapUsed)} / ${fmtBytes(heapCeiling)}` : "—"}
+              sublabel={displaySys
+                ? `${fmtBytes(displaySys.memory.heapUsed)} / ${fmtBytes(heapCeiling)}${heapLimitIsDefault ? ` · ${t("admin.dashboard.appMemoryDefaultLimit")}` : ""}`
+                : "—"}
             />
             <SemiCircleGauge
               pct={sysPct}
@@ -394,7 +405,7 @@ const DashboardTab = forwardRef(function DashboardTab({ stats, onStatsChange }, 
                   </p>
                 </div>
                 <p
-                  className={`mt-1.5 text-2xl font-bold ${accent === "rose" ? "text-rose-500 dark:text-rose-400" : "text-emerald-700 dark:text-emerald-300"}`}
+                  className={`mt-1.5 min-w-0 truncate text-2xl font-bold tabular-nums ${accent === "rose" ? "text-rose-500 dark:text-rose-400" : "text-emerald-700 dark:text-emerald-300"}`}
                 >
                   <CountUp value={value} />
                 </p>

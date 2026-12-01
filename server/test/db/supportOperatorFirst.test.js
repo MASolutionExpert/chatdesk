@@ -1,10 +1,10 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Operator-first ticket identity — REAL database integration (SQLite).
+// Operator-first ticket identity — REAL database integration (Postgres).
 //
 // 1.7.0-dev.8 philosophy: chats/tickets/calls belong to the USER (the
 // customer↔operator pair); the department is only the routing entry that
@@ -16,10 +16,11 @@ import path from "node:path";
 //      removed-departments bucket (id: null) instead of vanishing.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// The sandbox/host may leak Postgres env vars; this suite is SQLite-only.
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("supportOpFirst");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-op-first-"));
 
 const {
@@ -52,8 +53,8 @@ describe("operator-first ticket identity after department deletion", () => {
     expect(deptA?.id).toBeTruthy();
     expect(deptB?.id).toBeTruthy();
 
-    opId = createUser("opfirst-op", "hash", "OpFirst", null, null, { role: "operator" });
-    custId = createUser("opfirst-cust", "hash", "CustFirst", null, null, { role: "user" });
+    opId = await open(createUser("opfirst-op", "hash", "OpFirst", null, null, { role: "operator" }));
+    custId = await open(createUser("opfirst-cust", "hash", "CustFirst", null, null, { role: "user" }));
     await open(setUserDepartment(opId, deptA.id));
 
     chatId = await open(createChat(null, "dm", { channel: "support" }));

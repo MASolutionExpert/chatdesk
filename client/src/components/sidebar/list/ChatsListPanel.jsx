@@ -17,6 +17,7 @@ import {
   Video,
 } from "../../../icons/lucide.js";
 import { useI18n } from "../../../i18n/index.js";
+import { formatCompactCount as formatDiscoverCount } from "../../../utils/numerals.js";
 import { getAvatarStyle } from "../../../utils/avatarColor.js";
 import { hasPersian } from "../../../utils/fontUtils.js";
 import { getAvatarInitials } from "../../../utils/avatarInitials.js";
@@ -364,9 +365,7 @@ export default function ChatsListPanel({
                           >
                             @{group.username} •{" "}
                             {t("sidebar.discover.membersCount", {
-                              n: Number(group.membersCount || 0).toLocaleString(
-                                "en-US",
-                              ),
+                              n: formatDiscoverCount(group.membersCount || 0),
                             })}
                           </p>
                         </div>
@@ -445,9 +444,7 @@ export default function ChatsListPanel({
                           >
                             @{channel.username} •{" "}
                             {t("sidebar.discover.subscribersCount", {
-                              n: Number(channel.membersCount || 0).toLocaleString(
-                                "en-US",
-                              ),
+                              n: formatDiscoverCount(channel.membersCount || 0),
                             })}
                           </p>
                         </div>

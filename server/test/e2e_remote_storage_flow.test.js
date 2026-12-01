@@ -40,6 +40,15 @@ describe("E2E S3 & Local Upload Lifecycle", () => {
         deps: {
           storageProvider: localProvider,
           storageProcessingMode: "local",
+          // Security contract (Stage 2): presign with a caller-supplied
+          // messageId must resolve to the session user's OWN message, and
+          // file downloads require a session + chat membership.
+          findMessageById: (id) => ({
+            id,
+            user_id: userId,
+            chat_id: "chat-e2e-local",
+          }),
+          isMember: () => true,
           createMessageFiles: createMessageFilesMock,
           findMessageFileById: (id) =>
             filesStore.find((f) => String(f.id) === String(id)) || null,
@@ -109,15 +118,21 @@ describe("E2E S3 & Local Upload Lifecycle", () => {
       expect(completeRes.body.success).toBe(true);
       expect(completeRes.body.status).toBe("ready");
 
-      // 3. Download call
-      const downloadRes = await request(appObj.app).get(
-        `/api/uploads/file/${fileId}`,
-      );
+      // 3. Download call (session + membership required)
+      const downloadRes = await request(appObj.app)
+        .get(`/api/uploads/file/${fileId}`)
+        .set("Cookie", [`sid=${sessionToken}`]);
 
       expect(downloadRes.status).toBe(200);
     });
 
-    test("fallback multipart form upload POST /api/uploads", async () => {
+    test("dead multipart route POST /api/uploads is removed (404)", async () => {
+      // Security review (Stage 4, LOW): this handler had no multer middleware
+      // (req.file always undefined → "upload.bin", size 0, client-chosen
+      // metadata) and inserted orphan message_id = 0 rows that could never be
+      // downloaded. Verified there is no live client caller (the real flows
+      // are presign → PUT → /api/uploads/complete and the multer-backed
+      // POST /api/messages/upload), so the route was removed entirely.
       const createMessageFilesMock = vi.fn((msgId, files) => {
         const result = [];
         files.forEach((f) => {
@@ -169,19 +184,10 @@ describe("E2E S3 & Local Upload Lifecycle", () => {
         .field("width", "800")
         .field("height", "600");
 
-      expect(uploadRes.status).toBe(200);
-      expect(uploadRes.body.success).toBe(true);
-      expect(uploadRes.body.fileId).toBeDefined();
-      expect(uploadRes.body.url).toContain(
-        `/api/uploads/file/${uploadRes.body.fileId}`,
-      );
-
-      // Verify download endpoint
-      const downloadRes = await request(appObj.app).get(
-        `/api/uploads/file/${uploadRes.body.fileId}`,
-      );
-
-      expect(downloadRes.status).toBe(200);
+      expect(uploadRes.status).toBe(404);
+      // No orphan chat_message_files rows may be created by the removed route.
+      expect(createMessageFilesMock).not.toHaveBeenCalled();
+      expect(filesStore).toHaveLength(0);
     });
   });
 
@@ -239,6 +245,14 @@ describe("E2E S3 & Local Upload Lifecycle", () => {
           storageProvider: mockRemoteProvider,
           storageProcessingMode: "remote",
           webhookSecret: "super-secret-webhook-key",
+          // Security contract (Stage 2): presign ownership + download
+          // session/membership gate.
+          findMessageById: (id) => ({
+            id,
+            user_id: userId,
+            chat_id: "chat-e2e-s3",
+          }),
+          isMember: () => true,
           createMessageFiles: createMessageFilesMock,
           findMessageFileById: (id) =>
             filesStore.find((f) => String(f.id) === String(id)) || null,
@@ -332,10 +346,10 @@ describe("E2E S3 & Local Upload Lifecycle", () => {
       expect(updatedFile.processing_status).toBe("ready");
       expect(updatedFile.storage_key).toBe("transcoded/video_720p.mp4");
 
-      // 4. Download URL resolution (302 redirect)
-      const downloadRes = await request(appObj.app).get(
-        `/api/uploads/file/${fileId}`,
-      );
+      // 4. Download URL resolution (302 redirect, session + membership)
+      const downloadRes = await request(appObj.app)
+        .get(`/api/uploads/file/${fileId}`)
+        .set("Cookie", [`sid=${sessionToken}`]);
 
       expect(downloadRes.status).toBe(302);
       expect(downloadRes.headers.location).toBe(
@@ -415,7 +429,9 @@ describe("E2E S3 & Local Upload Lifecycle", () => {
           uploadType: "media",
           presignedFiles: [
             {
-              storageKey: "uploads/remote_video.mp4",
+              // Must be the exact key the server issued above — the upload
+              // endpoint now validates presigned keys server-side.
+              storageKey: presignRes.body.storageKey,
               originalName: "remote_video.mp4",
               mimeType: "video/mp4",
               sizeBytes: 5000000,

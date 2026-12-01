@@ -4,10 +4,7 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
-import initSqlJs from "sql.js";
-import Database from "better-sqlite3";
 import { dbKnex, describePgTarget, getPostgresTimeouts } from "./db/knex.js";
-import { normalizeSqlForPostgres } from "./lib/sqlNormalizer.js";
 import { migrations } from "./migrations/index.js";
 import { setUserColor } from "./settings/colors.js";
 import { generateUuid } from "./lib/uuidUtils.js";
@@ -19,7 +16,6 @@ const projectRootDir = path.resolve(serverDir, "..");
 dotenv.config({ path: path.join(projectRootDir, ".env"), quiet: true });
 dotenv.config({ path: path.join(serverDir, ".env"), quiet: true });
 const dataDir = path.resolve(process.env.DATA_DIR || path.resolve(serverDir, "..", "data"));
-const dbPath = path.join(dataDir, "chatdesk.db");
 const backupDir = path.join(dataDir, "backups");
 if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
@@ -33,12 +29,10 @@ export const isRemoteMessageClientRequestId = (value) =>
 export const isRemoteMessageRow = (row) =>
   isRemoteMessageClientRequestId(row?.client_request_id || row?.clientRequestId);
 
+// ChatDesk is Postgres-only. This helper is kept as an exported constant-style
+// predicate because other modules still call it; it always returns true.
 export function isPostgresMode() {
-  const client = (
-    process.env.DB_CLIENT ||
-    (process.env.POSTGRES_URL || process.env.DATABASE_URL ? "postgres" : "sqlite3")
-  ).toLowerCase();
-  return client === "postgres" || client === "postgresql" || client === "pg";
+  return true;
 }
 
 function getPostgresRows(result) {
@@ -46,173 +40,15 @@ function getPostgresRows(result) {
   return rows.length === 1 && Array.isArray(rows[0]?.rows) ? rows[0].rows : rows;
 }
 
-let betterDb = null;
-let SQL = null;
-let db = null;
+// Database restore is POSTGRES-OFFLINE ONLY: pg_restore --clean cannot run
+// against a database that has live connections, so the online restore entry
+// point is a deliberate no-op that keeps the export stable for callers.
+// The admin panel answers 409 and points operators at `npm run db:restore`.
+export async function restoreDatabase() {}
 
-if (!isPostgresMode()) {
-  try {
-    betterDb = new Database(dbPath);
-    betterDb.pragma("journal_mode = WAL");
-  } catch (err) {
-    // fallback to sql.js if better-sqlite3 cannot be initialized
-    betterDb = null;
-  }
-
-  if (!betterDb) {
-    SQL = await initSqlJs({
-      locateFile: (file) =>
-        path.resolve(serverDir, "node_modules", "sql.js", "dist", file),
-    });
-
-    const fileExists = fs.existsSync(dbPath);
-    const fileBuffer = fileExists ? fs.readFileSync(dbPath) : null;
-    db = fileBuffer ? new SQL.Database(fileBuffer) : new SQL.Database();
-  }
-}
-
-const fileExists = fs.existsSync(dbPath);
-const DB_SAVE_DEBOUNCE_MS = Math.max(
-  0,
-  Number(process.env.DB_SAVE_DEBOUNCE_MS || 150),
-);
-let pendingSaveTimer = null;
-let databaseDirty = false;
-
-function writeDatabaseToDisk() {
-  if (db && typeof db.export === "function") {
-    const data = db.export();
-    fs.writeFileSync(dbPath, Buffer.from(data));
-  }
-  databaseDirty = false;
-}
-
-function cleanupWalFiles() {
-  const walPath = `${dbPath}-wal`;
-  const shmPath = `${dbPath}-shm`;
-  try {
-    if (fs.existsSync(walPath)) fs.unlinkSync(walPath);
-  } catch {}
-  try {
-    if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath);
-  } catch {}
-}
-
-// Reload the in-memory database from the file on disk. Used after a restore
-// replaces chatdesk.db underneath the running process. Cancels any pending
-// debounced save first so we never overwrite the freshly restored file.
-async function reloadDatabaseFromDisk() {
-  if (pendingSaveTimer) {
-    clearTimeout(pendingSaveTimer);
-    pendingSaveTimer = null;
-  }
-  databaseDirty = false;
-  if (!fs.existsSync(dbPath)) {
-    throw new Error("Database file not found on disk.");
-  }
-  if (betterDb) {
-    try {
-      betterDb.close();
-    } catch {}
-    betterDb = null;
-  }
-  if (db) {
-    try {
-      db.close();
-    } catch {}
-    db = null;
-  }
-  cleanupWalFiles();
-  if (isPostgresMode()) return;
-  try {
-    betterDb = new Database(dbPath);
-    betterDb.pragma("journal_mode = WAL");
-  } catch {
-    betterDb = null;
-  }
-  if (!betterDb && SQL) {
-    const buffer = fs.readFileSync(dbPath);
-    db = new SQL.Database(buffer);
-  }
-  await runDatabaseMigrations();
-  await syncSecretsFromDatabase({
-    dbGetRow: (query) => getRow(query),
-    projectRootDir,
-    serverDir,
-  });
-}
-
-export async function restoreDatabase(fileBuffer) {
-  if (pendingSaveTimer) {
-    clearTimeout(pendingSaveTimer);
-    pendingSaveTimer = null;
-  }
-  databaseDirty = false;
-  if (betterDb) {
-    try {
-      betterDb.close();
-    } catch {}
-    betterDb = null;
-  }
-  if (db) {
-    try {
-      db.close();
-    } catch {}
-    db = null;
-  }
-  cleanupWalFiles();
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
-  }
-  const tmpPath = path.join(dataDir, `.restore-${Date.now()}.db`);
-  fs.writeFileSync(tmpPath, fileBuffer);
-  fs.renameSync(tmpPath, dbPath);
-  if (isPostgresMode()) return;
-  try {
-    betterDb = new Database(dbPath);
-    betterDb.pragma("journal_mode = WAL");
-  } catch {
-    betterDb = null;
-  }
-  if (!betterDb && SQL) {
-    const buffer = fs.readFileSync(dbPath);
-    db = new SQL.Database(buffer);
-  }
-  await runDatabaseMigrations();
-  await syncSecretsFromDatabase({
-    dbGetRow: (query) => getRow(query),
-    projectRootDir,
-    serverDir,
-  });
-}
-
-function createPreMigrationBackup(fromVersion, toVersion) {
-  if (isPostgresMode()) {
-    // Postgres has no local db file to check — always attempt the backup.
-    return createPostgresPreMigrationBackup(fromVersion, toVersion);
-  }
-
-  if (!fileExists || !fs.existsSync(dbPath)) return null;
-
-  try {
-    if (!fs.existsSync(backupDir)) {
-      fs.mkdirSync(backupDir, { recursive: true });
-    }
-
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const backupPath = path.join(
-      backupDir,
-      `chatdesk-pre-migration-v${fromVersion}-to-v${toVersion}-${stamp}.db`,
-    );
-    fs.copyFileSync(dbPath, backupPath);
-    return backupPath;
-  } catch (error) {
-    throw new Error(
-      `Unable to create pre-migration database backup: ${
-        error?.message || error
-      }`,
-    );
-  }
+async function createPreMigrationBackup(fromVersion, toVersion) {
+  // Postgres has no local db file to check — always attempt the backup.
+  return createPostgresPreMigrationBackup(fromVersion, toVersion);
 }
 
 // Best-effort logical backup (pg_dump) before migrations change the schema in
@@ -310,31 +146,10 @@ function createPostgresPreMigrationBackup(fromVersion, toVersion) {
   }
 }
 
-function saveDatabase() {
-  if (pendingSaveTimer) {
-    clearTimeout(pendingSaveTimer);
-    pendingSaveTimer = null;
-  }
-  if (!databaseDirty && fileExists) return;
-  writeDatabaseToDisk();
-}
-
-function scheduleDatabaseSave() {
-  databaseDirty = true;
-  if (pendingSaveTimer) return;
-  if (DB_SAVE_DEBOUNCE_MS <= 0) {
-    saveDatabase();
-    return;
-  }
-  pendingSaveTimer = setTimeout(() => {
-    pendingSaveTimer = null;
-    if (!databaseDirty) return;
-    writeDatabaseToDisk();
-  }, DB_SAVE_DEBOUNCE_MS);
-  if (typeof pendingSaveTimer?.unref === "function") {
-    pendingSaveTimer.unref();
-  }
-}
+// Postgres commits every write directly — there is no local file image to
+// flush. adminSave() is kept as a no-op export because server/index.js wires
+// it into the admin/settings layers as dbSave.
+export function adminSave() {}
 
 function extractSqlAndParams(sqlOrBuilder, params = []) {
   if (sqlOrBuilder && typeof sqlOrBuilder.toSQL === "function") {
@@ -345,138 +160,40 @@ function extractSqlAndParams(sqlOrBuilder, params = []) {
 }
 
 export function getRow(sqlOrBuilder, params = []) {
-  const { sql, params: normParamsInput } = extractSqlAndParams(sqlOrBuilder, params);
-  if (isPostgresMode()) {
-    const { sql: normSql, params: normParams } = normalizeSqlForPostgres(sql, normParamsInput);
-    const result = dbKnex.raw(normSql, normParams);
-    if (result && typeof result.then === "function") {
-      return result.then((res) => {
-        const rows = getPostgresRows(res);
-        return rows[0] || null;
-      });
-    }
-    const rows = getPostgresRows(result);
-    return rows[0] || null;
+  const { sql, params: queryParams } = extractSqlAndParams(sqlOrBuilder, params);
+  const result = dbKnex.raw(sql, queryParams);
+  if (result && typeof result.then === "function") {
+    return result.then((res) => {
+      const rows = getPostgresRows(res);
+      return rows[0] || null;
+    });
   }
-
-  const normalizedParams = Array.isArray(normParamsInput) ? normParamsInput : [normParamsInput];
-
-  if (betterDb) {
-    const stmt = betterDb.prepare(sql);
-    return stmt.get(...normalizedParams) || null;
-  }
-
-  if (!db) return null;
-
-  const stmt = db.prepare(sql);
-  stmt.bind(normalizedParams);
-
-  const row = stmt.step() ? stmt.getAsObject() : null;
-
-  stmt.free();
-
-  return row;
+  const rows = getPostgresRows(result);
+  return rows[0] || null;
 }
 
 export function getAll(sqlOrBuilder, params = []) {
-  const { sql, params: normParamsInput } = extractSqlAndParams(sqlOrBuilder, params);
-  if (isPostgresMode()) {
-    const { sql: normSql, params: normParams } = normalizeSqlForPostgres(sql, normParamsInput);
-    const result = dbKnex.raw(normSql, normParams);
-    if (result && typeof result.then === "function") {
-      return result.then(getPostgresRows);
-    }
-    return getPostgresRows(result);
+  const { sql, params: queryParams } = extractSqlAndParams(sqlOrBuilder, params);
+  const result = dbKnex.raw(sql, queryParams);
+  if (result && typeof result.then === "function") {
+    return result.then(getPostgresRows);
   }
-
-  const normalizedParams = Array.isArray(normParamsInput) ? normParamsInput : [normParamsInput];
-
-  if (betterDb) {
-    const stmt = betterDb.prepare(sql);
-    return stmt.all(...normalizedParams);
-  }
-
-  if (!db) return [];
-
-  const stmt = db.prepare(sql);
-  stmt.bind(normalizedParams);
-
-  const rows = [];
-
-  while (stmt.step()) {
-    rows.push(stmt.getAsObject());
-  }
-
-  stmt.free();
-
-  return rows;
+  return getPostgresRows(result);
 }
 
 export function run(sqlOrBuilder, params = []) {
-  const { sql, params: normParamsInput } = extractSqlAndParams(sqlOrBuilder, params);
-  if (isPostgresMode()) {
-    const { sql: normSql, params: normParams } = normalizeSqlForPostgres(sql, normParamsInput);
-    const result = dbKnex.raw(normSql, normParams);
-    if (result && typeof result.then === "function") {
-      return result.then((res) => {
-        if (typeof res?.rowCount === "number") return res.rowCount;
-        const rows = getPostgresRows(res);
-        return rows.length;
-      });
-    }
-    if (typeof result?.rowCount === "number") return result.rowCount;
-    const rows = getPostgresRows(result);
-    return rows.length;
+  const { sql, params: queryParams } = extractSqlAndParams(sqlOrBuilder, params);
+  const result = dbKnex.raw(sql, queryParams);
+  if (result && typeof result.then === "function") {
+    return result.then((res) => {
+      if (typeof res?.rowCount === "number") return res.rowCount;
+      const rows = getPostgresRows(res);
+      return rows.length;
+    });
   }
-
-  const normalizedParams = Array.isArray(normParamsInput) ? normParamsInput : [normParamsInput];
-
-  if (betterDb) {
-    const stmt = betterDb.prepare(sql);
-    const info = stmt.run(...normalizedParams);
-    return info.changes;
-  }
-
-  if (!db) return 0;
-
-  const stmt = db.prepare(sql);
-
-  stmt.bind(normalizedParams);
-  stmt.step();
-  stmt.free();
-
-  const changedRows =
-    typeof db.getRowsModified === "function" ? Number(db.getRowsModified()) : 1;
-  if (changedRows > 0) {
-    scheduleDatabaseSave();
-  }
-  return changedRows;
-}
-
-function runWithoutSave(sqlOrBuilder, params = []) {
-  if (isPostgresMode()) {
-    return run(sqlOrBuilder, params);
-  }
-  const { sql, params: normParamsInput } = extractSqlAndParams(sqlOrBuilder, params);
-  const normalizedParams = Array.isArray(normParamsInput) ? normParamsInput : [normParamsInput];
-  if (betterDb) {
-    const stmt = betterDb.prepare(sql);
-    stmt.run(...normalizedParams);
-    return;
-  }
-  const stmt = db.prepare(sql);
-
-  stmt.bind(normalizedParams);
-  stmt.step();
-  stmt.free();
-}
-
-function getLastInsertId() {
-  const raw = getRow("SELECT last_insert_rowid() AS id");
-  if (raw && typeof raw.then === "function") {
-    return raw.then((row) => (row?.id ? Number(row.id) : null));
-  }
-  return raw?.id ? Number(raw.id) : null;
+  if (typeof result?.rowCount === "number") return result.rowCount;
+  const rows = getPostgresRows(result);
+  return rows.length;
 }
 
 function decryptMessageRow(row) {
@@ -560,65 +277,41 @@ function updateSchemaSetsFromSql(sql, tablesSet, columnsSet) {
 }
 
 function tableExists(name) {
-  if (isPostgresMode()) {
-    const row = getRow(
-      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?",
-      [name],
-    );
-    if (row && typeof row.then === "function") {
-      return row.then((r) => Boolean(r));
-    }
-    return Boolean(row);
-  }
-  return Boolean(
-    getRow("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", [
-      name,
-    ]),
+  const row = getRow(
+    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?",
+    [name],
   );
+  if (row && typeof row.then === "function") {
+    return row.then((r) => Boolean(r));
+  }
+  return Boolean(row);
 }
 
 function hasColumn(tableName, columnName) {
-  if (isPostgresMode()) {
-    const row = getRow(
-      "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND column_name = ?",
-      [tableName, columnName],
-    );
-    if (row && typeof row.then === "function") {
-      return row.then((r) => Boolean(r));
-    }
-    return Boolean(row);
+  const row = getRow(
+    "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND column_name = ?",
+    [tableName, columnName],
+  );
+  if (row && typeof row.then === "function") {
+    return row.then((r) => Boolean(r));
   }
-  const rows = getAll(`PRAGMA table_info('${tableName}')`);
-  const safeRows = Array.isArray(rows) ? rows : [];
-  return safeRows.some((col) => col.name === columnName);
+  return Boolean(row);
 }
 
 async function getSchemaVersion() {
-  if (isPostgresMode()) {
-    try {
-      const row = await getRow("SELECT value FROM meta WHERE key = 'user_version'");
-      return Number(row?.value || 0);
-    } catch {
-      return 0;
-    }
+  try {
+    const row = await getRow("SELECT value FROM meta WHERE key = 'user_version'");
+    return Number(row?.value || 0);
+  } catch {
+    return 0;
   }
-  const row = getRow("PRAGMA user_version");
-  return Number(row?.user_version || 0);
 }
 
 async function setSchemaVersion(version) {
-  if (isPostgresMode()) {
-    await run(
-      "INSERT INTO meta (key, value) VALUES ('user_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-      [String(version)],
-    );
-    return;
-  }
-  if (betterDb) {
-    betterDb.pragma(`user_version = ${Number(version) || 0}`);
-  } else if (db) {
-    db.run(`PRAGMA user_version = ${Number(version) || 0}`);
-  }
+  await run(
+    "INSERT INTO meta (key, value) VALUES ('user_version', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+    [String(version)],
+  );
 }
 
 // Tables that must exist for ChatDesk to boot. Derived from the CREATE TABLE
@@ -651,22 +344,12 @@ const CRITICAL_TABLES = [
 ];
 
 async function missingCriticalTables() {
-  if (isPostgresMode()) {
-    const rows = await getAll(
-      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
-    );
-    const existing = new Set(
-      (Array.isArray(rows) ? rows : []).map((row) =>
-        String(row?.table_name || "").toLowerCase(),
-      ),
-    );
-    return CRITICAL_TABLES.filter((table) => !existing.has(table));
-  }
-
-  const rows = getAll("SELECT name FROM sqlite_master WHERE type = 'table'");
+  const rows = await getAll(
+    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
+  );
   const existing = new Set(
     (Array.isArray(rows) ? rows : []).map((row) =>
-      String(row?.name || "").toLowerCase(),
+      String(row?.table_name || "").toLowerCase(),
     ),
   );
   return CRITICAL_TABLES.filter((table) => !existing.has(table));
@@ -777,99 +460,126 @@ export function withMigrationTimeout(migrationLabel, promise) {
 }
 
 async function runDatabaseMigrations() {
-  if (isPostgresMode()) {
-    await ensurePostgresConnectivity();
-  }
+  await ensurePostgresConnectivity();
 
   const tablesSet = new Set();
   const columnsSet = new Set();
 
-  if (isPostgresMode()) {
-    try {
-      await dbKnex.raw(`
-        CREATE TABLE IF NOT EXISTS meta (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL
-        );
-      `);
-      const colRes = await dbKnex.raw(`
-        SELECT table_name, column_name
-        FROM information_schema.columns
-        WHERE table_schema = 'public';
-      `);
-      const rows = Array.isArray(colRes) ? colRes : colRes?.rows || [];
-      for (const r of rows) {
-        const tName = String(r.table_name || "").toLowerCase();
-        const cName = String(r.column_name || "").toLowerCase();
-        tablesSet.add(tName);
-        columnsSet.add(`${tName}.${cName}`);
-      }
-    } catch (err) {
-      console.error("[db-migrations] Error initializing Postgres schema sets:", err);
+  try {
+    await dbKnex.raw(`
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+    const colRes = await dbKnex.raw(`
+      SELECT table_name, column_name
+      FROM information_schema.columns
+      WHERE table_schema = 'public';
+    `);
+    const rows = Array.isArray(colRes) ? colRes : colRes?.rows || [];
+    for (const r of rows) {
+      const tName = String(r.table_name || "").toLowerCase();
+      const cName = String(r.column_name || "").toLowerCase();
+      tablesSet.add(tName);
+      columnsSet.add(`${tName}.${cName}`);
     }
+  } catch (err) {
+    console.error("[db-migrations] Error initializing Postgres schema sets:", err);
   }
 
   function syncTableExists(name) {
-    if (isPostgresMode()) {
-      return tablesSet.has(String(name || "").toLowerCase());
-    }
-    return tableExists(name);
+    return tablesSet.has(String(name || "").toLowerCase());
   }
 
   function syncHasColumn(tableName, columnName) {
-    if (isPostgresMode()) {
-      return columnsSet.has(
-        `${String(tableName || "").toLowerCase()}.${String(columnName || "").toLowerCase()}`,
-      );
-    }
-    return hasColumn(tableName, columnName);
+    return columnsSet.has(
+      `${String(tableName || "").toLowerCase()}.${String(columnName || "").toLowerCase()}`,
+    );
   }
 
   let migrationPromiseChain = Promise.resolve();
+  // Statement-error tracking: the chain above swallows rejections so later
+  // statements stay ordered after a failure, but the FIRST statement error
+  // must fail the migration that queued it — otherwise the runner advances
+  // the schema version past a half-applied migration (torn schema).
+  let migrationStatementError = null;
+  const trackMigrationStatement = (p) => {
+    p.catch((error) => {
+      migrationStatementError = migrationStatementError || error;
+    });
+    migrationPromiseChain = p.catch(() => {});
+    return p;
+  };
 
   const migrationContext = {
-    isPostgres: isPostgresMode(),
+    isPostgres: true,
     db: {
       run: (sql, params = []) => {
-        if (!isPostgresMode()) {
-          return run(sql, params);
-        }
         const p = migrationPromiseChain.then(async () => {
           const res = await run(sql, params);
           updateSchemaSetsFromSql(sql, tablesSet, columnsSet);
           return res;
         });
-        migrationPromiseChain = p.catch(() => {});
-        return p;
+        return trackMigrationStatement(p);
       },
       exec: (sql) => {
-        if (!isPostgresMode()) {
-          return betterDb ? betterDb.exec(sql) : db?.exec(sql);
-        }
         const p = migrationPromiseChain.then(async () => {
-          // Normalize SQLite dialect (e.g. datetime('now')) just like db.run
-          // so DDL executed via exec gets working Postgres defaults.
-          const { sql: normSql } = normalizeSqlForPostgres(sql, []);
-          const res = await dbKnex.raw(normSql);
+          const res = await dbKnex.raw(sql);
           updateSchemaSetsFromSql(sql, tablesSet, columnsSet);
           return res;
         });
-        migrationPromiseChain = p.catch(() => {});
-        return p;
+        return trackMigrationStatement(p);
       },
-      prepare: (sql) => (betterDb ? betterDb.prepare(sql) : db?.prepare(sql)),
+      // Kept for migration-context compatibility; there is no synchronous
+      // statement handle in the Postgres-only layer.
+      prepare: () => null,
     },
     getAll: (sql, params = []) => {
-      if (!isPostgresMode()) {
-        return getAll(sql, params);
-      }
       const p = migrationPromiseChain.then(() => getAll(sql, params));
-      migrationPromiseChain = p.catch(() => {});
-      return p;
+      return trackMigrationStatement(p);
     },
     tableExists: syncTableExists,
     hasColumn: syncHasColumn,
     setUserColor,
+  };
+
+  // Transactional wrapper used by destructive migrations (e.g. 036). The
+  // statements must all run on ONE connection — knex .raw() uses the pool and
+  // may hand each statement a different client — so the callback receives a
+  // context whose db/getAll are bound to trx.
+  migrationContext.transaction = (callback) => {
+    return dbKnex.transaction(async (trx) => {
+      const txContext = {
+        db: {
+          run: (sql, params = []) =>
+            trx
+              .raw(sql, params)
+              .then((res) => {
+                updateSchemaSetsFromSql(sql, tablesSet, columnsSet);
+                if (typeof res?.rowCount === "number") return res.rowCount;
+                const rows = getPostgresRows(res);
+                return rows.length;
+              }),
+          exec: (sql) =>
+            trx.raw(sql).then((res) => {
+              updateSchemaSetsFromSql(sql, tablesSet, columnsSet);
+              return res;
+            }),
+          prepare: () => null,
+        },
+        getAll: (sql, params = []) => trx.raw(sql, params).then(getPostgresRows),
+        isPostgres: true,
+        tableExists: (name) =>
+          tablesSet.has(String(name || "").toLowerCase()),
+        hasColumn: (tableName, columnName) =>
+          columnsSet.has(
+            `${String(tableName || "").toLowerCase()}.${String(columnName || "").toLowerCase()}`,
+          ),
+        setUserColor,
+      };
+      return callback(txContext);
+    });
   };
 
   const orderedMigrations = [...migrations].sort(
@@ -883,12 +593,10 @@ async function runDatabaseMigrations() {
   const startingVersion = await getSchemaVersion();
 
   if (startingVersion < latestVersion) {
-    // createPreMigrationBackup handles both SQLite (file copy) and Postgres
-    // (best-effort pg_dump) internally.
-    createPreMigrationBackup(startingVersion, latestVersion);
+    // createPreMigrationBackup is the best-effort pg_dump snapshot. Awaited
+    // so migrations can never start while the backup is still being written.
+    await createPreMigrationBackup(startingVersion, latestVersion);
   }
-
-  let appliedMigration = false;
 
   for (const migration of orderedMigrations) {
     const currentVersion = await getSchemaVersion();
@@ -900,18 +608,21 @@ async function runDatabaseMigrations() {
     await withMigrationTimeout(
       migrationLabel,
       Promise.resolve().then(async () => {
+        migrationStatementError = null;
         await migration.up(migrationContext);
         await migrationPromiseChain;
+        if (migrationStatementError) {
+          throw migrationStatementError;
+        }
       }),
     );
     await setSchemaVersion(migration.version);
-    appliedMigration = true;
     console.log(
       `[db-migrations] Migration ${migrationLabel} applied in ${Date.now() - migrationStart}ms`,
     );
   }
 
-  // Self-heal schemas where PRAGMA user_version advanced but tables are missing.
+  // Self-heal schemas where the schema version advanced but tables are missing.
   // All migrations are written to be idempotent (CREATE IF NOT EXISTS / guarded ALTERs),
   // but re-applying every migration on every startup is expensive on large
   // databases, so first run a cheap existence check and only re-apply when a
@@ -926,8 +637,12 @@ async function runDatabaseMigrations() {
       await withMigrationTimeout(
         healLabel,
         Promise.resolve().then(async () => {
+          migrationStatementError = null;
           await migration.up(migrationContext);
           await migrationPromiseChain;
+          if (migrationStatementError) {
+            throw migrationStatementError;
+          }
         }),
       );
     }
@@ -942,12 +657,28 @@ async function runDatabaseMigrations() {
   const currentVersion = await getSchemaVersion();
   if (currentVersion < latestVersion) {
     await setSchemaVersion(latestVersion);
-    appliedMigration = true;
   }
 
-  if (appliedMigration) {
-    databaseDirty = true;
+  // Storage-layer guarantee for the first-registration owner election (see
+  // createUser): a partial UNIQUE index makes `users.role = 'owner'` a
+  // database-enforced singleton, so a race between hasAnyUser() and
+  // createUser() during first setup can never create two owners. Idempotent;
+  // runs on every boot so both fresh installs and installs predating this
+  // change get the backstop. Failure (e.g. a legacy install that somehow
+  // already has 2 owner rows) is logged, not fatal — createUser()'s
+  // conditional insert still guards the runtime path.
+  try {
+    await run(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_single_owner ON users(role) WHERE role = 'owner'",
+    );
+  } catch (err) {
+    console.warn(
+      `[db-migrations] Could not create idx_users_single_owner (owner singleton backstop): ${
+        err?.message || err
+      }`,
+    );
   }
+
 }
 
 await runDatabaseMigrations();
@@ -961,22 +692,12 @@ await ensureSystemSecrets({
   cryptoImpl: crypto,
 });
 
-saveDatabase();
-
-process.once("beforeExit", () => {
-  saveDatabase();
-});
-
-process.once("exit", () => {
-  saveDatabase();
-});
-
 export function getCurrentSchemaVersion() {
   return getSchemaVersion();
 }
 
 export function findUserByUsername(username) {
-  if (!username) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!username) return Promise.resolve(null);
   return getRow(
     dbKnex("users")
       .select("id", "username", "nickname", "avatar_url", "color", "status", "password_hash", "banned", "role", "verified")
@@ -985,7 +706,7 @@ export function findUserByUsername(username) {
 }
 
 export function findUserById(id) {
-  if (!id) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!id) return Promise.resolve(null);
   return getRow(
     dbKnex("users")
       .select("id", "username", "nickname", "avatar_url", "color", "status", "password_hash", "banned", "role", "verified")
@@ -994,8 +715,13 @@ export function findUserById(id) {
 }
 
 export function listUsers(excludeUsername) {
+  // The synthetic `ai-assistant` account (role 'ai') is infrastructure, not
+  // a person: it must never surface in directories, member pickers or
+  // search (review v1.9.1 — it could be DM'd, added to groups or targeted
+  // by admin mutate tooling otherwise).
   const qb = dbKnex("users")
     .select("id", "username", "nickname", "avatar_url", "color", "role", "verified", "status", "banned")
+    .whereNot("role", "ai")
     .orderBy("username", "asc");
   if (excludeUsername) {
     qb.where("username", "!=", String(excludeUsername).toLowerCase());
@@ -1010,9 +736,8 @@ export function listUsers(excludeUsername) {
  * Two deployment realities this must survive:
  *   - users habitually type an "@" prefix when searching an ID ("@bob") —
  *     it is stripped before matching, otherwise EVERY lookup fails
- *   - PostgreSQL's LIKE is case-sensitive (SQLite's is not), so mixed-case
- *     nicknames were unfindable on Postgres deployments; comparisons go
- *     through lower() on both engines
+ *   - PostgreSQL's LIKE is case-sensitive, so mixed-case nicknames were
+ *     unfindable on Postgres deployments; comparisons go through lower()
  */
 export function searchUsers(query, excludeUsername) {
   const term = String(query || "").trim().replace(/^@+/, "").toLowerCase();
@@ -1020,6 +745,7 @@ export function searchUsers(query, excludeUsername) {
   const like = `%${term}%`;
   const qb = dbKnex("users")
     .select("id", "username", "nickname", "avatar_url", "color", "role", "verified", "status", "banned")
+    .whereNot("role", "ai")
     .where((builder) => {
       builder
         .whereRaw("lower(username) like ?", [like])
@@ -1046,6 +772,67 @@ export function createUser(
   const verified = typeof options === "object" && options?.verified ? 1 : 0;
   const status = (typeof options === "object" && options?.status) || "online";
 
+  // ── Owner singleton guard (first-registration race) ─────────────────────
+  // The registration flow decides 'owner' from a hasAnyUser() check that is
+  // stale under concurrency (two parallel first signups both saw "no users").
+  // The write layer enforces the singleton itself:
+  //   1. a single-statement INSERT ... SELECT ... WHERE NOT EXISTS (atomic), and
+  //   2. the partial UNIQUE index idx_users_single_owner created at boot as a
+  //      hard backstop for interleaved concurrent inserts.
+  // A losing concurrent signup gets a clear error instead of a silent second
+  // owner.
+  if (role === "owner") {
+    const OWNER_EXISTS_ERROR =
+      "An owner account already exists — only one owner is allowed.";
+    const ownerGuardInsert = () =>
+      // Single statement: INSERT ... SELECT ... WHERE NOT EXISTS(owner).
+      // Atomic; with idx_users_single_owner in
+      // place, even two interleaved concurrent inserts cannot both win.
+      run(
+        `INSERT INTO users
+           (id, username, nickname, avatar_url, color, password_hash,
+            role, verified, status, last_seen)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP::text
+         WHERE NOT EXISTS (SELECT 1 FROM users WHERE role = 'owner')`,
+        [
+          id,
+          username,
+          nickname,
+          avatarUrl,
+          nextColor,
+          passwordHash,
+          role,
+          verified,
+          status,
+        ],
+      );
+
+    const inserted = (res) => {
+      const count = Number(res);
+      if (count > 0) return id;
+      throw new Error(OWNER_EXISTS_ERROR);
+    };
+
+    const existingOwner = getRow(
+      dbKnex("users").select("id").where({ role: "owner" }).first(),
+    );
+    if (existingOwner && typeof existingOwner.then === "function") {
+      // Postgres: chain the guard query and the conditional insert.
+      return existingOwner.then((ownerRow) => {
+        if (ownerRow?.id) throw new Error(OWNER_EXISTS_ERROR);
+        return ownerGuardInsert().then(inserted);
+      });
+    }
+    if (existingOwner?.id) {
+      throw new Error(OWNER_EXISTS_ERROR);
+    }
+    const insertRes = ownerGuardInsert();
+    if (insertRes && typeof insertRes.then === "function") {
+      return insertRes.then(inserted);
+    }
+    return inserted(insertRes);
+  }
+
   const res = run(
     dbKnex("users").insert({
       id,
@@ -1057,7 +844,7 @@ export function createUser(
       role,
       verified,
       status,
-      last_seen: dbKnex.raw("datetime('now')"),
+      last_seen: dbKnex.raw("CURRENT_TIMESTAMP::text"),
     }),
   );
 
@@ -1079,7 +866,7 @@ export function createUser(
  */
 export function findDmChat(userId, otherUserId, options = {}) {
   if (!userId || !otherUserId) {
-    return isPostgresMode() ? Promise.resolve(null) : null;
+    return Promise.resolve(null);
   }
 
   let qb = dbKnex("chats as c")
@@ -1353,7 +1140,7 @@ export function getRemoteChannelSourceById(sourceId) {
   // Postgres rejects `WHERE id = 'NaN'` with "invalid input syntax for type
   // integer", so return null instead of issuing the query.
   if (!Number.isFinite(id) || id <= 0) {
-    return isPostgresMode() ? Promise.resolve(null) : null;
+    return Promise.resolve(null);
   }
   return getRow(
     dbKnex("remote_channel_sources")
@@ -1385,7 +1172,7 @@ export function upsertRemoteChannelSource(payload = {}) {
        source_url, source_version, sync_metadata, stream_media, enabled,
        last_error, updated_at
      )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, datetime('now'))
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, CURRENT_TIMESTAMP::text)
      ON CONFLICT(chat_id) DO UPDATE SET
        provider = excluded.provider,
        source_title = CASE
@@ -1424,7 +1211,7 @@ export function upsertRemoteChannelSource(payload = {}) {
        stream_media = excluded.stream_media,
        enabled = excluded.enabled,
        last_error = NULL,
-       updated_at = datetime('now')`;
+       updated_at = CURRENT_TIMESTAMP::text`;
 
   // Runs the INSERT/UPSERT and the follow-up queue cleanup against a resolved
   // `current` row. Awaits each write when the driver is async (Postgres) so
@@ -1468,7 +1255,7 @@ export function upsertRemoteChannelSource(payload = {}) {
                locked_at = NULL,
                lock_owner = NULL,
                last_error = ?,
-               processed_at = datetime('now')
+               processed_at = CURRENT_TIMESTAMP::text
            WHERE source_id = ?
              AND status IN ('pending', 'retry', 'processing')`,
           [
@@ -1480,10 +1267,7 @@ export function upsertRemoteChannelSource(payload = {}) {
         );
       };
 
-      const afterSkip = () => {
-        saveDatabase();
-        return getRemoteChannelSourceByChatId(chatId);
-      };
+      const afterSkip = () => getRemoteChannelSourceByChatId(chatId);
 
       const skip = skipStaleQueue();
       if (skip && typeof skip.then === "function") return skip.then(afterSkip);
@@ -1594,9 +1378,9 @@ function applyRemoteChannelSourceSeen(id, current, payload = {}) {
          last_remote_message_id = CASE
            WHEN ? THEN ? ELSE last_remote_message_id
          END,
-         last_seen_at = CASE WHEN ? THEN datetime('now') ELSE last_seen_at END,
+         last_seen_at = CASE WHEN ? THEN CURRENT_TIMESTAMP::text ELSE last_seen_at END,
          last_error = CASE WHEN ? THEN NULL ELSE last_error END,
-         updated_at = datetime('now')
+         updated_at = CURRENT_TIMESTAMP::text
      WHERE id = ?`,
     [
       sourceChatIdChanged ? 1 : 0,
@@ -1636,7 +1420,7 @@ function applyRemoteChannelSourceError(id, current, nextError) {
 
   return run(
     `UPDATE remote_channel_sources
-     SET last_error = ?, updated_at = datetime('now')
+     SET last_error = ?, updated_at = CURRENT_TIMESTAMP::text
      WHERE id = ?`,
     [nextError, id],
   );
@@ -1648,7 +1432,7 @@ export function updateRemoteChannelSourcePaused(sourceId, paused) {
 
   return run(
     `UPDATE remote_channel_sources
-     SET paused = ?, updated_at = datetime('now')
+     SET paused = ?, updated_at = CURRENT_TIMESTAMP::text
      WHERE id = ?`,
     [paused ? 1 : 0, id],
   );
@@ -1656,7 +1440,7 @@ export function updateRemoteChannelSourcePaused(sourceId, paused) {
 
 export function getCurrentRemoteChannelQueueItemId(sourceId) {
   const id = Number(sourceId || 0);
-  if (!id) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!id) return Promise.resolve(null);
 
   const row = getRow(
     `SELECT id FROM remote_channel_queue
@@ -1682,7 +1466,7 @@ export function skipCurrentRemoteChannelQueueItem(sourceId) {
          locked_at = NULL,
          lock_owner = NULL,
          last_error = 'Manually skipped.',
-         processed_at = datetime('now')
+         processed_at = CURRENT_TIMESTAMP::text
      WHERE id = (
        SELECT id FROM remote_channel_queue
        WHERE source_id = ?
@@ -1704,7 +1488,7 @@ export function skipAllRemoteChannelQueueItems(sourceId) {
          locked_at = NULL,
          lock_owner = NULL,
          last_error = 'Manually skipped.',
-         processed_at = datetime('now')
+         processed_at = CURRENT_TIMESTAMP::text
      WHERE source_id = ?
        AND status IN ('pending', 'retry', 'processing')`,
     [id],
@@ -1749,12 +1533,12 @@ export function setRemoteChannelProviderState(provider = "telegram", payload = {
     `INSERT INTO remote_channel_provider_state (
        provider, next_update_offset, last_error, last_polled_at, updated_at
      )
-     VALUES (?, ?, ?, ?, datetime('now'))
+     VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP::text)
      ON CONFLICT(provider) DO UPDATE SET
        next_update_offset = excluded.next_update_offset,
        last_error = excluded.last_error,
        last_polled_at = excluded.last_polled_at,
-       updated_at = datetime('now')`,
+       updated_at = CURRENT_TIMESTAMP::text`,
     [normalizedProvider, nextOffset, nextError, nextPolledAt],
   );
 }
@@ -1778,11 +1562,12 @@ export function enqueueRemoteChannelQueueItem(payload = {}) {
   if (!payloadJson) return null;
 
   const inserted = run(
-    `INSERT OR IGNORE INTO remote_channel_queue (
+    `INSERT INTO remote_channel_queue (
        source_id, provider, telegram_update_id, telegram_message_id,
        source_version, payload_json, status, next_attempt_at
      )
-     VALUES (?, ?, ?, ?, ?, ?, 'pending', datetime('now'))`,
+     VALUES (?, ?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP::text)
+     ON CONFLICT DO NOTHING`,
     [
       sourceId,
       provider,
@@ -1847,21 +1632,37 @@ export function getRemoteChannelQueueSummary(sourceId) {
 }
 
 export function releaseStaleRemoteChannelQueueItems(staleBeforeIso) {
-  run(
+  const staleBefore = String(staleBeforeIso || new Date().toISOString());
+  // Timestamp compare: both sides are cast to timestamptz. A bare text
+  // compare between CURRENT_TIMESTAMP::text (session TZ, space-separated)
+  // and a JS ISO param mis-orders timestamps for any server TZ east of UTC.
+  const staleClause = `AND NULLIF(locked_at, '')::timestamptz <= ?::timestamptz`;
+  // Must return run()'s result: on Postgres the query is a promise — dropping
+  // it meant callers could not await the release (racing with subsequent
+  // reads) and a rejected query became an unhandled rejection.
+  return run(
     `UPDATE remote_channel_queue
      SET status = 'retry',
          locked_at = NULL,
          lock_owner = NULL,
-         next_attempt_at = datetime('now')
+         next_attempt_at = CURRENT_TIMESTAMP::text
      WHERE status = 'processing'
        AND locked_at IS NOT NULL
-       AND julianday(locked_at) <= julianday(?)`,
-    [String(staleBeforeIso || new Date().toISOString())],
+       ${staleClause}`,
+    [staleBefore],
   );
 }
 
 export function claimNextRemoteChannelQueueItem(lockOwner, nowIso) {
   const now = String(nowIso || new Date().toISOString());
+  // Due-check + ordering cast both sides to timestamptz: a raw TEXT compare
+  // between CURRENT_TIMESTAMP::text (session TZ, space-separated) and the JS
+  // ISO `now` param would leave items enqueued between local midnight and
+  // UTC midnight (server TZ east of UTC) "not due" until UTC catches up,
+  // stalling mirroring for hours. Casting parses every stored format (JS ISO
+  // and PG's CURRENT_TIMESTAMP::text with its offset) as an absolute instant.
+  const dueClause = `OR NULLIF(q.next_attempt_at, '')::timestamptz <= ?::timestamptz`;
+  const createdOrder = `ORDER BY NULLIF(q.created_at, '')::timestamptz ASC, q.id ASC`;
   const row = getRow(
     `SELECT q.id, q.source_id, q.provider, q.telegram_update_id,
             q.telegram_message_id, q.source_version, q.payload_json, q.status,
@@ -1884,34 +1685,43 @@ export function claimNextRemoteChannelQueueItem(lockOwner, nowIso) {
        AND (
          q.next_attempt_at IS NULL
          OR q.next_attempt_at = ''
-         OR julianday(q.next_attempt_at) <= julianday(?)
+         ${dueClause}
        )
-     ORDER BY julianday(q.created_at) ASC, q.id ASC
+     ${createdOrder}
      LIMIT 1`,
     [now],
   );
 
+  const ownerLabel = String(lockOwner || "remote-channel-worker");
   const processRow = (r) => {
     if (!r?.id) return null;
-    const res = run(
+    const claimed = run(
       `UPDATE remote_channel_queue
        SET status = 'processing',
            locked_at = ?,
            lock_owner = ?
        WHERE id = ?
          AND status IN ('pending', 'retry')`,
-      [now, String(lockOwner || "remote-channel-worker"), Number(r.id)],
+      [now, ownerLabel, Number(r.id)],
     );
-    const item = {
-      ...r,
-      status: "processing",
-      locked_at: now,
-      lock_owner: String(lockOwner || "remote-channel-worker"),
-    };
-    if (res && typeof res.then === "function") {
-      return res.then(() => item);
+    // The UPDATE is the actual claim: another instance may have flipped the
+    // row to 'processing' between our SELECT and this UPDATE. When the
+    // statement affects 0 rows the item was claimed elsewhere — return null
+    // instead of the stale snapshot, otherwise overlapping ticks mirror the
+    // same Telegram post twice. run() reports the PG rowCount.
+    const finalize = (changedRows) =>
+      Number(changedRows) > 0
+        ? {
+            ...r,
+            status: "processing",
+            locked_at: now,
+            lock_owner: ownerLabel,
+          }
+        : null;
+    if (claimed && typeof claimed.then === "function") {
+      return claimed.then(finalize);
     }
-    return item;
+    return finalize(claimed);
   };
 
   if (row && typeof row.then === "function") {
@@ -1928,7 +1738,7 @@ export function markRemoteChannelQueueItemDone(id, messageId) {
          lock_owner = NULL,
          last_error = NULL,
          created_message_id = ?,
-         processed_at = datetime('now')
+         processed_at = CURRENT_TIMESTAMP::text
      WHERE id = ?`,
     [messageId || null, Number(id)],
   );
@@ -1941,7 +1751,7 @@ export function markRemoteChannelQueueItemSkipped(id, reason) {
          locked_at = NULL,
          lock_owner = NULL,
          last_error = ?,
-         processed_at = datetime('now')
+         processed_at = CURRENT_TIMESTAMP::text
      WHERE id = ?`,
     [String(reason || "Skipped").slice(0, 1000), Number(id)],
   );
@@ -1971,13 +1781,17 @@ export function markRemoteChannelQueueItemRetry(id, payload = {}) {
 /**
  * Delete completed (done/skipped/failed) queue rows older than the given ISO
  * timestamp. Prevents the remote_channel_queue table from growing unboundedly.
+ * The age compare casts both sides to timestamptz (see
+ * claimNextRemoteChannelQueueItem): a bare `processed_at < ?` text compare
+ * mixes the session-TZ CURRENT_TIMESTAMP::text format with the JS ISO param.
  */
 export function purgeOldRemoteChannelQueueItems(olderThanIso) {
+  const purgeClause = `AND NULLIF(processed_at, '')::timestamptz < ?::timestamptz`;
   return run(
     `DELETE FROM remote_channel_queue
      WHERE status IN ('done', 'skipped', 'failed')
        AND processed_at IS NOT NULL
-       AND processed_at < ?`,
+       ${purgeClause}`,
     [String(olderThanIso)],
   );
 }
@@ -1996,11 +1810,11 @@ export function markChatMemberLeft(chatId, userId) {
       .insert({
         chat_id: chatId,
         user_id: userId,
-        left_at: dbKnex.raw("datetime('now')"),
+        left_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
       })
       .onConflict(["chat_id", "user_id"])
       .merge({
-        left_at: dbKnex.raw("datetime('now')"),
+        left_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
       }),
   );
 }
@@ -2034,12 +1848,12 @@ export function markGroupMemberRemoved(chatId, userId, removedByUserId) {
         chat_id: chatId,
         user_id: userId,
         removed_by_user_id: removedByUserId,
-        removed_at: dbKnex.raw("datetime('now')"),
+        removed_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
       })
       .onConflict(["chat_id", "user_id"])
       .merge({
         removed_by_user_id: removedByUserId,
-        removed_at: dbKnex.raw("datetime('now')"),
+        removed_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
       }),
   );
 }
@@ -2068,7 +1882,7 @@ export async function isGroupMemberRemoved(chatId, userId) {
 
 export function findChatByGroupUsername(groupUsername) {
   const raw = String(groupUsername || "").trim().toLowerCase();
-  if (!raw) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!raw) return Promise.resolve(null);
   const normalized = raw.startsWith("@") ? raw.slice(1) : raw;
   const withAt = normalized.startsWith("@") ? normalized : `@${normalized}`;
   return getRow(
@@ -2082,7 +1896,7 @@ export function findChatByGroupUsername(groupUsername) {
 
 export function findChatByInviteToken(inviteToken) {
   const token = String(inviteToken || "").trim();
-  if (!token) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!token) return Promise.resolve(null);
   return getRow(
     dbKnex("chats")
       .select("id", "name", "type", "group_username", "group_visibility", "invite_token", "group_color", "allow_member_invites", "group_avatar_url", "created_by_user_id", "verified")
@@ -2093,7 +1907,7 @@ export function findChatByInviteToken(inviteToken) {
 }
 
 export function findChatById(chatId) {
-  if (!chatId) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!chatId) return Promise.resolve(null);
   const row = getRow(
     dbKnex("chats")
       .select("id", "name", "type", "group_username", "group_visibility", "invite_token", "group_color", "allow_member_invites", "group_avatar_url", "created_by_user_id", "verified", "channel", "department_id", "auto_add_new_users")
@@ -2112,10 +1926,19 @@ export function updateGroupChat(chatId, payload = {}) {
     String(payload?.groupUsername || "")
       .trim()
       .toLowerCase() || null;
-  const groupVisibility =
-    String(payload?.groupVisibility || "").toLowerCase() === "private"
+  // Only touch group_visibility when the caller EXPLICITLY provides it.
+  // Previously an omitted field silently coerced to "public", so any caller
+  // that updated just the name (or an owner that left the toggle out) flipped
+  // a private group back to public.
+  const hasGroupVisibility = Object.prototype.hasOwnProperty.call(
+    payload || {},
+    "groupVisibility",
+  );
+  const groupVisibility = hasGroupVisibility
+    ? String(payload?.groupVisibility || "").trim().toLowerCase() === "private"
       ? "private"
-      : "public";
+      : "public"
+    : null;
   const allowMemberInvites = payload?.allowMemberInvites === false ? 0 : 1;
   const hasGroupAvatarUrl = Object.prototype.hasOwnProperty.call(
     payload || {},
@@ -2129,9 +1952,11 @@ export function updateGroupChat(chatId, payload = {}) {
   const updateData = {
     name,
     group_username: groupUsername,
-    group_visibility: groupVisibility,
     allow_member_invites: allowMemberInvites,
   };
+  if (hasGroupVisibility) {
+    updateData.group_visibility = groupVisibility;
+  }
   if (hasGroupAvatarUrl) {
     updateData.group_avatar_url = groupAvatarUrl;
   }
@@ -2155,10 +1980,18 @@ export function updateChannelChat(chatId, payload = {}) {
     String(payload?.groupUsername || "")
       .trim()
       .toLowerCase() || null;
-  const groupVisibility =
-    String(payload?.groupVisibility || "").toLowerCase() === "private"
+  // Only touch group_visibility when the caller EXPLICITLY provides it
+  // (same rule as updateGroupChat): an omitted field used to silently
+  // coerce to "public" and could flip a private channel public.
+  const hasGroupVisibility = Object.prototype.hasOwnProperty.call(
+    payload || {},
+    "groupVisibility",
+  );
+  const groupVisibility = hasGroupVisibility
+    ? String(payload?.groupVisibility || "").trim().toLowerCase() === "private"
       ? "private"
-      : "public";
+      : "public"
+    : null;
   const allowMemberInvites = payload?.allowMemberInvites === false ? 0 : 1;
   const hasGroupAvatarUrl = Object.prototype.hasOwnProperty.call(
     payload || {},
@@ -2172,9 +2005,11 @@ export function updateChannelChat(chatId, payload = {}) {
   const updateData = {
     name,
     group_username: groupUsername,
-    group_visibility: groupVisibility,
     allow_member_invites: allowMemberInvites,
   };
+  if (hasGroupVisibility) {
+    updateData.group_visibility = groupVisibility;
+  }
   if (hasGroupAvatarUrl) {
     updateData.group_avatar_url = groupAvatarUrl;
   }
@@ -2287,7 +2122,7 @@ export function listChatMembers(chatId) {
 export function listChatMembersForChats(chatIds = []) {
   const ids = (Array.isArray(chatIds) ? chatIds : []).filter((id) => id);
   if (!ids.length) {
-    return isPostgresMode() ? Promise.resolve(new Map()) : new Map();
+    return Promise.resolve(new Map());
   }
   const rawRows = getAll(
     dbKnex("chat_members")
@@ -2341,7 +2176,10 @@ export async function getChatMemberRole(chatId, userId) {
 }
 
 export function setChatMemberRole(chatId, userId, role = "member") {
-  run(
+  // Must return run()'s result: on Postgres the caller cannot otherwise await
+  // the update (role-change raced with the following reads) and a rejected
+  // query had no handler (unhandled rejection → process crash).
+  return run(
     dbKnex("chat_members")
       .where({ chat_id: chatId, user_id: userId })
       .update({ role: String(role || "member") }),
@@ -2349,8 +2187,7 @@ export function setChatMemberRole(chatId, userId, role = "member") {
 }
 
 export function deleteChatById(chatId) {
-  if (isPostgresMode()) return deleteChatByIdPostgres(chatId);
-  return deleteChatByIdSqlite(chatId);
+  return deleteChatByIdPostgres(chatId);
 }
 
 async function deleteChatByIdPostgres(chatId) {
@@ -2392,77 +2229,15 @@ async function deleteChatByIdPostgres(chatId) {
       })
       .del();
     await trx("remote_channel_sources").where("chat_id", chatId).del();
+    // Tickets ride 1:1 on the chat (tickets.chat_id UNIQUE) — without this
+    // delete the ghost ticket keeps the chat counted by getSupportReport and
+    // pickOperatorForDepartment, and a later re-creation of the chat cannot
+    // get a new ticket because of the UNIQUE constraint.
+    await trx("tickets").where("chat_id", chatId).del();
     await trx("chats").where("id", chatId).del();
 
     return { storedNames };
   });
-}
-
-function deleteChatByIdSqlite(chatId) {
-  if (!chatId) return { storedNames: [] };
-
-  const fileRows = getAll(
-    dbKnex("chat_message_files as cmf")
-      .select("cmf.stored_name")
-      .join("chat_messages as cm", "cm.id", "cmf.message_id")
-      .where("cm.chat_id", chatId),
-  );
-  const storedNames = fileRows
-    .map((row) => String(row?.stored_name || "").trim())
-    .filter(Boolean);
-
-  const savepoint = `sp_delete_chat_${Date.now()}`;
-  runWithoutSave(`SAVEPOINT ${savepoint}`);
-  try {
-    runWithoutSave(
-      dbKnex("chat_message_reads")
-        .whereIn("message_id", function () {
-          this.select("id").from("chat_messages").where("chat_id", chatId);
-        })
-        .del(),
-    );
-    runWithoutSave(
-      dbKnex("hidden_chat_messages")
-        .whereIn("message_id", function () {
-          this.select("id").from("chat_messages").where("chat_id", chatId);
-        })
-        .del(),
-    );
-    runWithoutSave(
-      dbKnex("chat_message_files")
-        .whereIn("message_id", function () {
-          this.select("id").from("chat_messages").where("chat_id", chatId);
-        })
-        .del(),
-    );
-    runWithoutSave(dbKnex("chat_messages").where("chat_id", chatId).del());
-    runWithoutSave(dbKnex("chat_members").where("chat_id", chatId).del());
-    runWithoutSave(dbKnex("hidden_chats").where("chat_id", chatId).del());
-    runWithoutSave(dbKnex("chat_mutes").where("chat_id", chatId).del());
-    runWithoutSave(dbKnex("chat_left_members").where("chat_id", chatId).del());
-    runWithoutSave(dbKnex("group_removed_members").where("chat_id", chatId).del());
-    runWithoutSave(
-      dbKnex("remote_channel_queue")
-        .whereIn("source_id", function () {
-          this.select("id").from("remote_channel_sources").where("chat_id", chatId);
-        })
-        .del(),
-    );
-    runWithoutSave(dbKnex("remote_channel_sources").where("chat_id", chatId).del());
-    runWithoutSave(dbKnex("chats").where("id", chatId).del());
-    runWithoutSave(`RELEASE ${savepoint}`);
-    saveDatabase();
-  } catch (error) {
-    try {
-      runWithoutSave(`ROLLBACK TO ${savepoint}`);
-      runWithoutSave(`RELEASE ${savepoint}`);
-    } catch {
-      // ignore rollback failures
-    }
-    throw error;
-  }
-
-  return { storedNames };
 }
 
 async function deleteUserByIdPostgres(userId) {
@@ -2523,12 +2298,21 @@ async function deleteUserByIdPostgres(userId) {
           this.select("id").from("chat_messages").where("chat_id", chatId);
         })
         .del();
+      // Hidden-for-me marks by OTHER users against this chat's messages must
+      // go too — BEFORE the messages themselves, while the message ids can
+      // still be resolved. Otherwise the rows survive as orphans.
+      await trx("hidden_chat_messages")
+        .whereIn("message_id", function () {
+          this.select("id").from("chat_messages").where("chat_id", chatId);
+        })
+        .del();
       await trx("chat_messages").where("chat_id", chatId).del();
       await trx("chat_members").where("chat_id", chatId).del();
       await trx("chat_mutes").where("chat_id", chatId).del();
       await trx("chat_left_members").where("chat_id", chatId).del();
       await trx("group_removed_members").where("chat_id", chatId).del();
       await trx("hidden_chats").where("chat_id", chatId).del();
+      await trx("tickets").where("chat_id", chatId).del();
       await trx("chats").where("id", chatId).del();
     }
 
@@ -2562,148 +2346,11 @@ async function deleteUserByIdPostgres(userId) {
 }
 
 export function deleteUserById(userId) {
-  if (isPostgresMode()) return deleteUserByIdPostgres(userId);
-  return deleteUserByIdSqlite(userId);
+  return deleteUserByIdPostgres(userId);
 }
-function deleteUserByIdSqlite(userId) {
-  if (!userId) {
-    return { storedNames: [], deletedChatIds: [], transferredChatIds: [] };
-  }
-
-  const ownerChatRows = getAll(
-    dbKnex("chat_members")
-      .select("chat_id")
-      .where({ role: "owner", user_id: userId }),
-  );
-  const ownerChatIds = Array.from(
-    new Set(ownerChatRows.map((row) => row?.chat_id).filter(Boolean)),
-  );
-
-  const chatIdsToDelete = [];
-  const ownershipTransfers = [];
-
-  ownerChatIds.forEach((chatId) => {
-    const remaining = getAll(
-      dbKnex("chat_members")
-        .select("user_id")
-        .where("chat_id", chatId)
-        .where("user_id", "!=", userId),
-    )
-      .map((row) => row?.user_id)
-      .filter(Boolean);
-
-    if (!remaining.length) {
-      chatIdsToDelete.push(chatId);
-      return;
-    }
-
-    const nextOwnerId = remaining[crypto.randomInt(remaining.length)];
-    if (nextOwnerId) {
-      ownershipTransfers.push({
-        chatId,
-        nextOwnerId,
-      });
-    }
-  });
-
-  const uniqueChatDeletes = Array.from(
-    new Set(chatIdsToDelete.filter(Boolean)),
-  );
-
-  const storedNames = new Set();
-
-  if (uniqueChatDeletes.length) {
-    const chatFileRows = getAll(
-      dbKnex("chat_message_files as cmf")
-        .select("cmf.stored_name")
-        .join("chat_messages as cm", "cm.id", "cmf.message_id")
-        .whereIn("cm.chat_id", uniqueChatDeletes),
-    );
-    chatFileRows.forEach((row) => {
-      const name = String(row?.stored_name || "").trim();
-      if (name) storedNames.add(name);
-    });
-  }
-
-  const savepoint = `sp_delete_user_${Date.now()}`;
-  runWithoutSave(`SAVEPOINT ${savepoint}`);
-  try {
-    if (uniqueChatDeletes.length) {
-      uniqueChatDeletes.forEach((chatId) => {
-        runWithoutSave(
-          dbKnex("chat_message_reads")
-            .whereIn("message_id", function () {
-              this.select("id").from("chat_messages").where("chat_id", chatId);
-            })
-            .del(),
-        );
-        runWithoutSave(
-          dbKnex("chat_message_files")
-            .whereIn("message_id", function () {
-              this.select("id").from("chat_messages").where("chat_id", chatId);
-            })
-            .del(),
-        );
-        runWithoutSave(dbKnex("chat_messages").where("chat_id", chatId).del());
-        runWithoutSave(dbKnex("chat_members").where("chat_id", chatId).del());
-        runWithoutSave(dbKnex("chat_mutes").where("chat_id", chatId).del());
-        runWithoutSave(dbKnex("chat_left_members").where("chat_id", chatId).del());
-        runWithoutSave(dbKnex("group_removed_members").where("chat_id", chatId).del());
-        runWithoutSave(dbKnex("hidden_chats").where("chat_id", chatId).del());
-        runWithoutSave(dbKnex("chats").where("id", chatId).del());
-      });
-    }
-
-    ownershipTransfers.forEach((transfer) => {
-      if (
-        uniqueChatDeletes.includes(transfer.chatId) ||
-        !transfer.chatId ||
-        !transfer.nextOwnerId
-      ) {
-        return;
-      }
-      runWithoutSave(
-        dbKnex("chat_members")
-          .where({ chat_id: transfer.chatId, user_id: transfer.nextOwnerId })
-          .update({ role: "owner" }),
-      );
-    });
-
-    runWithoutSave(dbKnex("sessions").where("user_id", userId).del());
-    runWithoutSave(dbKnex("hidden_chats").where("user_id", userId).del());
-    runWithoutSave(dbKnex("hidden_chat_messages").where("user_id", userId).del());
-    runWithoutSave(dbKnex("chat_message_reads").where("user_id", userId).del());
-    runWithoutSave(dbKnex("push_subscriptions").where("user_id", userId).del());
-    runWithoutSave(
-      dbKnex("chat_messages")
-        .where("read_by_user_id", userId)
-        .update({ read_by_user_id: null }),
-    );
-    runWithoutSave(dbKnex("chat_left_members").where("user_id", userId).del());
-    runWithoutSave(dbKnex("chat_members").where("user_id", userId).del());
-    runWithoutSave(dbKnex("users").where("id", userId).del());
-    runWithoutSave(`RELEASE ${savepoint}`);
-    saveDatabase();
-  } catch (error) {
-    try {
-      runWithoutSave(`ROLLBACK TO ${savepoint}`);
-      runWithoutSave(`RELEASE ${savepoint}`);
-    } catch {
-      // ignore rollback failures
-    }
-    throw error;
-  }
-
-  return {
-    storedNames: Array.from(storedNames),
-    deletedChatIds: uniqueChatDeletes,
-    transferredChatIds: ownershipTransfers.map((t) => t.chatId),
-  };
-}
-
 export function listChatsForUser(userId) {
   if (!userId) {
-    return isPostgresMode() ? Promise.resolve([]) : [];
+    return Promise.resolve([]);
   }
 
   const memberChats = dbKnex("chats as c")
@@ -2811,6 +2458,10 @@ export function listChatsForUser(userId) {
       "d.name as department_name",
       "d.color as department_color",
       "t.status as ticket_status",
+      // Ticket AI layer (migration 051): the responder flag lives on the
+      // ticket row — 1 while the assistant answers, 0 once a human took
+      // over. Drives the client's "AI assistant is answering" strip.
+      "t.ai_active as ticket_ai_active",
       "mc.muted",
       dbKnex.raw("COALESCE(rcs.enabled, 0) AS remote_channel_enabled"),
       "last_vm.id as last_message_id",
@@ -2839,6 +2490,10 @@ export function listChatsForUser(userId) {
     .leftJoin("remote_channel_sources as rcs", function () {
       this.on("rcs.chat_id", "=", "mc.id").andOn("rcs.enabled", "=", dbKnex.raw("1"));
     })
+    // "Chats with messages first, empty chats last": Postgres puts NULLs
+    // FIRST on DESC — without the IS NULL flag, empty chats float to the
+    // top of the chat list.
+    .orderByRaw("last_vm.created_at IS NULL ASC")
     .orderBy("last_vm.created_at", "desc")
     .orderBy("last_vm.id", "desc")
     .orderBy("mc.created_at", "desc");
@@ -2854,7 +2509,7 @@ export function listChatsForUser(userId) {
 
 export function listCallHistoryForUser(userId, limit = 200) {
   if (!userId) {
-    return isPostgresMode() ? Promise.resolve([]) : [];
+    return Promise.resolve([]);
   }
 
   const query = dbKnex("chat_messages as cm")
@@ -2926,10 +2581,10 @@ export function createMessage(
     allowPlaintextSystemMessage,
   });
   // Set created_at explicitly instead of relying on the DB column default:
-  // SQLite evaluates DEFAULT (datetime('now')) correctly, but Postgres
-  // tables provisioned from the SQLite schema can carry the literal string
-  // "datetime('now')" as their default (see migration 039). Space-separated
-  // UTC matches the legacy row format so TEXT ordering stays consistent.
+  // tables provisioned before migration 039 can carry the literal string
+  // "datetime('now')" as their column default.
+  // Space-separated UTC matches the legacy row format so TEXT ordering stays
+  // consistent.
   const createdAt = new Date().toISOString().replace("T", " ").slice(0, 19);
   const res = run(
     dbKnex("chat_messages").insert({
@@ -2952,7 +2607,7 @@ export function createMessage(
 
 export function findMessageIdByClientRequestId(chatId, userId, clientRequestId) {
   const normalized = String(clientRequestId || "").trim();
-  if (!normalized) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!normalized) return Promise.resolve(null);
   const row = getRow(
     dbKnex("chat_messages")
       .select("id")
@@ -3069,7 +2724,7 @@ export function markMessageRead(messageId, readerId) {
           }
         })
         .update({
-          read_at: dbKnex.raw("datetime('now')"),
+          read_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
           read_by_user_id: readerId,
         }),
     );
@@ -3078,14 +2733,12 @@ export function markMessageRead(messageId, readerId) {
         .insert({
           message_id: messageId,
           user_id: readerId,
-          read_at: dbKnex.raw("datetime('now')"),
+          read_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
         })
         .onConflict(["message_id", "user_id"])
         .ignore(),
     );
-    if (isPostgresMode()) {
-      return Promise.all([updateRes, insertRes]);
-    }
+    return Promise.all([updateRes, insertRes]);
   };
 
   const rowRes = getRow(
@@ -3137,11 +2790,16 @@ export function ensureSavedChatForUser(userId) {
           addChatMember(existing.id, userId, "owner");
         }
         if (String(existing.group_visibility || "").toLowerCase() !== "private") {
-          run(
+          // Chain the update into the returned promise so a Postgres rejection
+          // is not dropped as an unhandled rejection.
+          const visibilityRes = run(
             dbKnex("chats")
               .where("id", existing.id)
               .update({ group_visibility: "private" }),
           );
+          if (visibilityRes && typeof visibilityRes.then === "function") {
+            return visibilityRes.then(() => existing);
+          }
         }
         return existing;
       };
@@ -3206,7 +2864,8 @@ export function findMessageById(messageId) {
 }
 
 export function setMessageExpiresAt(messageId, expiresAt = null) {
-  run(
+  // Return run()'s result so Postgres callers can await and rejections surface.
+  return run(
     dbKnex("chat_messages")
       .where("id", messageId)
       .update({ expires_at: expiresAt || null }),
@@ -3214,7 +2873,8 @@ export function setMessageExpiresAt(messageId, expiresAt = null) {
 }
 
 export function editMessage(messageId, editedBody) {
-  run(
+  // Return run()'s result so Postgres callers can await and rejections surface.
+  return run(
     dbKnex("chat_messages")
       .where("id", messageId)
       .update({
@@ -3225,26 +2885,28 @@ export function editMessage(messageId, editedBody) {
 }
 
 export function hideMessageForUser(messageId, userId) {
-  run(
+  // Return run()'s result so Postgres callers can await and rejections surface.
+  return run(
     dbKnex("hidden_chat_messages")
       .insert({
         message_id: messageId,
         user_id: userId,
-        hidden_at: dbKnex.raw("datetime('now')"),
+        hidden_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
       })
       .onConflict(["user_id", "message_id"])
       .merge({
-        hidden_at: dbKnex.raw("datetime('now')"),
+        hidden_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
       }),
   );
 }
 
 export function hideMessageForEveryone(messageId) {
-  run(
+  // Return run()'s result so Postgres callers can await and rejections surface.
+  return run(
     dbKnex("chat_messages")
       .where("id", messageId)
       .update({
-        hidden_everyone_at: dbKnex.raw("datetime('now')"),
+        hidden_everyone_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
       }),
   );
 }
@@ -3266,7 +2928,7 @@ export function setMessageForwardOrigin(messageId, payload = {}) {
 
 export function createMessageFiles(messageId, files = []) {
   if (messageId === undefined || messageId === null || !Array.isArray(files) || !files.length) {
-    return isPostgresMode() ? Promise.resolve([]) : [];
+    return Promise.resolve([]);
   }
 
   const queries = files.map((file) => {
@@ -3321,10 +2983,7 @@ export function createMessageFiles(messageId, files = []) {
     );
   });
 
-  if (isPostgresMode()) {
-    return Promise.all(queries);
-  }
-  return queries;
+  return Promise.all(queries);
 }
 
 export function recordPendingPresignedUpload({ storageKey, userId = null, expiresAt = null }) {
@@ -3332,7 +2991,9 @@ export function recordPendingPresignedUpload({ storageKey, userId = null, expire
   const key = String(storageKey).trim();
   if (!key) return null;
   const nowIso = new Date().toISOString();
-  run(
+  // Propagate run()'s result without changing the resolved value: on Postgres
+  // the insert is a promise — dropping it lost both the await and rejections.
+  const insertRes = run(
     dbKnex("pending_presigned_uploads").insert({
       storage_key: key,
       user_id: userId || null,
@@ -3340,7 +3001,11 @@ export function recordPendingPresignedUpload({ storageKey, userId = null, expire
       expires_at: expiresAt || null,
     }),
   );
-  return { storage_key: key, user_id: userId, created_at: nowIso, expires_at: expiresAt };
+  const result = { storage_key: key, user_id: userId, created_at: nowIso, expires_at: expiresAt };
+  if (insertRes && typeof insertRes.then === "function") {
+    return insertRes.then(() => result);
+  }
+  return result;
 }
 
 export function removePendingPresignedUploads(storageKeys = []) {
@@ -3348,9 +3013,13 @@ export function removePendingPresignedUploads(storageKeys = []) {
     .map((k) => (typeof k === "string" ? k.trim() : (k?.storageKey || k?.storage_key || k?.key || "")))
     .filter(Boolean);
   if (!keys.length) return 0;
-  run(
+  // Propagate run()'s result without changing the resolved value.
+  const delRes = run(
     dbKnex("pending_presigned_uploads").whereIn("storage_key", keys).del(),
   );
+  if (delRes && typeof delRes.then === "function") {
+    return delRes.then(() => keys.length);
+  }
   return keys.length;
 }
 
@@ -3360,6 +3029,27 @@ export function listPendingPresignedUploads(cutoffIso = null) {
     query = query.where("created_at", "<=", cutoffIso);
   }
   return getAll(query);
+}
+
+/**
+ * Look up pending presigned upload records by exact storage keys.
+ * Security-critical: POST /api/messages/upload must only attach files whose
+ * storage keys were issued by THIS server (via POST /api/uploads/presign) for
+ * THIS user — client-supplied keys/thumbs/metadata are otherwise attacker
+ * controlled (path traversal thumb keys, stolen object keys, fake sizes).
+ * Returns an array of pending rows (storage_key, user_id, created_at,
+ * expires_at) — empty array for empty input.
+ * @param {string[]|string} storageKeys
+ * @returns {Array<object>|Promise<Array<object>>}
+ */
+export function getPendingPresignedUploads(storageKeys = []) {
+  const keys = (Array.isArray(storageKeys) ? storageKeys : [storageKeys])
+    .map((k) => (typeof k === "string" ? k.trim() : ""))
+    .filter(Boolean);
+  if (!keys.length) return [];
+  return getAll(
+    dbKnex("pending_presigned_uploads").select("*").whereIn("storage_key", keys),
+  );
 }
 
 /**
@@ -3440,6 +3130,11 @@ export function getMessages(chatId, options = {}) {
   const afterIdRaw = String(options.afterId || "").trim();
   const afterCreatedAtRaw = normalizeDbTimestamp(options.afterCreatedAt);
   const viewerUserIdRaw = String(options.viewerUserId || "").trim();
+  // Opt-in exclusive afterId anchor (`id > ?` instead of `id >= ?`). The
+  // default stays INCLUSIVE because the client's anchored history loads rely
+  // on receiving the anchor message itself (unread divider). Exclusive mode
+  // is for pollers that pass the last-seen id and must never re-receive it.
+  const afterIdExclusive = options.afterIdExclusive === true;
   const hasViewerUserId = Boolean(viewerUserIdRaw);
   const hasBeforeId = Boolean(beforeIdRaw);
   const hasBeforeCreatedAt = Boolean(beforeCreatedAtRaw);
@@ -3469,15 +3164,18 @@ export function getMessages(chatId, options = {}) {
        )`
     : "";
 
-  // afterSql: inclusive — includes the anchor message itself so the unread
-  // divider message is always present in the returned window.
+  // afterSql: inclusive by default — includes the anchor message itself so
+  // the unread divider message is always present in the returned window.
+  // With afterIdExclusive the anchor is excluded (`id > ?`) so pollers that
+  // pass the last-seen id never get the same message back.
+  const afterAnchorComparison = afterIdExclusive ? ">" : ">=";
   const afterSql = hasAfter
     ? `
        AND (
          chat_messages.created_at > ?
          OR (
            chat_messages.created_at = ?
-           AND chat_messages.id >= ?
+           AND chat_messages.id ${afterAnchorComparison} ?
          )
        )`
     : "";
@@ -3610,7 +3308,7 @@ export function getFirstUnreadMessage(chatId, viewerUserId) {
         WHERE cmr.message_id = cm.id
           AND cmr.user_id = ?
       )
-    ORDER BY julianday(cm.created_at) ASC, cm.id ASC
+    ORDER BY cm.created_at ASC, cm.id ASC
     LIMIT 1
     `,
     [chatId, viewerUserId, viewerUserId, viewerUserId],
@@ -3621,7 +3319,7 @@ export function getFirstUnreadMessage(chatId, viewerUserId) {
 }
 
 export function findMessageFileById(id) {
-  if (!id) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!id) return Promise.resolve(null);
   return (
     getRow(
       dbKnex("chat_message_files")
@@ -3639,7 +3337,7 @@ export function findMessageFileById(id) {
 
 export function listMessageFilesByMessageIds(messageIds = []) {
   if (!Array.isArray(messageIds) || !messageIds.length) {
-    return isPostgresMode() ? Promise.resolve([]) : [];
+    return Promise.resolve([]);
   }
   return getAll(
     dbKnex("chat_message_files")
@@ -3659,8 +3357,7 @@ export function listMessageFilesByMessageIds(messageIds = []) {
 // Every file sent in a chat thread by ANY member, newest first, with the
 // sender identity and the original message timestamp. Messages hidden for
 // everyone — or hidden for the requesting viewer — never leak their files.
-// All SQL lives here (never inline SQL elsewhere), knex keeps both the
-// SQLite and Postgres drivers on one code path.
+// All SQL lives here (never inline SQL elsewhere).
 
 function chatFilesVisibleFilter(qb, viewerUserId) {
   return qb
@@ -3693,7 +3390,7 @@ function chatFilesBaseQuery(chatId, viewerUserId) {
  */
 export function listChatFilesForUser(chatId, viewerUserId, options = {}) {
   if (!chatId || !viewerUserId) {
-    return isPostgresMode() ? Promise.resolve([]) : [];
+    return Promise.resolve([]);
   }
   const safeLimit = Math.max(1, Math.min(200, Number(options.limit) || 60));
   const safeOffset = Math.max(0, Number(options.offset) || 0);
@@ -3721,7 +3418,7 @@ export function listChatFilesForUser(chatId, viewerUserId, options = {}) {
  */
 export function countChatFilesForUser(chatId, viewerUserId) {
   if (!chatId || !viewerUserId) {
-    return isPostgresMode() ? Promise.resolve(0) : 0;
+    return Promise.resolve(0);
   }
   const row = getRow(
     chatFilesBaseQuery(chatId, viewerUserId)
@@ -3898,7 +3595,7 @@ export function updateMessageFileMetadata(fileId, metadata = {}) {
   if (durationSeconds !== null) updatePayload.duration_seconds = durationSeconds;
 
   if (!Object.keys(updatePayload).length) {
-    return isPostgresMode() ? Promise.resolve(0) : 0;
+    return Promise.resolve(0);
   }
 
   return run(
@@ -3954,18 +3651,18 @@ export function deleteSessionsByUserId(userId) {
 
 export function updateLastSeen(userId) {
   if (!userId) {
-    return isPostgresMode() ? Promise.resolve() : undefined;
+    return Promise.resolve();
   }
   return run(
     dbKnex("users")
       .where("id", userId)
-      .update({ last_seen: dbKnex.raw("datetime('now')") }),
+      .update({ last_seen: dbKnex.raw("CURRENT_TIMESTAMP::text") }),
   );
 }
 
 export function getUserPresence(username) {
   const norm = String(username || "").trim().toLowerCase();
-  if (!norm) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!norm) return Promise.resolve(null);
   const row = getRow(
     dbKnex("users")
       .select("id", "username", "status", "last_seen")
@@ -3979,13 +3676,13 @@ export function getUserPresence(username) {
 }
 
 export function markMessagesRead(chatId, readerId) {
-  if (!chatId || !readerId) return isPostgresMode() ? Promise.resolve() : undefined;
+  if (!chatId || !readerId) return Promise.resolve();
 
   const updateFn = () =>
     run(
       `
       UPDATE chat_messages
-      SET read_at = datetime('now'), read_by_user_id = ?
+      SET read_at = CURRENT_TIMESTAMP::text, read_by_user_id = ?
       WHERE chat_id = ?
         AND (
           user_id != ?
@@ -3998,8 +3695,8 @@ export function markMessagesRead(chatId, readerId) {
     );
 
   const inserted = run(
-    `INSERT OR IGNORE INTO chat_message_reads (message_id, user_id, read_at)
-     SELECT cm.id, ?, datetime('now')
+    `INSERT INTO chat_message_reads (message_id, user_id, read_at)
+     SELECT cm.id, ?, CURRENT_TIMESTAMP::text
      FROM chat_messages cm
      WHERE cm.chat_id = ?
        AND (
@@ -4012,7 +3709,8 @@ export function markMessagesRead(chatId, readerId) {
          FROM chat_message_reads cmr
          WHERE cmr.message_id = cm.id
            AND cmr.user_id = ?
-       )`,
+       )
+     ON CONFLICT DO NOTHING`,
     [readerId, chatId, readerId, chatId, readerId],
   );
   if (inserted && typeof inserted.then === "function") {
@@ -4029,7 +3727,7 @@ export function getMessageReadCounts(messageIds = []) {
         .filter(Boolean),
     ),
   );
-  if (!normalized.length) return isPostgresMode() ? Promise.resolve([]) : [];
+  if (!normalized.length) return Promise.resolve([]);
   return getAll(
     dbKnex("chat_message_reads")
       .select("message_id")
@@ -4046,7 +3744,7 @@ export function getMessageAuthors(messageIds = []) {
         .filter(Boolean),
     ),
   );
-  if (!normalized.length) return isPostgresMode() ? Promise.resolve([]) : [];
+  if (!normalized.length) return Promise.resolve([]);
   return getAll(
     dbKnex("chat_messages")
       .select("id", "user_id", "client_request_id")
@@ -4061,7 +3759,7 @@ export function getMessageReadByUser(messageIds = [], userId) {
         .filter(Boolean),
     ),
   );
-  if (!normalized.length) return isPostgresMode() ? Promise.resolve([]) : [];
+  if (!normalized.length) return Promise.resolve([]);
   return getAll(
     dbKnex("chat_message_reads")
       .select("message_id")
@@ -4077,7 +3775,7 @@ export function recordMessageReads(messageIds = [], readerId) {
         .filter(Boolean),
     ),
   );
-  if (!normalized.length) return isPostgresMode() ? Promise.resolve() : undefined;
+  if (!normalized.length) return Promise.resolve();
   const rawRows = getAll(
     dbKnex("chat_messages")
       .select("id", "user_id", "client_request_id")
@@ -4092,7 +3790,7 @@ export function recordMessageReads(messageIds = [], readerId) {
       )
       .map((row) => row.id)
       .filter(Boolean);
-    if (!toInsert.length) return isPostgresMode() ? Promise.resolve() : undefined;
+    if (!toInsert.length) return Promise.resolve();
     const chunkSize = 300;
     const promises = [];
     for (let i = 0; i < toInsert.length; i += chunkSize) {
@@ -4100,7 +3798,7 @@ export function recordMessageReads(messageIds = [], readerId) {
       const insertItems = chunk.map((id) => ({
         message_id: id,
         user_id: readerId,
-        read_at: dbKnex.raw("datetime('now')"),
+        read_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
       }));
       const p = run(
         dbKnex("chat_message_reads")
@@ -4121,37 +3819,27 @@ export function recordMessageReads(messageIds = [], readerId) {
 
 export function hideChatsForUser(userId, chatIds = []) {
   if (!userId || !Array.isArray(chatIds) || !chatIds.length) {
-    return isPostgresMode() ? Promise.resolve() : undefined;
+    return Promise.resolve();
   }
   const validChatIds = chatIds.filter(Boolean);
   if (!validChatIds.length) {
-    return isPostgresMode() ? Promise.resolve() : undefined;
+    return Promise.resolve();
   }
-  if (isPostgresMode()) {
-    return Promise.all(
-      validChatIds.map((chatId) =>
-        run(
-          dbKnex("hidden_chats")
-            .insert({ user_id: userId, chat_id: chatId })
-            .onConflict(["user_id", "chat_id"])
-            .ignore(),
-        ),
+  return Promise.all(
+    validChatIds.map((chatId) =>
+      run(
+        dbKnex("hidden_chats")
+          .insert({ user_id: userId, chat_id: chatId })
+          .onConflict(["user_id", "chat_id"])
+          .ignore(),
       ),
-    );
-  }
-  validChatIds.forEach((chatId) => {
-    run(
-      dbKnex("hidden_chats")
-        .insert({ user_id: userId, chat_id: chatId })
-        .onConflict(["user_id", "chat_id"])
-        .ignore(),
-    );
-  });
+    ),
+  );
 }
 
 export function unhideChat(userId, chatId) {
   if (!userId || !chatId) {
-    return isPostgresMode() ? Promise.resolve() : undefined;
+    return Promise.resolve();
   }
   return run(
     dbKnex("hidden_chats")
@@ -4162,7 +3850,7 @@ export function unhideChat(userId, chatId) {
 
 export function setChatMuted(userId, chatId, muted) {
   if (!userId || !chatId) {
-    return isPostgresMode() ? Promise.resolve() : undefined;
+    return Promise.resolve();
   }
   if (muted) {
     return run(
@@ -4171,12 +3859,12 @@ export function setChatMuted(userId, chatId, muted) {
           user_id: userId,
           chat_id: chatId,
           muted: 1,
-          updated_at: dbKnex.raw("datetime('now')"),
+          updated_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
         })
         .onConflict(["user_id", "chat_id"])
         .merge({
           muted: 1,
-          updated_at: dbKnex.raw("datetime('now')"),
+          updated_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
         }),
     );
   }
@@ -4191,7 +3879,7 @@ export function setChatMuted(userId, chatId, muted) {
 export function upsertPushSubscription(userId, endpoint, p256dh, auth, messagePreview = 1) {
   const safeEndpoint = String(endpoint || "").trim();
   if (!userId || !safeEndpoint) {
-    return isPostgresMode() ? Promise.resolve() : undefined;
+    return Promise.resolve();
   }
   const preview = messagePreview === false || messagePreview === 0 ? 0 : 1;
   return run(
@@ -4202,7 +3890,7 @@ export function upsertPushSubscription(userId, endpoint, p256dh, auth, messagePr
         p256dh: String(p256dh || ""),
         auth: String(auth || ""),
         message_preview: preview,
-        updated_at: dbKnex.raw("datetime('now')"),
+        updated_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
       })
       .onConflict("endpoint")
       .merge({
@@ -4210,7 +3898,7 @@ export function upsertPushSubscription(userId, endpoint, p256dh, auth, messagePr
         p256dh: String(p256dh || ""),
         auth: String(auth || ""),
         message_preview: preview,
-        updated_at: dbKnex.raw("datetime('now')"),
+        updated_at: dbKnex.raw("CURRENT_TIMESTAMP::text"),
       }),
   );
 }
@@ -4218,7 +3906,7 @@ export function upsertPushSubscription(userId, endpoint, p256dh, auth, messagePr
 export function deletePushSubscription(endpoint) {
   const safeEndpoint = String(endpoint || "").trim();
   if (!safeEndpoint) {
-    return isPostgresMode() ? Promise.resolve() : undefined;
+    return Promise.resolve();
   }
   return run(
     dbKnex("push_subscriptions")
@@ -4275,7 +3963,7 @@ export function listPushSubscriptionsByUserIds(userIds = []) {
   const ids = Array.from(
     new Set((Array.isArray(userIds) ? userIds : []).filter(Boolean)),
   );
-  if (!ids.length) return isPostgresMode() ? Promise.resolve([]) : [];
+  if (!ids.length) return Promise.resolve([]);
   return getAll(
     dbKnex("push_subscriptions")
       .select("user_id", "endpoint", "p256dh", "auth", "message_preview")
@@ -4284,7 +3972,7 @@ export function listPushSubscriptionsByUserIds(userIds = []) {
 }
 
 export function listMutedUserIdsForChat(chatId) {
-  if (!chatId) return isPostgresMode() ? Promise.resolve([]) : [];
+  if (!chatId) return Promise.resolve([]);
   const rawRows = getAll(
     dbKnex("chat_mutes")
       .select("user_id")
@@ -4305,7 +3993,7 @@ export function listMutedUserIdsForChat(chatId) {
 export function createSession(userId, token, options = {}) {
   if (!userId || !token) {
     const err = new Error(`Invalid session parameters: userId=${userId}, token=${token}`);
-    return isPostgresMode() ? Promise.reject(err) : (() => { throw err; })();
+    return Promise.reject(err);
   }
   // Optional owner-impersonation stamp (migration 046): NULL for normal
   // logins, the impersonating owner's user id for sessions minted through
@@ -4317,7 +4005,7 @@ export function createSession(userId, token, options = {}) {
 }
 
 export function getSession(token) {
-  if (!token) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!token) return Promise.resolve(null);
   return getRow(
     dbKnex("sessions")
       .select(
@@ -4334,16 +4022,16 @@ export function getSession(token) {
 }
 
 export function touchSession(token) {
-  if (!token) return isPostgresMode() ? Promise.resolve() : undefined;
+  if (!token) return Promise.resolve();
   return run(
     dbKnex("sessions")
       .where("token", token)
-      .update({ last_seen: dbKnex.raw("datetime('now')") }),
+      .update({ last_seen: dbKnex.raw("CURRENT_TIMESTAMP::text") }),
   );
 }
 
 export function deleteSession(token) {
-  if (!token) return isPostgresMode() ? Promise.resolve() : undefined;
+  if (!token) return Promise.resolve();
   return run(
     dbKnex("sessions")
       .where("token", token)
@@ -4361,34 +4049,14 @@ export function adminGetAll(sql, params = []) {
 }
 
 export function adminRun(sql, params = []) {
-  return runWithoutSave(sql, params);
-}
-
-export function adminSave() {
-  saveDatabase();
+  return run(sql, params);
 }
 
 export async function adminTransaction(callback) {
-  if (isPostgresMode()) {
-    return dbKnex.transaction(async (trx) => {
-      const queryRun = (sql, params = []) => {
-        const { sql: normalizedSql, params: normalizedParams } =
-          normalizeSqlForPostgres(sql, params);
-        return trx.raw(normalizedSql, normalizedParams);
-      };
-      return callback(queryRun);
-    });
-  }
-
-  run("BEGIN");
-  try {
-    const result = await callback((sql, params = []) => runWithoutSave(sql, params));
-    run("COMMIT");
-    return result;
-  } catch (error) {
-    run("ROLLBACK");
-    throw error;
-  }
+  return dbKnex.transaction(async (trx) => {
+    const queryRun = (sql, params = []) => trx.raw(sql, params);
+    return callback(queryRun);
+  });
 }
 
 // ─── Admin Panel ─────────────────────────────────────────────────────────────
@@ -4417,7 +4085,7 @@ export async function getUserLanguage(userId) {
 
 export function updateUserLanguage(userId, language) {
   const lang = normalizeUiLanguage(language);
-  if (!userId || !lang) return isPostgresMode() ? Promise.resolve(false) : false;
+  if (!userId || !lang) return Promise.resolve(false);
   const res = run(dbKnex("users").where({ id: userId }).update({ language: lang }));
   if (res && typeof res.then === "function") return res.then(() => true);
   return true;
@@ -4471,7 +4139,7 @@ export async function getAdminStats() {
     dbKnex("users").select(
       dbKnex.raw('COUNT(*) AS "totalUsers"'),
       dbKnex.raw('COUNT(*) FILTER (WHERE banned = 1) AS "bannedUsers"'),
-      dbKnex.raw('COUNT(*) FILTER (WHERE created_at >= datetime(\'now\', \'-7 days\')) AS "newUsers7d"'),
+      dbKnex.raw('COUNT(*) FILTER (WHERE created_at >= (CURRENT_TIMESTAMP - INTERVAL \'7 days\')::text) AS "newUsers7d"'),
       dbKnex.raw('COUNT(*) FILTER (WHERE status = \'online\') AS "onlineUsers"')
     )
   )) || {};
@@ -4490,7 +4158,7 @@ export async function getAdminStats() {
   const messageStats = (await getRow(
     dbKnex("chat_messages").select(
       dbKnex.raw('COUNT(*) AS "totalMessages"'),
-      dbKnex.raw('COUNT(*) FILTER (WHERE created_at >= datetime(\'now\', \'-1 day\')) AS "messagesLast24h"')
+      dbKnex.raw('COUNT(*) FILTER (WHERE created_at >= (CURRENT_TIMESTAMP - INTERVAL \'1 day\')::text) AS "messagesLast24h"')
     )
   )) || {};
 
@@ -4529,14 +4197,16 @@ function escapeLikePattern(value) {
 // then the trailing integer numerically (so "User 2" < "User 10"),
 // then falls back to `tiebreaker` for rows with identical values.
 // `dir` ("ASC"/"DESC") is applied to every term so reversing actually reverses.
+// Postgres notes: there is no COLLATE NOCASE and CAST('' AS INTEGER) throws,
+// so the text terms compare through LOWER() and the numeric tail is a NULLIF
+// -> bigint cast (empty tail = 0).
 function naturalSortExpr(col, tiebreaker = null, dir = "ASC") {
   const d = dir === "DESC" ? "DESC" : "ASC";
-  // RTRIM strips all trailing digit characters to give the text prefix.
-  const textPart = `RTRIM(${col},'0123456789') COLLATE NOCASE ${d}`;
-  // SUBSTR from the end of the text prefix onward, cast to integer.
-  const numPart  = `CAST(SUBSTR(${col}, length(RTRIM(${col},'0123456789'))+1) AS INTEGER) ${d}`;
+  const textPart = `LOWER(RTRIM(${col},'0123456789')) ${d}`;
+  const numPart =
+    `COALESCE(NULLIF(SUBSTR(${col}, LENGTH(RTRIM(${col},'0123456789'))+1), '')::bigint, 0) ${d}`;
   const parts = [textPart, numPart];
-  if (tiebreaker) parts.push(`${tiebreaker} COLLATE NOCASE ${d}`);
+  if (tiebreaker) parts.push(`LOWER(${tiebreaker}) ${d}`);
   return parts.join(", ");
 }
 
@@ -4699,14 +4369,12 @@ export function adminListChats({
 }) {
   const safeLimit  = Math.max(1, Math.min(500, Number(limit) || 200));
   const safeOffset = Math.max(0, Number(offset) || 0);
-  const safeSortBy  = ["id", "name", "type", "group_visibility", "created_at", "member_count", "message_count"].includes(sortBy) ? sortBy : "id";
+  const safeSortBy  = ["id", "name", "type", "group_visibility", "created_at", "member_count", "message_count", "last_message_at"].includes(sortBy) ? sortBy : "id";
   const safeSortDir = sortDir === "ASC" ? "ASC" : "DESC";
 
   // DM chats have no meaningful name of their own; expose the member
   // usernames so the admin panel can label and search direct conversations.
-  const participantsExpr = isPostgresMode()
-    ? dbKnex.raw("(SELECT string_agg(pu.username, ', ' ORDER BY pu.username) FROM chat_members pcm JOIN users pu ON pu.id = pcm.user_id WHERE pcm.chat_id = c.id) AS participants")
-    : dbKnex.raw("(SELECT GROUP_CONCAT(pu.username, ', ') FROM chat_members pcm JOIN users pu ON pu.id = pcm.user_id WHERE pcm.chat_id = c.id) AS participants");
+  const participantsExpr = dbKnex.raw("(SELECT string_agg(pu.username, ', ' ORDER BY pu.username) FROM chat_members pcm JOIN users pu ON pu.id = pcm.user_id WHERE pcm.chat_id = c.id) AS participants");
 
   let qb = dbKnex("chats as c")
     .leftJoin("users as owner", "owner.id", dbKnex.raw("(SELECT user_id FROM chat_members WHERE chat_id = c.id AND role = 'owner' LIMIT 1)"))
@@ -4718,6 +4386,18 @@ export function adminListChats({
       participantsExpr,
       dbKnex.raw("(SELECT COUNT(*) FROM chat_members WHERE chat_id = c.id) AS member_count"),
       dbKnex.raw("(SELECT COUNT(*) FROM chat_messages WHERE chat_id = c.id) AS message_count"),
+      // Last activity = the newest message timestamp in the conversation
+      // (NULL when the chat has no messages yet) — lets the admin panel
+      // order the list "newest activity first".
+      // Last activity = the newest message timestamp in the conversation
+      // (NULL when the chat has no messages yet). `created_at` is TEXT and
+      // rows exist in both "YYYY-MM-DD HH:MM:SS" and ISO "…T…Z" shapes —
+      // a lexicographic MAX across the two formats is wrong by up to a day
+      // ('T' sorts after ' '), so the cast runs before MAX. Messages hidden
+      // for everyone are not activity and must not sort a chat upward.
+      dbKnex.raw(
+        "(SELECT MAX(created_at::timestamptz) FROM chat_messages WHERE chat_id = c.id AND hidden_everyone_at IS NULL) AS last_message_at",
+      ),
       "owner.id as owner_id", "owner.username as owner_username", "owner.nickname as owner_nickname",
       "owner.avatar_url as owner_avatar_url", "owner.color as owner_color",
       "owner.verified as owner_verified", "owner.role as owner_role",
@@ -4773,7 +4453,7 @@ export function adminListChats({
 
   // Created-at range ("YYYY-MM-DD", pre-validated by the route). Bounds are
   // built so plain string comparison stays correct across BOTH stored
-  // formats — SQLite's "YYYY-MM-DD HH:MM:SS" and ISO "YYYY-MM-DDTHH:MM:SSZ"
+  // formats — "YYYY-MM-DD HH:MM:SS" and ISO "YYYY-MM-DDTHH:MM:SSZ"
   // (both sort after the bare date prefix, so `>= from` is inclusive), and
   // the `to` bound is the EXCLUSIVE next-day start, so a late-night ISO
   // timestamp on the last day ("...T23:59:59Z" < next day "YYYY-MM-DD")
@@ -4795,7 +4475,17 @@ export function adminListChats({
   } else if (safeSortBy === "name") {
     qb = qb.orderByRaw(naturalSortExpr("c.name", "c.group_username", safeSortDir));
   } else if (safeSortBy === "type" || safeSortBy === "group_visibility") {
-    qb = qb.orderByRaw(`c.${safeSortBy} COLLATE NOCASE ${safeSortDir}`);
+    // Case-insensitive sort via LOWER() (Postgres has no COLLATE NOCASE).
+    const sortExpr = `LOWER(c.${safeSortBy}) ${safeSortDir}`;
+    qb = qb.orderByRaw(sortExpr);
+  } else if (safeSortBy === "last_message_at") {
+    // Newest activity first on DESC — a conversation that just received a
+    // message rises to the top. last_message_at is a timestamptz (cast in
+    // the SELECT above), so the ordering is temporal, not lexicographic.
+    // Messageless chats sink to the bottom regardless of direction
+    // (NULLS LAST), and id is the stable tiebreak.
+    qb = qb.orderByRaw(`last_message_at ${safeSortDir} NULLS LAST`)
+      .orderBy("c.id", safeSortDir === "ASC" ? "ASC" : "DESC");
   } else {
     qb = qb.orderBy(`c.${safeSortBy}`, safeSortDir);
   }
@@ -4861,9 +4551,7 @@ export function adminListCalls({
 
   // DM chats have no meaningful name of their own; expose the member
   // usernames so the admin panel can label and search direct conversations.
-  const participantsExpr = isPostgresMode()
-    ? dbKnex.raw("(SELECT string_agg(pu.username, ', ' ORDER BY pu.username) FROM chat_members pcm JOIN users pu ON pu.id = pcm.user_id WHERE pcm.chat_id = c.id) AS participants")
-    : dbKnex.raw("(SELECT GROUP_CONCAT(pu.username, ', ') FROM chat_members pcm JOIN users pu ON pu.id = pcm.user_id WHERE pcm.chat_id = c.id) AS participants");
+  const participantsExpr = dbKnex.raw("(SELECT string_agg(pu.username, ', ' ORDER BY pu.username) FROM chat_members pcm JOIN users pu ON pu.id = pcm.user_id WHERE pcm.chat_id = c.id) AS participants");
 
   let qb = dbKnex("chat_messages as cm")
     .join("users as cu", "cu.id", "cm.user_id")
@@ -4907,9 +4595,12 @@ export function adminListCalls({
   }
 
   if (safeSortBy === "caller") {
-    qb = qb.orderByRaw(`cu.username COLLATE NOCASE ${safeSortDir}`);
+    const callerSortExpr = `LOWER(cu.username) ${safeSortDir}`;
+    qb = qb.orderByRaw(callerSortExpr);
   } else if (safeSortBy === "chat") {
-    qb = qb.orderByRaw(naturalSortExpr("c.name", safeSortDir));
+    // NOTE: the dir is the THIRD argument — the review caught a call site
+    // that passed it as the tiebreaker, producing a broken ORDER BY.
+    qb = qb.orderByRaw(naturalSortExpr("c.name", null, safeSortDir));
   } else {
     qb = qb.orderBy(`cm.${safeSortBy}`, safeSortDir);
   }
@@ -5064,7 +4755,7 @@ export function writeAdminAuditLog({
     }
     return result;
   } catch {
-    return isPostgresMode() ? Promise.resolve() : undefined;
+    return Promise.resolve();
   }
 }
 
@@ -5117,7 +4808,7 @@ export function clearAdminAuditLogs() {
   try {
     return run(dbKnex("admin_audit_logs").del());
   } catch {
-    return isPostgresMode() ? Promise.resolve() : undefined;
+    return Promise.resolve();
   }
 }
 
@@ -5125,45 +4816,27 @@ export function clearAdminAuditLogs() {
 
 export async function vacuumDatabase() {
   await run("VACUUM");
-  saveDatabase();
 }
 
-export async function reloadDatabase() {
-  await reloadDatabaseFromDisk();
-}
+// Hot-reload of a replaced database file is gone; restore in Postgres mode
+// is offline-only (see restoreDatabase). Kept as a no-op export for
+// callers/dependency wiring compatibility.
+export async function reloadDatabase() {}
 
 // Wipe all messages and their file records (keeps users, chats, memberships).
 // Returns the storedNames of files to remove from disk.
 export async function adminClearAllMessages() {
-  if (isPostgresMode()) {
-    return dbKnex.transaction(async (trx) => {
-      const fileResult = await trx("chat_message_files").select("stored_name");
-      const storedNames = getPostgresRows(fileResult)
-        .map((row) => row.stored_name)
-        .filter(Boolean);
-      await trx("chat_message_reads").del();
-      await trx("hidden_chat_messages").del();
-      await trx("chat_message_files").del();
-      await trx("chat_messages").del();
-      return { storedNames };
-    });
-  }
-
-  const fileRows = getAll(dbKnex("chat_message_files").select("stored_name"));
-  const storedNames = fileRows.map((row) => row.stored_name).filter(Boolean);
-  run("BEGIN");
-  try {
-    run(dbKnex("chat_message_reads").del());
-    run(dbKnex("hidden_chat_messages").del());
-    run(dbKnex("chat_message_files").del());
-    run(dbKnex("chat_messages").del());
-    run("COMMIT");
-  } catch (error) {
-    run("ROLLBACK");
-    throw error;
-  }
-  saveDatabase();
-  return { storedNames };
+  return dbKnex.transaction(async (trx) => {
+    const fileResult = await trx("chat_message_files").select("stored_name");
+    const storedNames = getPostgresRows(fileResult)
+      .map((row) => row.stored_name)
+      .filter(Boolean);
+    await trx("chat_message_reads").del();
+    await trx("hidden_chat_messages").del();
+    await trx("chat_message_files").del();
+    await trx("chat_messages").del();
+    return { storedNames };
+  });
 }
 
 const RESET_TABLES = [
@@ -5181,6 +4854,7 @@ const RESET_TABLES = [
   "remote_channel_provider_state",
   "push_subscriptions",
   "sessions",
+  "tickets",
   "chats",
   "users",
 ];
@@ -5188,30 +4862,301 @@ const RESET_TABLES = [
 // Full reset: wipe all user-generated data (users, chats, messages, sessions).
 // Schema and runtime settings are preserved. Returns storedNames for disk cleanup.
 export async function adminResetDatabase() {
-  if (isPostgresMode()) {
-    return dbKnex.transaction(async (trx) => {
-      const fileResult = await trx("chat_message_files").select("stored_name");
-      const storedNames = getPostgresRows(fileResult)
-        .map((row) => row.stored_name)
-        .filter(Boolean);
-      await trx.raw(`TRUNCATE TABLE ${RESET_TABLES.join(", ")} RESTART IDENTITY CASCADE`);
-      return { storedNames };
-    });
+  return dbKnex.transaction(async (trx) => {
+    const fileResult = await trx("chat_message_files").select("stored_name");
+    const storedNames = getPostgresRows(fileResult)
+      .map((row) => row.stored_name)
+      .filter(Boolean);
+    await trx.raw(`TRUNCATE TABLE ${RESET_TABLES.join(", ")} RESTART IDENTITY CASCADE`);
+    return { storedNames };
+  });
+}
+
+// ─── Admin Retention Cleanup (time-range history purge) ───────────────────────
+//
+// Grows-safe maintenance: as chats/threads reach millions of messages the
+// operator needs to purge old history — messages, tickets, or both — TOGETHER
+// WITH their uploaded files, for a time range (last 3/6/12 months or a custom
+// from–to window). Two phases keep it safe:
+//
+//   - adminCleanupPreview: COUNT/SUM only, deletes nothing.
+//   - adminCleanupExecute: one transaction; after it commits the caller
+//     removes the collected disk files (same pattern as clear-messages).
+//
+// Scope semantics:
+//   - "messages": every message created in the range, in ANY chat, plus its
+//     files/reads/hides. Chats and memberships stay.
+//   - "tickets": the whole SUPPORT domain (`chats.channel = 'support'`)
+//     created in the range — chat rows, ticket rows, membership rows and all
+//     their messages/files regardless of message age.
+//   - "both": the union (a support chat created in the range is fully deleted;
+//     remaining chats lose only the messages created inside the range).
+//
+// created_at columns are TEXT in "YYYY-MM-DD HH:MM:SS.ms+00" form, so
+// lexicographic comparison with date-only bounds is chronologically exact:
+// the lower bound `from` is inclusive, the upper bound is the EXCLUSIVE day
+// after `to`.
+
+const CLEANUP_SCOPES = new Set(["messages", "tickets", "both"]);
+const CLEANUP_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+// Keyset batch for collecting file names — millions of rows never enter
+// memory in one SELECT.
+const CLEANUP_FILE_BATCH = 20_000;
+
+// Validates { from, to } (both date-only "YYYY-MM-DD") and returns the
+// half-open range bounds, or null when invalid (bad shape / from > to).
+// REVIEW A5: the regex accepted impossible dates ("2030-13-45",
+// "9999-99-99") whose `new Date(...)` is Invalid — the computed exclusive
+// bound became "NaN-NaN-NaN", and since every real timestamp string-sorts
+// BELOW "NaN…", the upper bound matched EVERYTHING: a typo'd cleanup range
+// purged the whole table. Calendar-validity is now enforced via a
+// round-trip check (Date rolls 13/45 over instead of throwing).
+export function normalizeCleanupRange({ from, to } = {}) {
+  const fromStr = String(from || "").trim();
+  const toStr = String(to || "").trim();
+  if (!CLEANUP_DATE_RE.test(fromStr) || !CLEANUP_DATE_RE.test(toStr)) return null;
+  if (fromStr > toStr) return null;
+  const fromDate = new Date(`${fromStr}T00:00:00.000Z`);
+  const toExclusive = new Date(`${toStr}T00:00:00.000Z`);
+  if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toExclusive.getTime())) return null;
+  if (fromDate.toISOString().slice(0, 10) !== fromStr) return null;
+  if (toExclusive.toISOString().slice(0, 10) !== toStr) return null;
+  toExclusive.setUTCDate(toExclusive.getUTCDate() + 1);
+  const pad = (n) => String(n).padStart(2, "0");
+  const toBound = `${toExclusive.getUTCFullYear()}-${pad(toExclusive.getUTCMonth() + 1)}-${pad(toExclusive.getUTCDate())}`;
+  return { fromBound: fromStr, toBound };
+}
+
+// Message filter — three modes:
+//   "range"        → messages created inside the window (messages scope)
+//   "supportChats" → ALL messages of support chats created in the window
+//                     (tickets scope: the ticket domain is deleted whole, the
+//                     window applies to the CHAT's creation, not the message)
+//   "union"        → either of the above (both scope)
+function cleanupMessageFilter(qb, fromBound, toBound, { mode }) {
+  // The caller's builder always aliases chat_messages as "cm" (bare table in
+  // the message stats query, "cm" explicitly in the file joins) so the
+  // created_at reference is never ambiguous against chat_message_files.
+  return qb.where((builder) => {
+    if (mode !== "supportChats") {
+      builder
+        .where("cm.created_at", ">=", fromBound)
+        .andWhere("cm.created_at", "<", toBound);
+    }
+    if (mode !== "range") {
+      builder.orWhereIn("cm.chat_id", (inner) => {
+        inner
+          .select("id")
+          .from("chats")
+          .where({ type: "dm", channel: "support" })
+          .whereNotNull("department_id")
+          .andWhere("created_at", ">=", fromBound)
+          .andWhere("created_at", "<", toBound);
+      });
+    }
+  });
+}
+
+// Keyset-collect the stored_names of files attached to the messages matched
+// by `messageFilter` (a knex builder over chat_messages aliased "cm").
+async function collectCleanupFileNames(trx, messageFilter) {
+  const storedNames = [];
+  let lastId = 0;
+  for (;;) {
+    const rows = await trx("chat_message_files as cmf")
+      .join("chat_messages as cm", "cm.id", "cmf.message_id")
+      .select("cmf.id", "cmf.stored_name")
+      .where("cmf.id", ">", lastId)
+      .andWhere(messageFilter)
+      .orderBy("cmf.id", "asc")
+      .limit(CLEANUP_FILE_BATCH);
+    const list = rows || [];
+    if (!list.length) break;
+    for (const row of list) {
+      const name = String(row?.stored_name || "").trim();
+      if (name) storedNames.push(name);
+    }
+    lastId = Number(list[list.length - 1].id);
+    if (list.length < CLEANUP_FILE_BATCH) break;
+  }
+  return storedNames;
+}
+
+function cleanupFileStatsQuery(trx, messageFilter) {
+  return trx("chat_message_files as cmf")
+    .join("chat_messages as cm", "cm.id", "cmf.message_id")
+    .where(messageFilter)
+    .count({ files: "cmf.id" })
+    .sum({ bytes: "cmf.size_bytes" })
+    .first();
+}
+
+function toCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export async function adminCleanupPreview({ scope, from, to } = {}) {
+  if (!CLEANUP_SCOPES.has(scope)) return null;
+  const range = normalizeCleanupRange({ from, to });
+  if (!range) return null;
+  const { fromBound, toBound } = range;
+  const filterMode = scope === "messages" ? "range" : scope === "tickets" ? "supportChats" : "union";
+
+  const messageFilter = (qb) =>
+    cleanupMessageFilter(qb, fromBound, toBound, { mode: filterMode });
+
+  const msgStats = await dbKnex("chat_messages as cm")
+    .where(messageFilter)
+    .count({ messages: "cm.id" })
+    .first();
+  const fileStats = await cleanupFileStatsQuery(dbKnex, messageFilter);
+
+  let chats = 0;
+  let tickets = 0;
+  if (scope !== "messages") {
+    const chatStats = await dbKnex("chats")
+      .where({ type: "dm", channel: "support" })
+      .whereNotNull("department_id")
+      .andWhere("created_at", ">=", fromBound)
+      .andWhere("created_at", "<", toBound)
+      .count({ chats: "id" })
+      .first();
+    chats = toCount(chatStats?.chats);
+    tickets = chats; // 1:1 ticket per support chat (migration 045)
   }
 
-  const fileRows = getAll(dbKnex("chat_message_files").select("stored_name"));
-  const storedNames = fileRows.map((row) => row.stored_name).filter(Boolean);
-  run("BEGIN");
-  try {
-    RESET_TABLES.forEach((table) => run(dbKnex(table).del()));
-    run("COMMIT");
-  } catch (error) {
-    run("ROLLBACK");
-    throw error;
-  }
-  run("VACUUM");
-  saveDatabase();
-  return { storedNames };
+  return {
+    scope,
+    from: fromBound,
+    to: toBound,
+    messages: toCount(msgStats?.messages),
+    files: toCount(fileStats?.files),
+    bytes: toCount(fileStats?.bytes),
+    chats,
+    tickets,
+  };
+}
+
+export async function adminCleanupExecute({ scope, from, to } = {}) {
+  if (!CLEANUP_SCOPES.has(scope)) return null;
+  const range = normalizeCleanupRange({ from, to });
+  if (!range) return null;
+  const { fromBound, toBound } = range;
+
+  const purgeTickets = scope !== "messages";
+  const purgeMessages = scope !== "tickets";
+
+  return dbKnex.transaction(async (trx) => {
+    const supportChatIdsSub = (inner) => {
+      inner
+        .select("id")
+        .from("chats")
+        .where({ type: "dm", channel: "support" })
+        .whereNotNull("department_id")
+        .andWhere("created_at", ">=", fromBound)
+        .andWhere("created_at", "<", toBound);
+      return inner;
+    };
+    // Subquery over the messages of the ticket-domain chats (used for child
+    // rows keyed by message_id).
+    const supportMessageIdsSub = (inner) => {
+      inner
+        .select("id")
+        .from("chat_messages")
+        .whereIn("chat_id", supportChatIdsSub);
+      return inner;
+    };
+    // Subquery over the messages created inside the range.
+    const inRangeMessageIdsSub = (inner) => {
+      inner
+        .select("id")
+        .from("chat_messages")
+        .where("created_at", ">=", fromBound)
+        .andWhere("created_at", "<", toBound);
+      return inner;
+    };
+
+    const storedNames = [];
+    let deletedChats = 0;
+    let deletedTickets = 0;
+    let ticketMessagesDeleted = 0;
+    let rangeMessagesDeleted = 0;
+
+    // ── Ticket domain: delete whole support chats created in the range ─────
+    if (purgeTickets) {
+      storedNames.push(
+        ...(await collectCleanupFileNames(
+          trx,
+          (cm) => cm.whereIn("cm.chat_id", supportChatIdsSub),
+        )),
+      );
+
+      await trx("chat_message_reads").whereIn("message_id", supportMessageIdsSub).del();
+      await trx("hidden_chat_messages").whereIn("message_id", supportMessageIdsSub).del();
+      await trx("chat_message_files").whereIn("message_id", supportMessageIdsSub).del();
+      ticketMessagesDeleted = toCount(
+        await trx("chat_messages").whereIn("chat_id", supportChatIdsSub).del(),
+      );
+      await trx("chat_members").whereIn("chat_id", supportChatIdsSub).del();
+      await trx("hidden_chats").whereIn("chat_id", supportChatIdsSub).del();
+      await trx("chat_mutes").whereIn("chat_id", supportChatIdsSub).del();
+      await trx("chat_left_members").whereIn("chat_id", supportChatIdsSub).del();
+      await trx("group_removed_members").whereIn("chat_id", supportChatIdsSub).del();
+      await trx("remote_channel_queue")
+        .whereIn("source_id", (inner) => {
+          inner
+            .select("id")
+            .from("remote_channel_sources")
+            .whereIn("chat_id", supportChatIdsSub);
+        })
+        .del();
+      await trx("remote_channel_sources").whereIn("chat_id", supportChatIdsSub).del();
+      deletedTickets = toCount(await trx("tickets").whereIn("chat_id", supportChatIdsSub).del());
+      deletedChats = toCount(
+        await trx("chats")
+          .where({ type: "dm", channel: "support" })
+          .whereNotNull("department_id")
+          .andWhere("created_at", ">=", fromBound)
+          .andWhere("created_at", "<", toBound)
+          .del(),
+      );
+    }
+
+    // ── Messages: delete range-created messages in the remaining chats ─────
+    if (purgeMessages) {
+      storedNames.push(
+        ...(await collectCleanupFileNames(
+          trx,
+          (cm) =>
+            cm
+              .where("cm.created_at", ">=", fromBound)
+              .andWhere("cm.created_at", "<", toBound),
+        )),
+      );
+
+      await trx("chat_message_reads").whereIn("message_id", inRangeMessageIdsSub).del();
+      await trx("hidden_chat_messages").whereIn("message_id", inRangeMessageIdsSub).del();
+      await trx("chat_message_files").whereIn("message_id", inRangeMessageIdsSub).del();
+      rangeMessagesDeleted = toCount(
+        await trx("chat_messages")
+          .where("created_at", ">=", fromBound)
+          .andWhere("created_at", "<", toBound)
+          .del(),
+      );
+    }
+
+    return {
+      scope,
+      from: fromBound,
+      to: toBound,
+      deletedMessages: ticketMessagesDeleted + rangeMessagesDeleted,
+      deletedChats,
+      deletedTickets,
+      deletedFileRows: storedNames.length,
+      storedNames,
+    };
+  });
 }
 
 // ─── App Settings ─────────────────────────────────────────────────────────────
@@ -5232,7 +5177,8 @@ export function dbGetSetting(key) {
 }
 
 export function dbSetSetting(key, value) {
-  run(
+  // Return run()'s result so Postgres callers can await and rejections surface.
+  return run(
     dbKnex("app_settings")
       .insert({ key: String(key), value: String(value) })
       .onConflict("key")
@@ -5241,7 +5187,8 @@ export function dbSetSetting(key, value) {
 }
 
 export function dbDeleteSetting(key) {
-  run(dbKnex("app_settings").where({ key: String(key) }).del());
+  // Return run()'s result so Postgres callers can await and rejections surface.
+  return run(dbKnex("app_settings").where({ key: String(key) }).del());
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -5252,6 +5199,10 @@ export function dbDeleteSetting(key) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const SUPPORT_ROLES = ["operator", "owner"];
+
+// Bind-parameter budget for the support report's chat-id IN lists. 500 is
+// far below the PG 65535 limit while keeping statement caches useful.
+const SUPPORT_REPORT_IN_CHUNK = 500;
 
 export function listDepartments({ activeOnly = true } = {}) {
   const qb = dbKnex("departments")
@@ -5273,7 +5224,7 @@ export function listDepartments({ activeOnly = true } = {}) {
 }
 
 export function getDepartmentById(id) {
-  if (!id) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!id) return Promise.resolve(null);
   const row = getRow(
     dbKnex("departments").where({ id: Number(id) }).first()
   );
@@ -5285,7 +5236,7 @@ export function getDepartmentById(id) {
 
 export function createDepartment({ name, description = null, color = null } = {}) {
   const trimmed = String(name || "").trim();
-  if (!trimmed) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!trimmed) return Promise.resolve(null);
   const res = run(
     dbKnex("departments").insert({
       name: trimmed.slice(0, 80),
@@ -5307,11 +5258,11 @@ export function createDepartment({ name, description = null, color = null } = {}
 }
 
 export function updateDepartment(id, { name, description, color, active } = {}) {
-  if (!id) return isPostgresMode() ? Promise.resolve(false) : false;
+  if (!id) return Promise.resolve(false);
   const patch = {};
   if (name !== undefined) {
     const trimmed = String(name || "").trim();
-    if (!trimmed) return isPostgresMode() ? Promise.resolve(false) : false;
+    if (!trimmed) return Promise.resolve(false);
     patch.name = trimmed.slice(0, 80);
   }
   if (description !== undefined) {
@@ -5324,7 +5275,7 @@ export function updateDepartment(id, { name, description, color, active } = {}) 
   }
   if (active !== undefined) patch.active = active ? 1 : 0;
   if (!Object.keys(patch).length) {
-    return isPostgresMode() ? Promise.resolve(true) : true;
+    return Promise.resolve(true);
   }
   const res = run(dbKnex("departments").where({ id: Number(id) }).update(patch));
   if (res && typeof res.then === "function") return res.then(() => true);
@@ -5333,7 +5284,7 @@ export function updateDepartment(id, { name, description, color, active } = {}) 
 
 // Soft delete keeps historical support chats intact (department_id survives).
 export function deleteDepartment(id) {
-  if (!id) return isPostgresMode() ? Promise.resolve(false) : false;
+  if (!id) return Promise.resolve(false);
   const res = run(
     dbKnex("departments").where({ id: Number(id) }).update({ active: 0 })
   );
@@ -5382,7 +5333,7 @@ function normalizeDepartmentRow(row) {
 }
 
 export function setUserDepartment(userId, departmentId) {
-  if (!userId) return isPostgresMode() ? Promise.resolve(false) : false;
+  if (!userId) return Promise.resolve(false);
   const res = run(
     dbKnex("users")
       .where({ id: userId })
@@ -5393,7 +5344,7 @@ export function setUserDepartment(userId, departmentId) {
 }
 
 export function getUserDepartmentId(userId) {
-  if (!userId) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!userId) return Promise.resolve(null);
   const row = getRow(
     dbKnex("users").where({ id: userId }).select("department_id").first()
   );
@@ -5405,7 +5356,7 @@ export function getUserDepartmentId(userId) {
 
 // Operators eligible to receive support chats for a department.
 export function listOperatorsForDepartment(departmentId) {
-  if (!departmentId) return isPostgresMode() ? Promise.resolve([]) : [];
+  if (!departmentId) return Promise.resolve([]);
   const rows = getAll(
     dbKnex("users")
       .select("id", "username", "nickname", "color", "role", "status", "department_id")
@@ -5470,7 +5421,7 @@ export async function pickOperatorForDepartment(departmentId) {
 // Tagging a chat with a department makes it a support thread (red headset);
 // clearing the department demotes it back to a direct chat.
 export function markChatDepartment(chatId, departmentId) {
-  if (!chatId) return isPostgresMode() ? Promise.resolve(false) : false;
+  if (!chatId) return Promise.resolve(false);
   const res = run(
     dbKnex("chats")
       .where({ id: chatId })
@@ -5484,7 +5435,7 @@ export function markChatDepartment(chatId, departmentId) {
 }
 
 export function getChatDepartmentId(chatId) {
-  if (!chatId) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!chatId) return Promise.resolve(null);
   const row = getRow(
     dbKnex("chats").where({ id: chatId }).select("department_id").first()
   );
@@ -5503,7 +5454,7 @@ export function getChatDepartmentId(chatId) {
 
 export function createTicketRow({ chatId, departmentId, customerId, operatorId }) {
   if (!chatId || !departmentId || !customerId || !operatorId) {
-    return isPostgresMode() ? Promise.resolve(null) : null;
+    return Promise.resolve(null);
   }
   const id = generateUuid();
   const res = run(
@@ -5523,7 +5474,7 @@ export function createTicketRow({ chatId, departmentId, customerId, operatorId }
 }
 
 export function getTicketByChatId(chatId) {
-  if (!chatId) return isPostgresMode() ? Promise.resolve(null) : null;
+  if (!chatId) return Promise.resolve(null);
   const row = getRow(
     dbKnex("tickets")
       .where({ chat_id: String(chatId) })
@@ -5538,6 +5489,16 @@ export function getTicketByChatId(chatId) {
           customerId: r.customer_id,
           operatorId: r.operator_id,
           status: String(r.status || "open").toLowerCase() === "closed" ? "closed" : "open",
+          // Ticket AI session state (migration 051): who answers while the
+          // session is open, and how many AI replies the session consumed.
+          aiActive: Boolean(r.ai_active),
+          aiReplies: Number(r.ai_replies || 0),
+          // Daily AI cap state (migration 053): the last calendar day the
+          // counter was touched and how many real LLM answers it has seen.
+          // Unlike ai_replies this survives close/reopen — the reopen-abuse
+          // guard reads it live.
+          aiDayDate: r.ai_day_date || null,
+          aiDayCount: Number(r.ai_day_count || 0),
           createdAt: r.created_at || null,
           closedAt: r.closed_at || null,
         }
@@ -5552,7 +5513,7 @@ export function getTicketByChatId(chatId) {
 // Returns false when the chat has no ticket row (the caller then treats the
 // chat as an open ticket — legacy/edge case, never blocks).
 export function setTicketStatusByChatId(chatId, status) {
-  if (!chatId) return isPostgresMode() ? Promise.resolve(false) : false;
+  if (!chatId) return Promise.resolve(false);
   const normalized = String(status || "").toLowerCase() === "closed" ? "closed" : "open";
   const res = run(
     dbKnex("tickets")
@@ -5573,7 +5534,7 @@ export function setTicketStatusByChatId(chatId, status) {
 // (legacy/edge threads) and when the operator id is unchanged.
 export function setTicketOperatorByChatId(chatId, operatorId) {
   if (!chatId || !operatorId) {
-    return isPostgresMode() ? Promise.resolve(false) : false;
+    return Promise.resolve(false);
   }
   const res = run(
     dbKnex("tickets")
@@ -5584,6 +5545,147 @@ export function setTicketOperatorByChatId(chatId, operatorId) {
   return true;
 }
 
+// ─── Ticket AI session state (migration 051) ────────────────────────────────
+//
+// The AI layer's responder flag lives ON the ticket row, not on the
+// operator: `tickets.operator_id` keeps pointing at the HUMAN operator
+// (fair routing, workload counting — all migration 045 semantics), while
+// `ai_active` decides whether the assistant or the operator currently
+// answers inside the thread.
+
+// Flip (or start) the AI session of a ticket. Activating RESETS the
+// per-session reply counter, so a closed-and-reopened ticket repeats the
+// AI flow with a fresh `maxAiMessages` quota. Safe no-op without a ticket
+// row (legacy/edge threads).
+export function setTicketAiStateByChatId(chatId, active) {
+  if (!chatId) return Promise.resolve(false);
+  const on = Boolean(active);
+  const res = run(
+    dbKnex("tickets")
+      .where({ chat_id: String(chatId) })
+      .update({
+        ai_active: on ? 1 : 0,
+        ...(on ? { ai_replies: 0 } : {}),
+      })
+  );
+  if (res && typeof res.then === "function") return res.then(() => true);
+  return true;
+}
+
+// Count one AI answer against the CURRENT session's quota. Only meaningful
+// while ai_active=1; harmless otherwise.
+export function incrementTicketAiReplies(chatId) {
+  if (!chatId) return Promise.resolve(false);
+  const res = run(
+    dbKnex("tickets")
+      .where({ chat_id: String(chatId) })
+      .increment("ai_replies", 1)
+  );
+  if (res && typeof res.then === "function") return res.then(() => true);
+  return true;
+}
+
+// ─── Atomic AI session primitives (review v1.9.1: quota/hand-off races) ─────
+//
+// The AI pipeline is asynchronous (retrieval + an LLM round-trip that can
+// take seconds), so any "read the state, act later" sequence can race with
+// a second customer message, an operator reply or another escalation
+// trigger. The primitives below move every check INTO the UPDATE statement,
+// so the database arbitrates: the statement only touches rows that still
+// satisfy the condition, and the affected-row count tells the caller
+// whether it won the race.
+
+// Atomically RESERVE one per-session reply slot BEFORE the LLM call.
+// Increments ai_replies only while the session is still active, the ticket
+// is still open, and (when quota > 0) the counter is still below the quota.
+// Resolves true when the slot was reserved; false means the quota is used
+// up or the session ended — the caller must not answer.
+export function reserveAiReplySlot(chatId, quota) {
+  if (!chatId) return Promise.resolve(false);
+  const q = Number(quota) || 0;
+  const res = run(
+    dbKnex.raw(
+      "UPDATE tickets SET ai_replies = ai_replies + 1 WHERE chat_id = ? AND ai_active = 1 AND status <> 'closed' AND (? = 0 OR ai_replies < ?)",
+      [String(chatId), q, q],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then((n) => Number(n) > 0);
+  return Number(res) > 0;
+}
+
+// Give a reserved slot back (a KB_MISS or a dropped answer must not consume
+// the per-session quota). Never goes below zero.
+export function releaseAiReplySlot(chatId) {
+  if (!chatId) return Promise.resolve(false);
+  const res = run(
+    dbKnex.raw(
+      "UPDATE tickets SET ai_replies = CASE WHEN ai_replies > 0 THEN ai_replies - 1 ELSE 0 END WHERE chat_id = ?",
+      [String(chatId)],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then(() => true);
+  return true;
+}
+
+// Atomically CLAIM the hand-off: flips ai_active 1 → 0 and resolves true
+// only for the FIRST concurrent trigger. Every other concurrent caller
+// (a second button tap, a parallel message at quota, a model escalation
+// racing the quota) sees false and must not post a second hand-off note.
+export function claimAiSessionDeactivation(chatId) {
+  if (!chatId) return Promise.resolve(false);
+  const res = run(
+    dbKnex.raw(
+      "UPDATE tickets SET ai_active = 0 WHERE chat_id = ? AND ai_active = 1",
+      [String(chatId)],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then((n) => Number(n) > 0);
+  return Number(res) > 0;
+}
+
+// Race-free "is the session still active?" probe with zero side effects.
+// Used right before posting an AI answer: if an operator replied (or the
+// ticket closed/referred) while the LLM call was in flight, the row no
+// longer matches and the reply is dropped instead of landing after the
+// hand-over.
+export function isAiSessionStillActive(chatId) {
+  if (!chatId) return Promise.resolve(false);
+  const res = run(
+    dbKnex.raw(
+      "UPDATE tickets SET ai_replies = ai_replies WHERE chat_id = ? AND ai_active = 1 AND status <> 'closed'",
+      [String(chatId)],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then((n) => Number(n) > 0);
+  return Number(res) > 0;
+}
+
+// Atomically RESERVE one DAILY AI slot for this ticket (migration 053).
+// Unlike the per-session quota (reset on reopen), the daily counter is only
+// reset when the CALENDAR DAY changes, so closing and reopening the ticket
+// cannot farm fresh AI answers. Counts real LLM answers only — the welcome
+// message and the token-free templates never touch it. Resolves true when
+// the slot was reserved; false = today's cap is spent (or the session is
+// no longer active).
+export function reserveDailyAiSlot(chatId, limit, today) {
+  if (!chatId) return Promise.resolve(false);
+  const cap = Number(limit) || 0;
+  const day = String(today || "").slice(0, 10);
+  if (!day) return Promise.resolve(false);
+  const res = run(
+    dbKnex.raw(
+      `UPDATE tickets SET
+         ai_day_count = CASE WHEN ai_day_date = ? THEN ai_day_count + 1 ELSE 1 END,
+         ai_day_date = ?
+       WHERE chat_id = ? AND ai_active = 1 AND status <> 'closed'
+         AND (? = 0 OR CASE WHEN ai_day_date = ? THEN ai_day_count ELSE 0 END < ?)`,
+      [day, day, String(chatId), cap, day, cap],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then((n) => Number(n) > 0);
+  return Number(res) > 0;
+}
+
 // Re-tag which department a ticket entered through (1.7.0-dev.8). The
 // department is NOT the ticket's identity — the operator is — so when a
 // customer↔operator thread is reused through a different department entry
@@ -5591,7 +5693,7 @@ export function setTicketOperatorByChatId(chatId, operatorId) {
 // new entry point while the thread itself is untouched.
 export function setTicketDepartmentByChatId(chatId, departmentId) {
   if (!chatId || !departmentId) {
-    return isPostgresMode() ? Promise.resolve(false) : false;
+    return Promise.resolve(false);
   }
   const res = run(
     dbKnex("tickets")
@@ -5616,7 +5718,7 @@ export function setTicketDepartmentByChatId(chatId, departmentId) {
 //   - auto_add_new_users → 0         (no automatic population of tickets)
 // channel / department_id / members / messages are untouched.
 export function convertSupportChatToGroup(chatId, { name } = {}) {
-  if (!chatId) return isPostgresMode() ? Promise.resolve(false) : false;
+  if (!chatId) return Promise.resolve(false);
   const res = run(
     dbKnex("chats")
       .where({ id: String(chatId) })
@@ -5639,18 +5741,16 @@ export function convertSupportChatToGroup(chatId, { name } = {}) {
 // lookup by id/username/nickname.
 //
 // Builds the candidate-directory query for the referral picker. Exported so
-// tests can compile it with BOTH knex dialects: the dev.9 release shipped an
+// tests can compile it against the pg dialect: the dev.9 release shipped an
 // ORDER BY that referenced the `last_interaction` output alias inside an
-// expression ("(last_interaction IS NULL)") — SQLite tolerates that, but
-// PostgreSQL rejects aliases inside ORDER BY expressions ("column does not
-// exist") and the whole endpoint returned HTTP 500 in production while every
-// SQLite-backed unit test stayed green. Compiling this builder with a pg
-// client in tests keeps that regression visible.
+// expression ("(last_interaction IS NULL)") — PostgreSQL rejects aliases
+// inside ORDER BY expressions ("column does not exist") and the whole
+// endpoint returned HTTP 500 in production. Compiling this builder with a
+// pg client in tests keeps that regression visible.
 //
 // The "recent contact" ordering is expressed by inlining the full correlated
 // subquery everywhere it is needed (see orderByRaw below) instead of
-// referencing the alias — valid on SQLite AND PostgreSQL, same convention as
-// the chat-list ordering queries.
+// referencing the alias — same convention as the chat-list ordering queries.
 export function buildStaffReferCandidatesQuery(knexInstance, { actorUserId = null, excludeUserIds = [] } = {}) {
   const excluded = new Set(
     (Array.isArray(excludeUserIds) ? excludeUserIds : [])
@@ -5684,9 +5784,8 @@ export function buildStaffReferCandidatesQuery(knexInstance, { actorUserId = nul
       "users.id",
       excluded.size ? Array.from(excluded) : ["00000000-0000-0000-0000-000000000000"],
     )
-    // Cross-dialect "recent first, never-talked-to last" ordering: SQLite
-    // cannot use NULLS LAST, so the IS NULL flag stays an inlined expression
-    // instead of referencing the last_interaction alias.
+    // "Recent first, never-talked-to last" ordering: the IS NULL flag stays
+    // an inlined expression instead of referencing the last_interaction alias.
     .orderByRaw(
       `(${lastInteractionExpr}) IS NULL ASC, (${lastInteractionExpr}) DESC, users.username ASC`,
       [actorId, actorId],
@@ -5901,9 +6000,8 @@ export async function getSupportOverview() {
 
 // ─── Support performance report (time-filtered) ─────────────────────────────
 // Raw-row fetch for the department/operator performance report. The metrics
-// themselves are computed by the pure aggregator in lib/supportReport.js so
-// SQLite and PostgreSQL yield identical numbers. See that module for the
-// metric definitions.
+// themselves are computed by the pure aggregator in lib/supportReport.js.
+// See that module for the metric definitions.
 export async function getSupportReport({ departmentId = null, from = null, to = null } = {}) {
   const { aggregateSupportReport } = await import("./lib/supportReport.js");
 
@@ -5987,18 +6085,34 @@ export async function getSupportReport({ departmentId = null, from = null, to = 
   // Full message history of the involved chats (aggregator applies ranges).
   // Chat ids are TEXT UUIDs since migration 036 — keep them raw; Number()
   // would turn every id into NaN and the IN clause would match no rows.
+  // The IN list is CHUNKED: large installations would otherwise issue a
+  // single unbounded whereIn(chat_id, <all ids>).
   const chatIds = (chatRows || []).map((r) => r.id);
-  const messageRows = chatIds.length
-    ? await getAll(
-        dbKnex("chat_messages")
-          .whereIn("chat_id", chatIds)
-          .select("chat_id", "user_id", "created_at")
-      )
-    : [];
+  const messageRows = [];
+  for (let i = 0; i < chatIds.length; i += SUPPORT_REPORT_IN_CHUNK) {
+    const chunk = chatIds.slice(i, i + SUPPORT_REPORT_IN_CHUNK);
+    const rows = await getAll(
+      dbKnex("chat_messages")
+        .whereIn("chat_id", chunk)
+        .select("chat_id", "user_id", "created_at")
+        // Deterministic newest-first order with a stable tiebreak: same-second
+        // rows must classify identically on every run (the aggregator's
+        // answered/unanswered + first-response logic reads row order for ties).
+        .orderBy("created_at", "desc")
+        .orderBy("id", "desc"),
+    );
+    messageRows.push(...(rows || []));
+  }
 
   const ticketRows = await getAll(ticketQb);
 
-  const roleRows = await getAll(dbKnex("users").select("id", "role"));
+  // Author → role classification only needs STAFF roles (see
+  // lib/supportReport.js: STAFF_ROLES = {operator, owner}); every other author
+  // falls back to 'user'. Filtering here avoids loading the ENTIRE users table
+  // on large installs (previously: unbounded full-table scan).
+  const roleRows = await getAll(
+    dbKnex("users").select("id", "role").whereIn("role", SUPPORT_ROLES),
+  );
 
   return aggregateSupportReport({
     departments: reportDepartments,

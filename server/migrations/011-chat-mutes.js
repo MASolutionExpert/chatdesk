@@ -8,7 +8,7 @@ export const migration011ChatMutes = {
         user_id INTEGER NOT NULL,
         chat_id INTEGER NOT NULL,
         muted INTEGER NOT NULL DEFAULT 1,
-        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (CURRENT_TIMESTAMP::text),
         PRIMARY KEY (user_id, chat_id),
         FOREIGN KEY (user_id) REFERENCES users (id),
         FOREIGN KEY (chat_id) REFERENCES chats (id)

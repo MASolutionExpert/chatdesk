@@ -1,6 +1,6 @@
 # Agent Guidance: ChatDesk Server
 
-Node.js Express 5 backend (SSE realtime updates, in-memory SQLite via `sql.js`, Vitest + Supertest).
+Node.js Express 5 backend (SSE realtime updates, PostgreSQL via Knex — Postgres is the only supported database, Vitest + Supertest).
 
 ## Developer Commands
 

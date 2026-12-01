@@ -22,11 +22,11 @@ nano .env
 | `CLIENT_PORT` | `integer` | `80` | پورت listen مربوط به Nginx (همان چیزی که کاربران به آن متصل می‌شوند). |
 | `BIND_ADDRESS` | `string` | `localhost` | رابط شبکه مورد اتصال. برای VPS / شبکه‌های خصوصی از `localhost` استفاده کنید تا هنگام غیرفعال بودن فایروال، بک‌اند قابل افشا نباشد؛ و برای کانتینرهای Docker از `0.0.0.0` استفاده کنید. |
 | `DATA_DIR` | `string` | `<project_root>/data` | مسیر مطلق پوشه داده (پایگاه داده، آپلودها، پشتیبان‌ها). این مقدار را روی پلتفرم‌های ابری (Railway، Render، Fly.io) به مسیر mount شده volume پایدار پلتفرم تنظیم کنید. |
-| `DB_CLIENT` | `string` | `sqlite3` | درایور پایگاه داده (`sqlite3` یا `postgres`). |
+| `DB_CLIENT` | `string` | `postgres` | درایور پایگاه داده. ChatDesk فقط روی PostgreSQL اجرا می‌شود و `postgres` تنها مقدار پشتیبانی‌شده است. |
 | `POSTGRES_HOST` | `string` | `127.0.0.1` | آدرس هاست پایگاه داده PostgreSQL. |
 | `POSTGRES_PORT` | `integer` | `5432` | پورت پایگاه داده PostgreSQL. |
 | `POSTGRES_USER` | `string` | `postgres` | نام کاربری پایگاه داده PostgreSQL. |
-| `POSTGRES_PASSWORD` | `string` | `postgres` | رمز عبور پایگاه داده PostgreSQL. |
+| `POSTGRES_PASSWORD` | `string` | — | رمز عبور پایگاه داده PostgreSQL. **الزامی** — مقدار پیش‌فرض ندارد؛ هرگز با مقدار پیش‌فرض شناخته‌شدهٔ `postgres` اجرا نکنید. یک مقدار تولید کنید (مثلاً `openssl rand -hex 16`). |
 | `POSTGRES_DB` | `string` | `chatdesk` | نام پایگاه داده PostgreSQL. |
 | `POSTGRES_URL` | `string` | `null` | رشته اتصال اختیاری کامل برای PostgreSQL. |
 | `POSTGRES_SSL` | `boolean` | `false` | فعالسازی SSL برای اتصالات PostgreSQL. |
@@ -43,6 +43,8 @@ nano .env
 | `FILE_UPLOAD_MAX_TOTAL_SIZE_MB` | `integer` | `75` | سقف اندازه کل آپلود برای هر پیام (مگابایت). (`FILE_UPLOAD_MAX_TOTAL_SIZE` به‌عنوان جایگزین قدیمی به بایت پشتیبانی می‌شود.) |
 | `FILE_UPLOAD_MAX_FILES` | `integer` | `10` | حداکثر تعداد فایل‌های آپلودشده در یک پیام. |
 | `FILE_UPLOAD_TRANSCODE_VIDEOS` | `boolean` | `true` | تبدیل ویدیوهای آپلودشده به H.264/AAC MP4 و نگه‌داشتن فقط فایل تبدیل‌شده. به `ffmpeg` نیاز دارد. |
+| `IMAGE_COMPRESS` | `boolean` | `true` | تور ایمنی فشرده‌سازی سمت سرور برای تصاویر رسانه‌ای چت روی فضای ذخیره‌سازی محلی (مرورگر پیش از آپلود فشرده می‌کند). تصاویری که همچنان بزرگ‌اند با sharp دوباره کدگذاری می‌شوند (≤۲۵۶۰ پیکسل، کیفیت ۸۲)؛ سندها و فرمت‌های متحرک دست‌نخورده می‌مانند و شفافیت از طریق WebP حفظ می‌شود. `sharp` وابستگی اختیاری است — بدون آن آپلودها بایت‌به‌بایت بدون تغییر می‌مانند. |
+| `IMAGE_COMPRESS_MIN_BYTES` | `integer` | `262144` | فقط تصاویری بزرگ‌تر از این تعداد بایت توسط فشرده‌ساز سمت سرور بررسی می‌شوند. |
 | `STORAGE_DRIVER` | `string` | `local` | درایور ذخیره سازی قابل پیکربندی (`local` برای دیسک محلی، `remote` برای ذخیره سازی ابری ریموت). مستندات [ذخیره سازی ابری](./Object-Storage.md) را ببینید. |
 | `STORAGE_ENDPOINT` | `string` | `""` | نشانی URL سرویس ذخیره سازی ابری (مانند AWS S3، Cloudflare R2، MinIO، ArvanCloud، Wasabi). |
 | `STORAGE_BUCKET` | `string` | `""` | نام باکت (Bucket) ذخیره سازی. |
@@ -108,7 +110,7 @@ nano .env
 | `CALL` | `boolean` | `true` | فعال یا غیرفعال کردن کل قابلیت تماس‌. در حالت خاموش، API شروع تماس‌ها را رد می‌کند و دکمه‌های تماس غیرفعال نمایش داده می‌شوند. |
 | `CALL_VIDEO` | `boolean` | `true` | فعال یا غیرفعال کردن فقط تماس‌های تصویری. |
 | `CALL_MAX_DURATION` | `integer` | `0` | پایان دادن خودکار به تماس‌های برقرار شده پس از این تعداد دقیقه (۱ تا ۱۴۴۰). مقدار `0` یعنی بدون محدودیت. |
-| `TURN_STUN_URL` | `string` | `stun:stun.l.google.com:19302` | آدرس سرور STUN جهت برقراری اتصال نظیربه‌نظیر WebRTC برای تماس‌های صوتی و تصویری. |
+| `TURN_STUN_URL` | `string` | `""` (از `TURN_URL` استخراج می‌شود) | آدرس سرور STUN جهت برقراری اتصال نظیربه‌نظیر WebRTC برای تماس‌های صوتی و تصویری. پیش‌فرض سرویس بیرونی وجود ندارد: اگر خالی باشد، یک مدخل `stun:` برای همان میزبان `TURN_URL` ساخته می‌شود (نصب‌کننده آدرس coturn خودِ سرور را اینجا می‌نویسد)؛ اگر هیچ‌کدام تنظیم نباشد فقط از کاندیدهای host/mDNS استفاده می‌شود. |
 | `TURN_URL` | `string` | `""` | آدرس سرور TURN برای رله ترافیک در شبکه‌های دارای فایروال محدود یا NAT متقارن. |
 | `TURN_USERNAME` | `string` | `""` | نام کاربری احراز هویت سرور TURN. |
 | `TURN_CREDENTIAL` | `string` | `""` | گذرواژه احراز هویت سرور TURN. |

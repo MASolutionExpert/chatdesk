@@ -122,7 +122,7 @@ describe("first-setup ownership rule", () => {
       .send({ username: "founder", password: "secret123" });
     const second = await request(app)
       .post("/api/register")
-      .send({ username: "second", password: "secret123" });
+      .send({ username: "1000000003", password: "secret123" });
     expect(second.status).toBe(200);
     expect(second.body.role).toBe("user");
   });

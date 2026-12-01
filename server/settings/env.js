@@ -36,12 +36,11 @@ function readEnvBool(keys, fallback) {
 }
 
 function readDbConfig() {
-  const dbClient = (
-    process.env.DB_CLIENT ||
-    (process.env.POSTGRES_URL || process.env.DATABASE_URL ? "postgres" : "sqlite3")
-  ).toLowerCase();
+  // ChatDesk is Postgres-only: the client is always postgres. DB_CLIENT and
+  // POSTGRES_URL/DATABASE_URL only influence the connection target, never
+  // the client choice.
   return {
-    client: ["postgres", "postgresql", "pg"].includes(dbClient) ? "postgres" : "sqlite3",
+    client: "postgres",
     postgres: {
       host: process.env.POSTGRES_HOST || "127.0.0.1",
       port: readEnvInt("POSTGRES_PORT", 5432, { min: 1, max: 65535 }),

@@ -1,7 +1,7 @@
 services:
   chatdesk:
     # Use the pre-built image from Docker Hub (recommended):
-    image: ${CHATDESK_IMAGE:-MASolutionExpert/chatdesk:latest}
+    image: ${CHATDESK_IMAGE:-masolutionexpert/chatdesk:latest}
     # Or build locally from source (uncomment and remove the image line above):
     # build:
     #   context: .
@@ -17,12 +17,14 @@ services:
       APP_ENV: ${APP_ENV:-production}
       SERVER_PORT: ${SERVER_PORT:-5174}
       BIND_ADDRESS: "0.0.0.0"
-      DB_CLIENT: ${DB_CLIENT:-sqlite3}
+      DB_CLIENT: ${DB_CLIENT:-postgres}
       POSTGRES_HOST: ${POSTGRES_HOST:-postgres}
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}
       POSTGRES_DB: ${POSTGRES_DB:-chatdesk}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      # No default: a hardcoded weak password is worse than a loud failure.
+      # REQUIRED — ChatDesk runs on PostgreSQL only.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       # Tell the admin panel which container to use via the Docker API.
       # Defaults to "chatdesk" which matches the container_name above.
       CHATDESK_CONTAINER_NAME: ${CHATDESK_CONTAINER_NAME:-chatdesk}
@@ -36,10 +38,19 @@ services:
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
     volumes:
       - chatdesk-data:/app/data
-      # Required for the admin panel's services.
-      # The container uses the Docker Engine API (via this socket) to control itself.
-      # Remove this mount if you do not need service control from the admin panel.
-      - /var/run/docker.sock:/var/run/docker.sock
+      # NOTE: the Docker socket is NOT mounted by default — the container now
+      # runs as an unprivileged user and an app compromise must not grant
+      # root-equivalent Docker access on the host. The admin panel's service
+      # control (restart/stop the chatdesk container) needs the socket; to
+      # enable it, create docker-compose.override.yaml with:
+      #
+      #   services:
+      #     chatdesk:
+      #       volumes:
+      #         - /var/run/docker.sock:/var/run/docker.sock
+      #
+      # and make the socket readable by the container user (e.g. a socket
+      # proxy restricted to container restart, or group-add the socket GID).
 
   nginx:
     image: nginx:alpine
@@ -65,14 +76,16 @@ volumes:
 
 # Optional Standalone Media Worker container service (uncomment to run worker in a separate container):
 #  media-worker:
-#    image: ${CHATDESK_WORKER_IMAGE:-MASolutionExpert/chatdesk-worker:latest}
+#    image: ${CHATDESK_WORKER_IMAGE:-masolutionexpert/chatdesk-worker:latest}
 #    container_name: chatdesk-media-worker
 #    restart: unless-stopped
 #    environment:
 #      APP_ENV: ${APP_ENV:-production}
 #      WORKER_PORT: ${WORKER_PORT:-8080}
 #      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
-#      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-}
+#      # REQUIRED: with an empty secret the worker accepts unauthenticated
+#      # transcode/mirror dispatches (SSRF). Set the same value on both sides.
+#      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?WEBHOOK_SECRET is required (use the same value as the ChatDesk server)}
 #      STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
 #      STORAGE_BUCKET: ${STORAGE_BUCKET:-}
 #      STORAGE_ENDPOINT: ${STORAGE_ENDPOINT:-}
@@ -95,8 +108,12 @@ volumes:
 #    environment:
 #      POSTGRES_DB: ${POSTGRES_DB:-chatdesk}
 #      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-#      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+#      # REQUIRED: never run PostgreSQL with the known default "postgres" password.
+#      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
 #    volumes:
 #      - postgres-data:/var/lib/postgresql/data
+#    # Loopback only: the app reaches postgres over the compose network; the
+#    # host port is for local administration (psql/pg_dump) and must not be
+#    # reachable from other machines.
 #    ports:
-#      - "5432:5432"
+#      - "127.0.0.1:5432:5432"

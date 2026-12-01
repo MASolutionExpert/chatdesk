@@ -1,7 +1,6 @@
 import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import { Close, LoaderCircle, LifeBuoy } from "../../icons/lucide.js";
-import { hasPersian } from "../../utils/fontUtils.js";
 import { useFocusTrap } from "../../hooks/useFocusTrap.js";
 import { listDepartments, createSupportRequest } from "../../api/chatApi.js";
 import { useI18n } from "../../i18n/index.js";
@@ -9,10 +8,12 @@ import { useI18n } from "../../i18n/index.js";
 /**
  * SupportRequestModal — the helpdesk entry point.
  *
- * The customer picks a support department, writes their first message, and
- * the server fairly-routes the conversation to the operator with the fewest
- * open conversations in that department. The created chat is a regular DM,
- * so it shows up in the normal chat list.
+ * The customer picks a support department and the server fairly-routes the
+ * conversation to the operator with the fewest open conversations in that
+ * department. No first-message field: the backend creates the ticket and the
+ * conversation opens with the assistant's welcome message (AI-first flow) —
+ * the customer then writes directly in the ticket window. The created chat
+ * is a regular DM, so it shows up in the normal chat list.
  */
 export default function SupportRequestModal({
   open,
@@ -27,10 +28,15 @@ export default function SupportRequestModal({
   const [departments, setDepartments] = useState([]);
   const [departmentsLoading, setDepartmentsLoading] = useState(true);
   const [selectedDept, setSelectedDept] = useState(null);
-  const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const messageHasPersian = hasPersian(message || "");
+  // Whether the assistant will greet new tickets (server flag from the
+  // departments payload). When it is OFF the ticket is a classic operator
+  // one, and the server refuses empty tickets — the customer needs a first
+  // message box (field review R1: AI-off installs previously created
+  // silent, empty, unpushed tickets).
+  const [aiHandled, setAiHandled] = useState(false);
+  const [message, setMessage] = useState("");
 
   useEffect(() => {
     if (!open) return;
@@ -38,11 +44,12 @@ export default function SupportRequestModal({
     setDepartmentsLoading(true);
     setError("");
     setSelectedDept(null);
-    setMessage("");
     listDepartments()
       .then((res) => res.json())
       .then((data) => {
-        if (isMounted) setDepartments(Array.isArray(data?.departments) ? data.departments : []);
+        if (!isMounted) return;
+        setDepartments(Array.isArray(data?.departments) ? data.departments : []);
+        setAiHandled(Boolean(data?.aiHandled));
       })
       .catch(() => {
         if (isMounted) setError(t("modals.support.loadError"));
@@ -59,17 +66,26 @@ export default function SupportRequestModal({
   if (typeof document === "undefined") return null;
 
   async function submit() {
-    if (!selectedDept || !message.trim() || submitting) return;
+    if (!selectedDept || submitting) return;
+    if (!aiHandled && !message.trim()) {
+      // AI is off: the operator ticket needs a first message (server 400s
+      // otherwise) — catch it here instead of a round-trip.
+      setError(t("modals.support.messageRequired"));
+      return;
+    }
     setSubmitting(true);
     setError("");
     try {
       const res = await createSupportRequest({
         departmentId: selectedDept.id,
-        message: message.trim(),
         creator: username,
+        message: message.trim() || undefined,
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (data?.code === "message_required") {
+          throw new Error(t("modals.support.messageRequired"));
+        }
         throw new Error(data?.error || t("modals.support.startError"));
       }
       onCreated?.(data);
@@ -161,26 +177,27 @@ export default function SupportRequestModal({
           )}
         </div>
 
-        <div className="mt-4">
-          <label className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-            {t("modals.support.messageLabel")}
-          </label>
-          <textarea
-            value={message}
-            onChange={(event) => {
-              setMessage(event.target.value);
-              setError("");
-            }}
-            placeholder={t("modals.support.messagePlaceholder")}
-            rows={3}
-            lang={messageHasPersian ? "fa" : "en"}
-            dir={messageHasPersian ? "rtl" : "ltr"}
-            className={`mt-2 w-full resize-none rounded-2xl border border-emerald-200 bg-white px-4 py-3 text-sm text-slate-700 outline-hidden transition focus:border-emerald-400 focus:ring-2 focus:ring-emerald-300/60 dark:border-emerald-500/30 dark:bg-slate-900 dark:text-slate-100 ${
-              messageHasPersian ? "font-fa text-right" : "text-left"
-            }`}
-            style={{ fontSize: "16px", unicodeBidi: "plaintext" }}
-          />
-        </div>
+        {!aiHandled && !departmentsLoading && departments.length ? (
+          <div className="mt-4">
+            <label
+              htmlFor="support-request-message"
+              className="block text-sm font-semibold text-slate-700 dark:text-slate-200"
+            >
+              {t("modals.support.messageLabel")}
+            </label>
+            <textarea
+              id="support-request-message"
+              className="mt-1.5 min-h-20 w-full rounded-2xl border border-emerald-200 bg-white px-4 py-3 text-sm text-slate-700 outline-hidden transition focus:border-emerald-400 focus:ring-2 focus:ring-emerald-300/60 dark:border-emerald-500/30 dark:bg-slate-900 dark:text-slate-100"
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              maxLength={4000}
+              dir="auto"
+            />
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {t("modals.support.messageHint")}
+            </p>
+          </div>
+        ) : null}
 
         {error ? (
           <p className="mt-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-900/40 dark:text-rose-200">
@@ -191,7 +208,7 @@ export default function SupportRequestModal({
         <button
           type="button"
           onClick={submit}
-          disabled={!selectedDept || !message.trim() || submitting}
+          disabled={!selectedDept || submitting}
           className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-emerald-500/30 transition hover:bg-emerald-400 hover:shadow-[0_0_20px_rgba(16,185,129,0.4)] disabled:cursor-not-allowed disabled:opacity-60"
         >
           {submitting ? <LoaderCircle size={16} className="animate-spin" /> : null}

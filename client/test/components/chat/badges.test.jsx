@@ -244,7 +244,7 @@ describe(`MessageItem sender badges (with-avatar, first-in-group) — ${label}`,
         />,
       );
       const verified = page.getByLabelText("Verified");
-      const admin = page.getByLabelText("Server Admin");
+      const admin = page.getByLabelText("Support Operator");
       await expect.element(verified).toBeInTheDocument();
       await expect.element(admin).toBeInTheDocument();
       const verifiedEl = verified.element();
@@ -324,7 +324,7 @@ describe(`MessageItem sender badges (with-avatar, first-in-group) — ${label}`,
         .element(page.getByLabelText("Server Owner"))
         .not.toBeInTheDocument();
       await expect
-        .element(page.getByLabelText("Server Admin"))
+        .element(page.getByLabelText("Support Operator"))
         .not.toBeInTheDocument();
     });
 

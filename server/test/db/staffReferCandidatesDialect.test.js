@@ -22,15 +22,15 @@ import knex from "knex";
 //   * dialect  : compile the exported builder with a pg knex client and
 //                assert the ORDER BY never references the alias (only the
 //                inlined correlated subquery — valid on both engines)
-//   * behavior : run the real query against a migrated SQLite database and
-//                assert the directory content + recent-contact ordering
+//   * behavior : run the real query against a migrated PostgreSQL database
+//                and assert the directory content + recent-contact ordering
 // ─────────────────────────────────────────────────────────────────────────────
 
-// The sandbox/host may leak Postgres env vars; the functional suite is
-// SQLite-only by design.
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("staffReferCand");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-refer-cand-"));
 
 const {
@@ -93,24 +93,26 @@ describe("buildStaffReferCandidatesQuery — PostgreSQL dialect regression", () 
   });
 });
 
-describe("listStaffReferCandidates — real SQLite scan", () => {
-  const stamp = Date.now();
-  const ownerId = createUser(`refer_owner_${stamp}`, "hash", "Owner", null, null, {
-    role: "owner",
-  });
-  const opRecentId = createUser(`refer_op_recent_${stamp}`, "hash", "Op Recent", null, null, {
-    role: "operator",
-  });
-  const opFreshId = createUser(`refer_op_fresh_${stamp}`, "hash", "Op Fresh", null, null, {
-    role: "operator",
-  });
-  const opBannedId = createUser(`refer_op_banned_${stamp}`, "hash", "Op Banned", null, null, {
-    role: "operator",
-  });
-  const customerId = createUser(`refer_cust_${stamp}`, "hash", "Customer", null, null, {
-    role: "user",
-  });
+// Postgres mode: every db.js call returns a Promise — user creation is
+// hoisted to top-level await so the describe scope has real ids.
+const stamp = Date.now();
+const ownerId = await createUser(`refer_owner_${stamp}`, "hash", "Owner", null, null, {
+  role: "owner",
+});
+const opRecentId = await createUser(`refer_op_recent_${stamp}`, "hash", "Op Recent", null, null, {
+  role: "operator",
+});
+const opFreshId = await createUser(`refer_op_fresh_${stamp}`, "hash", "Op Fresh", null, null, {
+  role: "operator",
+});
+const opBannedId = await createUser(`refer_op_banned_${stamp}`, "hash", "Op Banned", null, null, {
+  role: "operator",
+});
+const customerId = await createUser(`refer_cust_${stamp}`, "hash", "Customer", null, null, {
+  role: "user",
+});
 
+describe("listStaffReferCandidates — real Postgres scan", () => {
   beforeAll(async () => {
     const dept = await sync(createDepartment({ name: `Billing ${stamp}` }));
     await sync(setUserDepartment(opRecentId, dept.id));

@@ -60,7 +60,7 @@ export async function addChatMembers(dbApi, chat, rows, { force = false } = {}) 
 
     const role = existingOwnerIds.has(row.id) ? "owner" : "member";
     await dbApi.run(
-      "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)",
+      "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
       [chat.id, row.id, role],
     );
     if (chat.type === "group") {

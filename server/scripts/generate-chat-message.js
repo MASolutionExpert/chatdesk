@@ -216,11 +216,11 @@ async function main() {
     await dbApi.run("BEGIN");
     try {
       await dbApi.run(
-        "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)",
+        "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
         [chatId, userAId, "member"],
       );
       await dbApi.run(
-        "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)",
+        "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
         [chatId, userBId, "member"],
       );
 

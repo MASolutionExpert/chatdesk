@@ -5,6 +5,7 @@ import { openDatabase, runAdminActionViaServer } from "./_db-admin.js";
 import { setUserColor } from "../settings/colors.js";
 import { USERNAME_REGEX } from "../lib/validation.js";
 const clampEnvInt = (value, fallback, { min, max } = {}) => {
+  // Clamp helper for numeric env knobs.
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return fallback;
   const intValue = Math.trunc(parsed);
@@ -118,7 +119,7 @@ async function main() {
     const assignedColor = setUserColor();
     const id = crypto.randomUUID();
     await dbApi.run(
-      "INSERT INTO users (id, username, nickname, avatar_url, color, status, password_hash, created_at, last_seen) VALUES (?, ?, ?, NULL, ?, ?, ?, datetime('now'), datetime('now'))",
+      "INSERT INTO users (id, username, nickname, avatar_url, color, status, password_hash, created_at, last_seen) VALUES (?, ?, ?, NULL, ?, ?, ?, CURRENT_TIMESTAMP::text, CURRENT_TIMESTAMP::text)",
       [id, username, nickname, assignedColor, "online", passwordHash],
     );
 
@@ -133,14 +134,14 @@ async function main() {
     if (Array.isArray(autoAddChats) && autoAddChats.length > 0) {
       for (const chat of autoAddChats) {
         await dbApi.run(
-          "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, 'member')",
+          "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, 'member') ON CONFLICT DO NOTHING",
           [chat.id, id]
         );
         if (chat.type === "group") {
           const body = `[[system:joined:${nickname || username}]]`;
           const msgId = crypto.randomUUID();
           await dbApi.run(
-            "INSERT INTO chat_messages (id, chat_id, user_id, body, created_at) VALUES (?, ?, ?, ?, datetime('now'))",
+            "INSERT INTO chat_messages (id, chat_id, user_id, body, created_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP::text)",
             [msgId, chat.id, id, body]
           );
         }

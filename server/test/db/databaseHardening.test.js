@@ -1,8 +1,9 @@
-import { describe, expect, test, vi, beforeEach, afterEach } from "vitest";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import Database from "better-sqlite3";
+import { describe, expect, test, vi, beforeEach, afterEach, afterAll } from "vitest";
+import {
+  setupPgTestDb,
+  dropPgTestDb,
+  getAdminUrl,
+} from "../helpers/pgTestDb.js";
 
 // ---------------------------------------------------------------------------
 // v1.1.0-dev.10 — hardened database layer:
@@ -10,6 +11,27 @@ import Database from "better-sqlite3";
 //   * per-migration watchdog
 //   * db:doctor diagnostics
 // ---------------------------------------------------------------------------
+
+// Two fresh databases: one bootstrapped via db.js (healthy-scan target), one
+// left empty (proves the doctor never runs migrations itself).
+const __dbHealthy = await setupPgTestDb("dbHardeningHealthy");
+const __dbEmpty = await setupPgTestDb("dbHardeningEmpty");
+function harnessUrl(dbName) {
+  const url = new URL(getAdminUrl());
+  url.pathname = `/${dbName}`;
+  url.search = "";
+  return url.toString();
+}
+const healthyDbUrl = harnessUrl(__dbHealthy);
+const emptyDbUrl = harnessUrl(__dbEmpty);
+// Default target for this file: the healthy database. (setupPgTestDb leaves
+// POSTGRES_URL pointing at the LAST created database — the empty one — which
+// would make the watchdog's db.js import migrate it.)
+process.env.POSTGRES_URL = healthyDbUrl;
+afterAll(async () => {
+  await dropPgTestDb(__dbHealthy);
+  await dropPgTestDb(__dbEmpty);
+});
 
 describe("Postgres timeout hardening (db/knex.js)", () => {
   const originalEnv = { ...process.env };
@@ -199,34 +221,19 @@ describe("Migration watchdog (db.js)", () => {
 
 describe("db:doctor diagnostics", () => {
   const originalEnv = { ...process.env };
-  let tempDataDir = null;
-
-  beforeEach(() => {
-    vi.resetModules();
-    // Isolate the bootstrap DB (db.js runs migrations on import) in a temp dir
-    // so the doctor tests never touch the repository's data/ directory.
-    tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-doctor-"));
-    process.env.DATA_DIR = tempDataDir;
-    process.env.DB_CLIENT = "sqlite3";
-    delete process.env.DATABASE_URL;
-    delete process.env.POSTGRES_URL;
-  });
 
   afterEach(() => {
     process.env = { ...originalEnv };
-    vi.resetModules();
-    if (tempDataDir) {
-      try {
-        fs.rmSync(tempDataDir, { recursive: true, force: true });
-      } catch {}
-      tempDataDir = null;
-    }
+    vi.restoreAllMocks();
   });
 
-  test("collectDiagnostics reports a healthy sqlite schema", async () => {
+  test("collectDiagnostics reports a healthy PostgreSQL schema", async () => {
     // Bootstrap the schema EXPLICITLY here (importing db.js runs migrations
     // as a side effect) — the doctor itself must never do this.
+    process.env.POSTGRES_URL = healthyDbUrl;
+    vi.resetModules();
     await import("../../db.js");
+    vi.resetModules();
     const doctorModule = await import("../../scripts/db-doctor.js");
     const report = await doctorModule.collectDiagnostics();
 
@@ -240,32 +247,34 @@ describe("db:doctor diagnostics", () => {
   });
 
   test("collectDiagnostics is read-only — it never runs migrations itself", async () => {
-    // Fresh, empty database directory: if the doctor secretly imported db.js
-    // it would bootstrap the whole schema. It must instead report the missing
-    // tables and leave the database untouched.
+    // Fresh, EMPTY database: if the doctor secretly imported db.js it would
+    // bootstrap the whole schema. It must instead report the missing tables
+    // and leave the database untouched.
+    process.env.POSTGRES_URL = emptyDbUrl;
+    delete process.env.DATABASE_URL;
+    vi.resetModules();
     const doctorModule = await import("../../scripts/db-doctor.js");
     const report = await doctorModule.collectDiagnostics();
 
     expect(report.findings.failures).toBeGreaterThan(0);
     expect(report.lines.join("\n")).toContain("Missing critical tables");
-    // The doctor only OPENED the database (opening a fresh SQLite file
-    // creates an empty one) — it must not have created any tables in it.
-    if (fs.existsSync(path.join(tempDataDir, "chatdesk.db"))) {
-      const probe = new Database(path.join(tempDataDir, "chatdesk.db"), { readonly: true });
-      try {
-        const tables = probe
-          .prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table'")
-          .get();
-        expect(tables.n).toBe(0);
-      } finally {
-        probe.close();
-      }
+
+    // Zero tables exist in the target database — the doctor only read it.
+    const pgModule = await import("pg");
+    const client = new pgModule.default.Client({ connectionString: emptyDbUrl });
+    await client.connect();
+    try {
+      const res = await client.query(
+        "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = 'public'",
+      );
+      expect(Number(res.rows[0].n)).toBe(0);
+    } finally {
+      await client.end();
     }
   });
 
-  test("collectDiagnostics survives an unreachable Postgres bootstrap without crashing", async () => {
-    process.env.DB_CLIENT = "postgres";
-    process.env.POSTGRES_URL = "postgresql://chatdesk:secret@127.0.0.1:1/chatdesk";
+  test("collectDiagnostics survives an unreachable Postgres without crashing", async () => {
+    process.env.POSTGRES_URL = "postgresql://chatdesk:s3cr3t-p4ss@127.0.0.1:1/chatdesk";
     process.env.DB_CONNECTION_TIMEOUT_MS = "500";
     vi.resetModules();
 
@@ -273,8 +282,8 @@ describe("db:doctor diagnostics", () => {
     const report = await doctorModule.collectDiagnostics();
 
     expect(report.findings.failures).toBeGreaterThan(0);
-    expect(report.lines.join("\n")).toMatch(/bootstrap FAILED|Connection failed/);
+    expect(report.lines.join("\n")).toMatch(/Connection failed/);
     expect(report.lines.join("\n")).toContain("127.0.0.1:1");
-    expect(report.lines.join("\n")).not.toContain("secret");
+    expect(report.lines.join("\n")).not.toContain("s3cr3t-p4ss");
   });
 });

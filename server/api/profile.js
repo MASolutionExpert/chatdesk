@@ -1,4 +1,5 @@
 import path from "node:path";
+import { dbKnex } from "../db/knex.js";
 
 function registerProfileRoutes(app, deps) {
   const {
@@ -30,6 +31,12 @@ function registerProfileRoutes(app, deps) {
     requireSession,
     requireSessionUsernameMatch,
     storageEncryption,
+    // Session revocation on password change (review F7): parse the sid
+    // cookie to keep the current device logged in, delete every OTHER
+    // session row of the user through the raw primitives.
+    parseCookies,
+    deleteSession,
+    adminGetAll,
     storeAvatarFile = deps.storeAvatarFile,
     updateUserPassword,
     updateUserProfile,
@@ -117,6 +124,20 @@ function registerProfileRoutes(app, deps) {
       return res
         .status(400)
         .json({ error: "Current username and new username are required." });
+    }
+
+    // Non-string JSON bodies (e.g. username:["abcd"]) used to crash on
+    // .trim()/.toLowerCase() below and surface as a 500. Validate the types
+    // up-front and answer 400 instead.
+    if (
+      typeof currentUsername !== "string" ||
+      typeof username !== "string" ||
+      (nickname !== undefined && nickname !== null && typeof nickname !== "string") ||
+      (avatarUrl !== undefined && avatarUrl !== null && typeof avatarUrl !== "string")
+    ) {
+      return res.status(400).json({
+        error: "Username, nickname, and avatar URL must be strings.",
+      });
     }
 
     const rawCurrentUser = findUserByUsername(currentUsername.toLowerCase());
@@ -355,6 +376,19 @@ function registerProfileRoutes(app, deps) {
       });
     }
 
+    // Non-string JSON bodies (e.g. currentPassword:["hunter2"]) used to crash
+    // in bcrypt.compareSync / .length below and surface as a 500. Validate
+    // the types up-front and answer 400 instead.
+    if (
+      typeof username !== "string" ||
+      typeof currentPassword !== "string" ||
+      typeof newPassword !== "string"
+    ) {
+      return res.status(400).json({
+        error: "Username, current password, and new password must be strings.",
+      });
+    }
+
     if (newPassword.length < 6) {
       return res
         .status(400)
@@ -372,6 +406,25 @@ function registerProfileRoutes(app, deps) {
     const passwordHash = bcrypt.hashSync(newPassword, 10);
     await updateUserPassword(user.id, passwordHash);
 
+    // Revoke the user's OTHER sessions (review F7): a password change must
+    // also evict a thief's live access. The device that performed the
+    // change (the sid cookie on this request) stays logged in.
+    try {
+      const currentToken = String(parseCookies?.(req)?.sid || "");
+      const rawRows = adminGetAll?.(
+        dbKnex("sessions").select("token").where("user_id", user.id),
+      );
+      const rows =
+        rawRows && typeof rawRows.then === "function" ? await rawRows : rawRows;
+      for (const row of rows || []) {
+        const token = String(row?.token || "");
+        if (!token || token === currentToken) continue;
+        await deleteSession?.(token);
+      }
+    } catch (_) {
+      // Best effort — the password itself was already changed.
+    }
+
     res.json({ ok: true });
   });
 
@@ -382,6 +435,14 @@ function registerProfileRoutes(app, deps) {
     const { username, status } = req.body || {};
     if (!username || !status) {
       return res.status(400).json({ error: "Username and status are required." });
+    }
+
+    // Non-string JSON bodies (e.g. username:["alice"]) used to crash on
+    // .toLowerCase() below and surface as a 500.
+    if (typeof username !== "string" || typeof status !== "string") {
+      return res
+        .status(400)
+        .json({ error: "Username and status must be strings." });
     }
 
     const allowed = new Set(["online", "invisible"]);
@@ -417,6 +478,17 @@ function registerProfileRoutes(app, deps) {
     const user = rawUser && typeof rawUser.then === "function" ? await rawUser : rawUser;
     if (!user || !user.password_hash || !bcrypt.compareSync(String(password || ""), user.password_hash)) {
       return res.status(401).json({ error: "Invalid credentials." });
+    }
+
+    // The owner account is permanent (CLI-managed only): self-deletion must
+    // be refused BEFORE any destructive step, otherwise deleting the owner
+    // leaves the instance without an owner. Same guard shape as the admin
+    // panel's owner_protected checks.
+    if (String(user.role || "").toLowerCase() === "owner") {
+      return res.status(403).json({
+        error: "The owner account can only be changed from the server's interactive menu.",
+        code: "owner_protected",
+      });
     }
 
     if (user.avatar_url) {

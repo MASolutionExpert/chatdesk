@@ -187,12 +187,12 @@ async function main() {
       }
 
       await dbApi.run(
-        "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)",
+        "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
         [chatId, owner.id, "owner"],
       );
       for (const member of memberRows) {
         await dbApi.run(
-          "INSERT OR IGNORE INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?)",
+          "INSERT INTO chat_members (chat_id, user_id, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
           [chatId, member.id, "member"],
         );
       }
@@ -223,7 +223,7 @@ async function main() {
            chat_id, provider, source_raw, source_chat_id, source_username,
            source_version, sync_metadata, stream_media, enabled, last_error, updated_at
          )
-         VALUES (?, 'telegram', ?, ?, ?, ?, ?, ?, ?, NULL, datetime('now'))`,
+         VALUES (?, 'telegram', ?, ?, ?, ?, ?, ?, ?, NULL, CURRENT_TIMESTAMP::text)`,
         [
           chatId,
           sourceRaw,

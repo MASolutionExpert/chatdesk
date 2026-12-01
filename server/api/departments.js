@@ -17,6 +17,7 @@
  */
 
 import { validateUuidParams } from "../lib/uuidMiddleware.js";
+import { getDefaultPermission } from "../lib/permissions.js";
 
 function registerDepartmentRoutes(app, deps) {
   const {
@@ -55,18 +56,33 @@ function registerDepartmentRoutes(app, deps) {
     writeAdminAuditLog,
     // Configurable permission system (1.7.0): registry-driven role checks.
     hasPermission,
+    // Ticket AI layer: optional dep (absent = feature compiled out).
+    ticketAiService,
   } = deps;
 
   // Permission gate helper: denies with 403 when the actor's account role
-  // lacks the registry permission (owner short-circuits to true). Falls
-  // open only when the permission service itself is not wired.
+  // lacks the registry permission (owner short-circuits to true).
+  //
+  // Fail-closed semantics (review F6): if the permission service THROWS (DB
+  // error, missing role_permissions table) a non-owner is denied — a broken
+  // check must never silently grant access. The owner keeps working: the
+  // service short-circuits owner to true before any query, and if a custom
+  // service still throws, the owner is allowed in the catch path. When the
+  // service is not wired at all we fall back to the registry defaults (the
+  // pre-1.7 hard-coded behaviour) instead of failing open.
   async function requirePermission(res, role, permissionKey, message) {
-    if (typeof hasPermission !== "function") return true;
-    let allowed = true;
-    try {
-      allowed = await hasPermission(role, permissionKey);
-    } catch {
-      allowed = true; // fail-open on service errors; defaults preserve legacy behaviour
+    const normalizedRole = String(role || "").toLowerCase();
+    let allowed;
+    if (typeof hasPermission === "function") {
+      try {
+        allowed = await hasPermission(normalizedRole, permissionKey);
+      } catch {
+        allowed = normalizedRole === "owner"; // fail closed for everyone else
+      }
+    } else {
+      allowed =
+        normalizedRole === "owner" ||
+        getDefaultPermission(normalizedRole, permissionKey);
     }
     if (!allowed) {
       res.status(403).json({ error: message, code: "permission_denied" });
@@ -82,7 +98,16 @@ function registerDepartmentRoutes(app, deps) {
     const session = await requireSession(req, res);
     if (!session) return;
     const departments = await awaitMaybe(listDepartments({ activeOnly: true }));
-    res.json({ departments });
+    // Whether the assistant will greet new tickets (enabled AND fully
+    // configured). The support-request UI needs this: an AI-first ticket may
+    // start empty (the welcome message opens the conversation), but a plain
+    // operator ticket MUST start with a message — the route refuses empty
+    // ones, and without the flag the client could not know in advance.
+    const aiHandled =
+      typeof ticketAiService?.shouldHandleNewTickets === "function"
+        ? Boolean(await awaitMaybe(ticketAiService.shouldHandleNewTickets()))
+        : false;
+    res.json({ departments, aiHandled });
   });
 
   // ─── Create / continue a support conversation ───────────────────────────────
@@ -123,9 +148,11 @@ function registerDepartmentRoutes(app, deps) {
       }
 
       const text = String(message || "").trim();
-      if (!text) {
-        return res.status(400).json({ error: "Message is required." });
-      }
+      // The first message is OPTIONAL (AI-first workflow): the customer picks
+      // a department, the backend creates the chat, and the conversation
+      // starts from the assistant's welcome message — the customer then
+      // writes directly in the ticket window. When a message IS supplied it
+      // still becomes the customer's first chat message, as before.
       if (text.length > 4000) {
         return res.status(400).json({ error: "Message is too long." });
       }
@@ -140,6 +167,23 @@ function registerDepartmentRoutes(app, deps) {
       }
 
       // Fair routing: fewest open conversations first, round-robin on ties.
+      // Ticket AI layer (revised workflow): fair routing runs EXACTLY as
+      // before — the operator is assigned at creation and is a chat member
+      // from the first message (present, watching, free to take over). The
+      // AI layer only decides WHO ANSWERS first, via tickets.ai_active —
+      // it never touches the assignment.
+      const aiWanted =
+        typeof ticketAiService?.shouldHandleNewTickets === "function"
+          ? await awaitMaybe(ticketAiService.shouldHandleNewTickets())
+          : false;
+      // An EMPTY ticket is never acceptable when no assistant will greet:
+      // without this guard, every install without a configured AI provider
+      // produced empty open tickets — no prompt for the customer, no push
+      // for the operator, and repeated clicks farmed empty tickets across
+      // every operator's fair-routing workload (field review R1).
+      if (!text && !aiWanted) {
+        return res.status(400).json({ error: "Message is required.", code: "message_required" });
+      }
       const operator = await awaitMaybe(
         pickOperatorForDepartment(department.id)
       );
@@ -188,7 +232,11 @@ function registerDepartmentRoutes(app, deps) {
       // Ticket registry (migration 045): every support chat carries exactly
       // one ticket row that owns the lifecycle. New thread → new open ticket;
       // reused thread whose ticket was closed → reopened by this request.
+      // Ticket AI: a NEW ticket or a REOPENED one starts a fresh AI session
+      // (welcome message + answers from the knowledge base); a continuing
+      // open ticket keeps its current session state untouched.
       let ticket = await awaitMaybe(getTicketByChatId(chatId));
+      let aiStartSession = false;
       if (!ticket) {
         await awaitMaybe(
           createTicketRow({
@@ -198,27 +246,30 @@ function registerDepartmentRoutes(app, deps) {
             operatorId: operator.id,
           })
         );
+        aiStartSession = true;
       } else if (ticket.status === "closed") {
         await awaitMaybe(setTicketStatusByChatId(chatId, "open"));
+        aiStartSession = true;
       }
       ticket = await awaitMaybe(getTicketByChatId(chatId));
 
-      const messageId = await awaitMaybe(
-        createMessage(chatId, customer.id, text)
-      );
+      let messageId = null;
+      if (text) {
+        messageId = await awaitMaybe(createMessage(chatId, customer.id, text));
 
-      // Realtime fan-out: message event for chat members + list change ping.
-      await awaitMaybe(
-        emitChatEvent(chatId, {
-          type: "chat_message",
-          chatId,
-          messageId,
-          username: customer.username,
-          userId: customer.id,
-          body: text,
-          chatChannel: "support",
-        })
-      );
+        // Realtime fan-out: message event for chat members + list change ping.
+        await awaitMaybe(
+          emitChatEvent(chatId, {
+            type: "chat_message",
+            chatId,
+            messageId,
+            username: customer.username,
+            userId: customer.id,
+            body: text,
+            chatChannel: "support",
+          })
+        );
+      }
       await awaitMaybe(
         emitSseEvent(operator.username, {
           type: "chat_list_changed",
@@ -231,7 +282,37 @@ function registerDepartmentRoutes(app, deps) {
           chatId,
         })
       );
-      if (typeof sendPushNotificationToUsers === "function") {
+
+      // Ticket AI layer: on a new (or reopened) ticket the assistant greets
+      // with the token-free welcome message and answers the first question
+      // (when the customer sent one) from the knowledge base; the assigned
+      // operator watches in-thread and takes over by simply replying (or
+      // when the assistant hands off). With no first message the session
+      // still starts so the welcome message is waiting when the customer
+      // opens the chat. Fire-and-forget — the ticket already exists.
+      if (
+        aiWanted &&
+        typeof ticketAiService?.onCustomerMessage === "function" &&
+        text
+      ) {
+        void ticketAiService
+          .onCustomerMessage({
+            chatId,
+            user: customer,
+            text,
+            startSession: aiStartSession,
+            messageId,
+          })
+          .catch(() => {});
+      } else if (
+        aiWanted &&
+        !text &&
+        aiStartSession &&
+        typeof ticketAiService?.startAiSession === "function"
+      ) {
+        void ticketAiService.startAiSession({ chatId }).catch(() => {});
+      }
+      if (text && typeof sendPushNotificationToUsers === "function") {
         void (async () => {
           try {
             await awaitMaybe(
@@ -245,11 +326,31 @@ function registerDepartmentRoutes(app, deps) {
             // push is best-effort
           }
         })();
+      } else if (!text && typeof sendPushNotificationToUsers === "function") {
+        // AI-first ticket without a first message: the operator still gets
+        // a push — an empty open ticket used to arrive silently (field
+        // review) and an offline operator learned nothing until the
+        // customer wrote.
+        void (async () => {
+          try {
+            await awaitMaybe(
+              sendPushNotificationToUsers([operator.username], {
+                title: customer.nickname || customer.username,
+                body: "New support request",
+                data: { chatId },
+              })
+            );
+          } catch {
+            // push is best-effort
+          }
+        })();
       }
 
       return res.status(201).json({
         chatId,
         channel: "support",
+        aiHandled: aiWanted,
+        startSession: Boolean(aiWanted && aiStartSession),
         ticket: ticket
           ? { id: ticket.id, status: ticket.status }
           : { id: null, status: "open" },
@@ -334,6 +435,24 @@ function registerDepartmentRoutes(app, deps) {
         });
       }
       await awaitMaybe(setTicketStatusByChatId(chatId, target));
+      // Ticket AI session follows the lifecycle: reopening starts a FRESH
+      // AI session (token-free welcome again, quota reset — the whole flow
+      // repeats), closing ends any active session. BUT only when the
+      // CUSTOMER reopens: an operator reopening a closed thread to continue
+      // the conversation must not re-post the welcome and put the assistant
+      // back in front of a customer the human was already handling (field
+      // review).
+      const reopenedByCustomer =
+        ticket && String(ticket.customerId) === String(user.id);
+      if (
+        target === "open" &&
+        reopenedByCustomer &&
+        typeof ticketAiService?.startAiSession === "function"
+      ) {
+        void ticketAiService.startAiSession({ chatId }).catch(() => {});
+      } else if (target === "closed" && typeof ticketAiService?.stopAiSession === "function") {
+        void ticketAiService.stopAiSession(chatId).catch(() => {});
+      }
     }
 
     // Realtime fan-out so the peer's header badge flips immediately.
@@ -446,20 +565,20 @@ function registerDepartmentRoutes(app, deps) {
       if (!actor) {
         return res.status(404).json({ error: "User not found." });
       }
-      if (!isStaffRole(actor.role)) {
-        // Permission registry (1.7.0): 'ticket.refer' replaces the bare
-        // staff-role check — operators carry it by default, the owner
-        // always does, and admins can grant it to the user role.
-        if (
-          !(await requirePermission(
-            res,
-            actor.role,
-            "ticket.refer",
-            "You do not have permission to refer tickets.",
-          ))
-        ) {
-          return;
-        }
+      // Permission registry (1.7.0): 'ticket.refer' replaces the bare
+      // staff-role check. ALWAYS evaluate it (review F5) — a staff role is
+      // not a bypass: operators carry 'ticket.refer' by default but the
+      // permission matrix can turn it off per role, and the owner
+      // short-circuits to true inside the permission service.
+      if (
+        !(await requirePermission(
+          res,
+          actor.role,
+          "ticket.refer",
+          "You do not have permission to refer tickets.",
+        ))
+      ) {
+        return;
       }
 
       const rawChat = findChatById(req.params.chatId);
@@ -531,20 +650,20 @@ function registerDepartmentRoutes(app, deps) {
       if (!actor) {
         return res.status(404).json({ error: "User not found." });
       }
-      if (!isStaffRole(actor.role)) {
-        // Permission registry (1.7.0): 'ticket.refer' replaces the bare
-        // staff-role check — operators carry it by default, the owner
-        // always does, and admins can grant it to the user role.
-        if (
-          !(await requirePermission(
-            res,
-            actor.role,
-            "ticket.refer",
-            "You do not have permission to refer tickets.",
-          ))
-        ) {
-          return;
-        }
+      // Permission registry (1.7.0): 'ticket.refer' replaces the bare
+      // staff-role check. ALWAYS evaluate it (review F5) — a staff role is
+      // not a bypass: operators carry 'ticket.refer' by default but the
+      // permission matrix can turn it off per role, and the owner
+      // short-circuits to true inside the permission service.
+      if (
+        !(await requirePermission(
+          res,
+          actor.role,
+          "ticket.refer",
+          "You do not have permission to refer tickets.",
+        ))
+      ) {
+        return;
       }
 
       const rawChat = findChatById(req.params.chatId);
@@ -648,6 +767,12 @@ function registerDepartmentRoutes(app, deps) {
       await awaitMaybe(addChatMember(req.params.chatId, target.id, "member"));
       await awaitMaybe(setChatMemberRole(req.params.chatId, target.id, "owner"));
       await awaitMaybe(setTicketOperatorByChatId(req.params.chatId, target.id));
+      // Ticket AI layer: a referral ends the AI session for good — the
+      // assistant is not a member of the referral group, so the customer
+      // talks to the staff directly from here on. Fire-and-forget.
+      if (typeof ticketAiService?.stopAiSession === "function") {
+        void ticketAiService.stopAiSession(req.params.chatId).catch(() => {});
+      }
 
       // In-thread system message so both sides see the handoff in context.
       const referralName = target.nickname || target.username;

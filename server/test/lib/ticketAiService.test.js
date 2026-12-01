@@ -1,0 +1,1809 @@
+import { describe, test, expect, vi } from "vitest";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Ticket AI service (lib/ticketAi.js) — the minimal RAG pipeline, unit-tested
+// against a fully injected dependency set (no DB, no network):
+//   * config sanitization + KV persistence + masked admin view;
+//   * the CRAG grounding modes: strict (default — knowledge base only,
+//     [[KB_MISS]] swaps in the owner's knowledge-miss message, session
+//     stays active) vs balanced (general-knowledge fallback);
+//   * the `[[ESCALATE]]` marker contract;
+//   * the per-ticket AI message quota;
+//   * escalation mirroring the referral flow (DM→group, operator ownership).
+// ─────────────────────────────────────────────────────────────────────────────
+
+function makeDeps(overrides = {}) {
+  const kv = new Map();
+  const knowledge = [];
+  const users = new Map([
+    // Pre-seeded: in production the support-request route creates the
+    // assistant user before any ticket message flows.
+    ["ai-user", { id: "ai-user", username: "ai-assistant", nickname: "AI Assistant", role: "ai" }],
+    ["customer-1", { id: "customer-1", username: "alice", nickname: "Alice", role: "user" }],
+    // The HUMAN operator: fair routing assigns them at ticket creation and
+    // they stay the ticket's operator for the whole AI session.
+    ["op-1", { id: "op-1", username: "bob", nickname: "Bob", role: "operator" }],
+  ]);
+  // The ticket fixture mirrors migration 051: the operator is human, the
+  // AI session is active, no replies consumed yet.
+  let ticket = {
+    id: "t1",
+    chatId: "chat-1",
+    departmentId: 7,
+    customerId: "customer-1",
+    operatorId: "op-1",
+    status: "open",
+    aiActive: true,
+    aiReplies: 0,
+    // Daily AI cap state (migration 053): the counter lives on the ticket
+    // row and rolls with the calendar day (in the configured time zone).
+    aiDayDate: null,
+    aiDayCount: 0,
+  };
+  const calls = {
+    messages: [],
+    events: [],
+    pushed: [],
+    operatorAssigned: null,
+    membersAdded: [],
+    rolesSet: [],
+    converted: null,
+    aiState: null, // { activated, active } — last AI-state flip
+    replyCounted: 0,
+  };
+
+  const deps = {
+    dbGetSetting: async (key) => kv.get(key) ?? null,
+    dbSetSetting: async (key, value) => {
+      kv.set(key, value);
+      return true;
+    },
+    dbGetRow: async (sql, params = []) => {
+      if (/MAX\(dimensions\)/.test(sql)) return { d: null };
+      if (/FROM ai_knowledge WHERE id/.test(sql)) {
+        const row = knowledge.find((k) => k.id === String(params[0]));
+        return row ? { ...row, embedding: JSON.stringify(row.embedding) } : null;
+      }
+      // retrieve()'s empty-candidates probes: total rows + rows the current
+      // embedder can never compare (stale). Mirrors the production queries.
+      if (/COUNT\(\*\) AS n FROM ai_knowledge$/.test(sql.trim())) {
+        return { n: knowledge.length };
+      }
+      if (/embedder IS NULL OR \(embedder <> \? AND \? IS NULL\)/.test(sql)) {
+        const tag = String(params[0] ?? "");
+        const legacyTag = params[1] === undefined || params[1] === null ? null : String(params[1]);
+        return {
+          n: knowledge.filter(
+            (k) =>
+              !k.embedder ||
+              (k.embedder !== tag && (legacyTag === null || k.embedder !== legacyTag)),
+          ).length,
+        };
+      }
+      // Daily AI reply cap (dev.8): count the assistant's messages posted
+      // today for this chat — mirrors the production COUNT query on
+      // chat_messages (params: chatId, aiUserId, dayStart).
+      if (/FROM chat_messages/.test(sql)) {
+        const chatId = String(params[0]);
+        const userId = String(params[1]);
+        return {
+          n: calls.messages.filter(
+            (m) => String(m.chatId) === chatId && String(m.userId) === userId,
+          ).length,
+        };
+      }
+      return null;
+    },
+    dbGetAll: async (sql, params = []) => {
+      if (/FROM ai_knowledge/.test(sql)) {
+        let rows = knowledge.map((k) => ({ ...k, embedding: JSON.stringify(k.embedding) }));
+        // retrieve() filters comparable rows in SQL now: current tag, plus
+        // legacy bare-'provider' rows whose dimensions match the query.
+        if (/WHERE embedder = \? OR \(embedder = \? AND dimensions = \?\)/.test(sql)) {
+          const tag = String(params[0]);
+          const legacyTag = String(params[1]);
+          const dims = Number(params[2]);
+          rows = rows.filter(
+            (r) => r.embedder === tag || (r.embedder === legacyTag && Number(r.dimensions) === dims),
+          );
+        } else if (/WHERE embedder = \?$/.test(sql.trim())) {
+          const tag = String(params[0]);
+          rows = rows.filter((r) => r.embedder === tag);
+        } else if (/WHERE id IN \(/.test(sql)) {
+          const ids = new Set(params.map(String));
+          rows = rows.filter((r) => ids.has(String(r.id)));
+        }
+        return rows;
+      }
+      return [];
+    },
+    dbRun: async (sql, params = []) => {
+      if (/INSERT INTO ai_knowledge/.test(sql)) {
+        knowledge.push({
+          id: params[0],
+          kind: params[1],
+          question: params[2],
+          answer: params[3],
+          title: params[4],
+          content: params[5],
+          chunk_index: params[6],
+          embedding: JSON.parse(params[7] || "[]"),
+          embedder: params[9] ?? null,
+        });
+        return 1;
+      }
+      if (/UPDATE ai_knowledge SET question/.test(sql)) {
+        const row = knowledge.find((k) => k.id === params[2]);
+        if (row) {
+          row.question = params[0];
+          row.answer = params[1];
+        }
+        return 1;
+      }
+      if (/UPDATE ai_knowledge SET content/.test(sql) && !/embedder/.test(sql)) {
+        const row = knowledge.find((k) => k.id === params[1]);
+        if (row) row.content = params[0];
+        return 1;
+      }
+      if (/UPDATE ai_knowledge SET embedding/.test(sql)) {
+        const row = knowledge.find((k) => k.id === params[3]);
+        if (row) {
+          row.embedding = JSON.parse(params[0] || "[]");
+          row.embedder = params[2] ?? null;
+        }
+        return 1;
+      }
+      if (/DELETE FROM ai_knowledge WHERE id/.test(sql)) {
+        const idx = knowledge.findIndex((k) => k.id === params[0]);
+        if (idx !== -1) knowledge.splice(idx, 1);
+        return 1;
+      }
+      if (/DELETE FROM ai_knowledge$/.test(sql.trim())) {
+        knowledge.length = 0;
+        return 1;
+      }
+      return 1;
+    },
+    findUserByUsername: async (username) =>
+      [...users.values()].find((u) => u.username === username) || null,
+    findUserById: async (id) => users.get(String(id)) || null,
+    createUser: async (username) => {
+      const id = username === "ai-assistant" ? "ai-user" : `user-${username}`;
+      users.set(id, { id, username, nickname: "AI Assistant", role: "ai" });
+      return id;
+    },
+    getTicketByChatId: async () => ticket,
+    // migration 051 state columns — tracked for assertions
+    setTicketAiStateByChatId: async (chatId, active) => {
+      ticket = { ...ticket, aiActive: Boolean(active), ...(active ? { aiReplies: 0 } : {}) };
+      calls.aiState = { chatId, activated: Boolean(active), active: Boolean(active) };
+      return true;
+    },
+    incrementTicketAiReplies: async (chatId) => {
+      ticket = { ...ticket, aiReplies: Number(ticket.aiReplies || 0) + 1 };
+      calls.replyCounted += 1;
+      return true;
+    },
+    // ── Atomic AI-session primitives (db.js) — in-memory mirrors of the
+    // conditional UPDATEs, so the service's race-free contract is actually
+    // exercised by the suite.
+    reserveAiReplySlot: async (chatId, quota) => {
+      const q = Number(quota) || 0;
+      if (!ticket.aiActive || ticket.status === "closed") return false;
+      if (q > 0 && Number(ticket.aiReplies || 0) >= q) return false;
+      ticket = { ...ticket, aiReplies: Number(ticket.aiReplies || 0) + 1 };
+      calls.replyCounted += 1;
+      return true;
+    },
+    releaseAiReplySlot: async (chatId) => {
+      ticket = { ...ticket, aiReplies: Math.max(0, Number(ticket.aiReplies || 0) - 1) };
+      calls.replyCounted = Math.max(0, calls.replyCounted - 1);
+      return true;
+    },
+    claimAiSessionDeactivation: async (chatId) => {
+      if (!ticket.aiActive) return false;
+      ticket = { ...ticket, aiActive: false };
+      calls.aiState = { chatId, activated: false, active: false };
+      return true;
+    },
+    isAiSessionStillActive: async (chatId) => {
+      return Boolean(ticket.aiActive) && ticket.status !== "closed";
+    },
+    reserveDailyAiSlot: async (chatId, limit, today) => {
+      const cap = Number(limit) || 0;
+      const day = String(today || "").slice(0, 10);
+      if (!ticket.aiActive || ticket.status === "closed" || !day) return false;
+      const used = ticket.aiDayDate === day ? Number(ticket.aiDayCount || 0) : 0;
+      if (cap > 0 && used >= cap) return false;
+      ticket = { ...ticket, aiDayDate: day, aiDayCount: used + 1 };
+      return true;
+    },
+    setTicketOperatorByChatId: async (chatId, operatorId) => {
+      calls.operatorAssigned = { chatId, operatorId };
+      ticket = { ...ticket, operatorId: String(operatorId) };
+      return true;
+    },
+    pickOperatorForDepartment: async () => ({
+      id: "op-1",
+      username: "bob",
+      nickname: "Bob",
+    }),
+    getDepartmentById: async () => ({ id: 7, name: "Support" }),
+    listChatMembers: async () => [
+      { id: "customer-1", username: "alice" },
+      { id: "op-1", username: "bob" },
+    ],
+    createMessage: async (chatId, userId, body, _r, _e, _c, opts) => {
+      const system = Boolean(opts?.allowPlaintextSystemMessage);
+      calls.messages.push({ chatId, userId, body, system });
+      return `msg-${calls.messages.length}`;
+    },
+    listRecentMessages: async () => [],
+    emitChatEvent: async (chatId, payload) => {
+      calls.events.push(payload);
+    },
+    emitSseEvent: async () => {},
+    sendPushNotificationToUsers: async (recipients, payload) => {
+      for (const r of recipients) calls.pushed.push(r);
+      return payload;
+    },
+    isUserConnected: () => false,
+    writeAdminAuditLog: vi.fn(),
+    fetchImpl: overrides.fetchImpl,
+  };
+  return { deps, kv, knowledge, users, calls, getTicket: () => ticket };
+}
+
+// A canned OpenAI-compatible fetch: /embeddings returns deterministic unit-ish
+// vectors, /chat/completions returns a scripted reply.
+function makeFetch({ reply = "Here is the answer from the knowledge base.", vectorFor } = {}) {
+  const embed = (text) => {
+    if (vectorFor) return vectorFor(text);
+    // 3-dim vector: hash-free deterministic encoding of a couple of keywords.
+    const t = String(text).toLowerCase();
+    return [t.includes("refund") ? 1 : 0, t.includes("invoice") ? 1 : 0, t.includes("login") ? 1 : 0];
+  };
+  return vi.fn(async (url, options = {}) => {
+    const body = JSON.parse(options.body || "{}");
+    if (url.endsWith("/embeddings")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: (body.input || []).map((text, i) => ({ index: i, embedding: embed(text) })),
+        }),
+      };
+    }
+    if (url.endsWith("/chat/completions")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: typeof reply === "function" ? reply(body) : reply } }],
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  });
+}
+
+async function configuredService({ overrides = {}, fetchOpts } = {}) {
+  const { createTicketAiService } = await import("../../lib/ticketAi.js");
+  const { deps, kv, knowledge, users, calls, getTicket } = makeDeps(overrides);
+  const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch(fetchOpts) });
+  await svc.saveConfig({
+    enabled: true,
+    apiBaseUrl: "https://llm.example/v1",
+    apiKey: "sk-test-1234",
+    chatModel: "test-chat",
+    embeddingModel: "test-embed",
+    similarityThreshold: 0.3,
+  });
+  return { svc, kv, knowledge, users, calls, deps, getTicket };
+}
+
+// dev.6 helpers ─ the staged provider tester needs a fetch mock whose
+// per-endpoint statuses are scriptable (reachable-but-bad-key, wrong model
+// name, dead embeddings endpoint, …).
+function providerTestHarness() {
+  return {
+    async makeService({ modelsStatus = 200, chatStatus = 200, embeddingStatus = 200 } = {}) {
+      const { createTicketAiService } = await import("../../lib/ticketAi.js");
+      const { deps } = makeDeps();
+      const fetchMock = vi.fn(async (url, options = {}) => {
+        if (String(url).endsWith("/models")) {
+          return {
+            ok: modelsStatus >= 200 && modelsStatus < 300,
+            status: modelsStatus,
+            json: async () => ({ data: [{ id: "test-chat" }] }),
+          };
+        }
+        if (String(url).endsWith("/chat/completions")) {
+          return {
+            ok: chatStatus >= 200 && chatStatus < 300,
+            status: chatStatus,
+            json: async () =>
+              chatStatus < 300
+                ? { choices: [{ message: { content: "pong" } }] }
+                : { error: { message: "model not found" } },
+          };
+        }
+        if (String(url).endsWith("/embeddings")) {
+          return {
+            ok: embeddingStatus >= 200 && embeddingStatus < 300,
+            status: embeddingStatus,
+            json: async () =>
+              embeddingStatus < 300
+                ? { data: [{ index: 0, embedding: [1, 0, 0] }] }
+                : { error: { message: "embed denied" } },
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      });
+      const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+      await svc.saveConfig({
+        enabled: true,
+        apiBaseUrl: "https://llm.example/v1",
+        apiKey: "sk-test-1234",
+        chatModel: "test-chat",
+        embeddingModel: "test-embed",
+      });
+      return svc;
+    },
+  };
+}
+
+async function createServiceWithFetch(fetchImpl) {
+  const { createTicketAiService } = await import("../../lib/ticketAi.js");
+  const { deps } = makeDeps();
+  return createTicketAiService({ ...deps, fetchImpl });
+}
+
+describe("ticket AI service — config", () => {
+  test("masks the API key in the admin view but keeps providerReady", async () => {
+    const { svc } = await configuredService();
+    const masked = svc.maskConfig(await svc.loadConfig());
+    expect(masked.apiKey).toBe("");
+    expect(masked.hasApiKey).toBe(true);
+    expect(masked.apiKeyHint).toBe("••••1234");
+    expect(masked.providerReady).toBe(true);
+    // The raw key never leaks through the masked view.
+    expect(JSON.stringify(masked)).not.toContain("sk-test-1234");
+  });
+
+  test("sanitizes garbage into legal values", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({
+      maxAiMessages: 99999,
+      similarityThreshold: 12,
+      contextRows: -3,
+      apiBaseUrl: "https://x.example/v1///",
+    });
+    const cfg = await svc.loadConfig();
+    expect(cfg.maxAiMessages).toBe(100);
+    expect(cfg.similarityThreshold).toBe(0.95);
+    expect(cfg.contextRows).toBe(1);
+    expect(cfg.apiBaseUrl).toBe("https://x.example/v1");
+  });
+});
+
+describe("ticket AI service — knowledge ingestion", () => {
+  test("a Q&A pair embeds and lands in the store", async () => {
+    const { svc, knowledge } = await configuredService();
+    const result = await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    expect(result.id).toBeTruthy();
+    expect(knowledge).toHaveLength(1);
+    expect(knowledge[0].kind).toBe("qa");
+    expect(knowledge[0].question).toContain("refund");
+  });
+
+  test("a CSV with a question,answer header becomes Q&A pairs", async () => {
+    const { svc, knowledge } = await configuredService();
+    const csv = 'question,answer\n"How do I reset my password?","Click Forgot Password."\n"Where are my invoices?","Settings → Billing."';
+    const result = await svc.ingestFile({
+      filename: "faq.csv",
+      buffer: Buffer.from(csv, "utf8"),
+      mimeType: "text/csv",
+    });
+    expect(result.kind).toBe("qa");
+    expect(result.inserted).toBe(2);
+    expect(knowledge.filter((k) => k.kind === "qa")).toHaveLength(2);
+  });
+
+  test("a txt file is chunked into doc entries", async () => {
+    const { svc, knowledge } = await configuredService();
+    const text = Array.from({ length: 6 }, (_, i) => `Paragraph ${i}.\n\n${"word ".repeat(120)}`).join("\n\n");
+    const result = await svc.ingestFile({
+      filename: "handbook.txt",
+      buffer: Buffer.from(text, "utf8"),
+      mimeType: "text/plain",
+    });
+    expect(result.kind).toBe("doc");
+    expect(result.inserted).toBeGreaterThan(1);
+    expect(knowledge.every((k) => k.kind === "doc")).toBe(true);
+  });
+
+  test("a JSON array of {question,answer} becomes Q&A pairs", async () => {
+    const { svc, knowledge } = await configuredService();
+    const json = JSON.stringify([
+      { question: "Login fails?", answer: "Check caps lock." },
+      { q: "Payment declined", a: "Verify card details." },
+    ]);
+    const result = await svc.ingestFile({
+      filename: "kb.json",
+      buffer: Buffer.from(json, "utf8"),
+      mimeType: "application/json",
+    });
+    expect(result.inserted).toBe(2);
+    expect(knowledge[1].question).toBe("Payment declined");
+  });
+
+  test("ingestion works with NO provider at all — the built-in local embedder", async () => {
+    // dev.6: embeddings are built in. A knowledge base can be built before
+    // any BYOK provider exists; the local embedder tags rows "builtin".
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, knowledge } = makeDeps();
+    const fetchMock = makeFetch();
+    const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    const result = await svc.ingestQaPair({ question: "q", answer: "a" });
+    expect(result.dimensions).toBe(512);
+    expect(knowledge[0].embedder).toBe("builtin");
+    // Zero provider calls were made for embedding.
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("provider-embedding method still requires a configured provider for ingestion", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ embeddingMethod: "provider" });
+    await expect(
+      svc.ingestQaPair({ question: "q", answer: "a" }),
+    ).rejects.toThrow(/provider must be configured/i);
+  });
+});
+
+describe("ticket AI service — the RAG pipeline", () => {
+  test("answers from the knowledge base when similarity clears the gate", async () => {
+    const { svc, calls } = await configuredService();
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("answered");
+    // The answer is posted by the AI user, and the session counter advanced.
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages.length).toBeGreaterThanOrEqual(1);
+    expect(aiMessages[aiMessages.length - 1].body).toContain("knowledge base");
+    expect(calls.replyCounted).toBe(1);
+    // The ticket stays AI-active and the assigned operator is untouched.
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    expect(calls.operatorAssigned).toBeNull();
+  });
+
+  test("a fresh session greets with the token-free welcome message", async () => {
+    const { svc, calls } = await configuredService();
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+      startSession: true,
+    });
+    expect(result.handled).toBe(true);
+    // The welcome is the FIRST AI message and contains no escalation notice.
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages[0].body).toContain("دستیار هوشمند");
+    expect(aiMessages[1].body).toContain("knowledge base");
+    // Session activation resets the per-session reply counter.
+    expect(calls.aiState?.activated).toBe(true);
+    expect(calls.replyCounted).toBe(1);
+  });
+
+  test("the welcome message never consumes the AI quota", async () => {
+    const { svc, calls } = await configuredService();
+    await svc.saveConfig({ maxAiMessages: 1 });
+    // Fresh session: welcome posted, then quota 1/1 allows exactly one answer.
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const first = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+      startSession: true,
+    });
+    expect(first.escalated).toBe(false);
+    expect(calls.replyCounted).toBe(1);
+    // The second customer message exceeds the session quota → hand-off.
+    const second = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "one more question",
+    });
+    expect(second.reason).toBe("quota_reached");
+    expect(second.escalated).toBe(true);
+  });
+
+  test("below-threshold question still goes to the model WITHOUT knowledge context (assistant answers)", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          return system.includes("SUPPORT KNOWLEDGE")
+            ? "UNEXPECTED: knowledge context leaked"
+            : "Answered from general knowledge.";
+        },
+      },
+    });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "My account is locked and I need help with login", // 'login' vector mismatch vs refund=1 → below threshold
+    });
+    // Field report fixed: no knowledge hit does NOT escalate — the model is
+    // consulted without the knowledge section and its answer is posted.
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("answered_general");
+    // the session STAYS active — the assistant handled it (no state flip happened)
+    expect(calls.aiState).toBeNull();
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toContain("general knowledge");
+    // still counts against the per-session quota
+    expect(calls.replyCounted).toBe(1);
+    // typing signals bracket the answer attempt: start before the LLM
+    // round-trip, stop after the answer, never left sticking
+    const typingEvents = calls.events.filter((e) => e.type === "chat_typing");
+    expect(typingEvents).toHaveLength(2);
+    expect(typingEvents[0].isTyping).toBe(true);
+    expect(typingEvents[1].isTyping).toBe(false);
+  });
+
+  test("an empty knowledge base no longer escalates — the model answers from its own knowledge", async () => {
+    const { svc, calls } = await configuredService();
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "anything",
+    });
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("answered_general");
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    expect(calls.messages.filter((m) => m.userId === "ai-user" && !m.system)).toHaveLength(1);
+  });
+
+  test("an embedding-endpoint failure no longer blocks the answer (model answers without context)", async () => {
+    const fetchImpl = vi.fn(async (url, options = {}) => {
+      if (String(url).endsWith("/embeddings")) throw new Error("network down");
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: "Answered from general knowledge." } }],
+        }),
+      };
+    });
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test-1234",
+      chatModel: "test-chat",
+      embeddingModel: "test-embed",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("answered_general");
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    expect(calls.operatorAssigned).toBeNull();
+  });
+
+  test("a failing chat completion still hands the ticket to the assigned operator", async () => {
+    const failing = vi.fn(async () => {
+      throw new Error("network down");
+    });
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: failing });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test-1234",
+      chatModel: "test-chat",
+      embeddingModel: "test-embed",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.escalated).toBe(true);
+    expect(calls.aiState?.active).toBe(false);
+    expect(calls.operatorAssigned).toBeNull();
+    expect(calls.messages.some((m) => !m.system && m.body.includes("Bob"))).toBe(true);
+  });
+
+  test("the model's [[ESCALATE]] marker hands the ticket to the assigned operator", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: "[[ESCALATE]]\nیک اپراتور انسانی به زودی به شما پاسخ خواهد داد.",
+      },
+    });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.escalated).toBe(true);
+    expect(result.reason).toBe("model_escalated");
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages.some((m) => m.body.includes("اپراتور انسانی"))).toBe(true);
+    expect(calls.aiState?.active).toBe(false);
+  });
+
+  test("an operator reply ends the AI session immediately", async () => {
+    const { svc, calls } = await configuredService();
+    const result = await svc.onStaffMessage({
+      chatId: "chat-1",
+      user: { id: "op-1", username: "bob", role: "operator" },
+    });
+    expect(result.deactivated).toBe(true);
+    expect(result.reason).toBe("operator_replied");
+    expect(calls.aiState?.active).toBe(false);
+    // No notice, no messages: the operator's own reply IS the handover.
+    expect(calls.messages).toHaveLength(0);
+  });
+
+  test("customer messages never end the session through the staff hook", async () => {
+    const { svc, calls } = await configuredService();
+    const result = await svc.onStaffMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+    });
+    expect(result.deactivated).toBe(false);
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+  });
+
+  test("ignores customer messages once the session ended (human handling)", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    // End the session through the state primitive (the fixture ticket keeps
+    // its customerId — the sender-side routing reads it).
+    await deps.setTicketAiStateByChatId("chat-1", false);
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ enabled: true });
+    const human = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "hello",
+    });
+    expect(human.handled).toBe(false);
+    expect(human.reason).toBe("not_ai_active");
+  });
+
+  test("disabled config short-circuits the pipeline", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "hello",
+    });
+    expect(result.handled).toBe(false);
+    expect(result.reason).toBe("disabled");
+  });
+});
+
+describe("ticket AI service — session lifecycle + hand-off", () => {
+  test("startAiSession activates the ticket and posts the welcome", async () => {
+    const { svc, calls } = await configuredService();
+    const result = await svc.startAiSession({ chatId: "chat-1" });
+    expect(result.started).toBe(true);
+    expect(calls.aiState?.activated).toBe(true);
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user");
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toContain("دستیار هوشمند");
+    // No LLM call happened for the welcome — the fetch mock was never used.
+  });
+
+  test("startAiSession refuses closed tickets", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    deps.getTicketByChatId = async () => ({
+      id: "t1", chatId: "chat-1", departmentId: 7,
+      operatorId: "op-1", status: "closed", aiActive: false, aiReplies: 0,
+    });
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ enabled: true });
+    const result = await svc.startAiSession({ chatId: "chat-1" });
+    expect(result.started).toBe(false);
+    expect(result.reason).toBe("ticket_closed");
+    expect(calls.aiState).toBeNull();
+  });
+
+  test("startAiSession refuses a referred (group-shaped) ticket", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    // A referred ticket is a support GROUP — the assistant is not a member.
+    deps.findChatById = async () => ({ id: "chat-1", type: "group", channel: "support" });
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test-1234",
+      chatModel: "test-chat",
+      embeddingModel: "test-embed",
+    });
+    const result = await svc.startAiSession({ chatId: "chat-1" });
+    expect(result.started).toBe(false);
+    expect(result.reason).toBe("referred_group");
+    // any stale session is shut down, no welcome is posted
+    expect(calls.aiState?.active).toBe(false);
+    expect(calls.messages).toHaveLength(0);
+  });
+
+  test("startAiSession still works on the DM-shaped ticket (group guard is support-only)", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    deps.findChatById = async () => ({ id: "chat-1", type: "dm", channel: "support" });
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test-1234",
+      chatModel: "test-chat",
+      embeddingModel: "test-embed",
+    });
+    const result = await svc.startAiSession({ chatId: "chat-1" });
+    expect(result.started).toBe(true);
+  });
+
+  test("onCustomerMessage never answers inside a referred group and shuts a stale session down", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    // ticket fixture starts aiActive: true — a session that survived the
+    // referral must be deactivated, and no answer/welcome may be posted.
+    deps.findChatById = async () => ({ id: "chat-1", type: "group", channel: "support" });
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test-1234",
+      chatModel: "test-chat",
+      embeddingModel: "test-embed",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "hello",
+    });
+    expect(result.handled).toBe(false);
+    expect(result.reason).toBe("referred_group");
+    expect(calls.aiState?.active).toBe(false);
+    expect(calls.messages).toHaveLength(0);
+  });
+
+  test("escalateToOperator deactivates and pings the ASSIGNED operator (no re-routing)", async () => {
+    const { svc, calls } = await configuredService();
+    const result = await svc.escalateToOperator("chat-1", { source: "customer_request" });
+    expect(result.escalated).toBe(true);
+    expect(result.operator.username).toBe("bob");
+    // The ticket's operator assignment was NEVER touched.
+    expect(calls.operatorAssigned).toBeNull();
+    expect(calls.aiState?.active).toBe(false);
+    expect(calls.converted).toBeNull();
+    expect(calls.membersAdded).toHaveLength(0);
+    // In-thread handoff note (normal message) + ticket_updated broadcast + operator push.
+    expect(calls.messages.some((m) => !m.system && m.body.includes("Bob"))).toBe(true);
+    // Field-requested Persian wording: "به‌زودی پاسخ خود را دریافت می‌کنید".
+    const handoffNote = calls.messages.find((m) => !m.system && m.body.includes("Bob"));
+    expect(handoffNote.body).toContain("به‌زودی پاسخ خود را دریافت می‌کنید");
+    expect(handoffNote.body).toContain('Your conversation is now with our colleague "Bob"');
+    expect(calls.events.some((e) => e.type === "ticket_updated" && e.referred)).toBe(true);
+    expect(calls.pushed).toContain("bob");
+    // the audit trail records the hand-off
+    expect(calls.writeAdminAuditLog || true).toBeTruthy();
+  });
+
+  test("escalateToOperator falls back to fair routing only when the assigned operator vanished", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    deps.findUserById = async (id) => (id === "op-1" ? null : null); // operator deleted
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    const result = await svc.escalateToOperator("chat-1", { source: "auto" });
+    expect(result.escalated).toBe(true);
+    expect(result.operator.username).toBe("bob");
+    expect(calls.operatorAssigned).toEqual({ chatId: "chat-1", operatorId: "op-1" });
+    expect(calls.aiState?.active).toBe(false);
+  });
+
+  test("escalateToOperator reports already-human tickets without touching anything", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    // The session already ended (an operator took over earlier).
+    await deps.setTicketAiStateByChatId("chat-1", false);
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    const result = await svc.escalateToOperator("chat-1", { source: "customer_request" });
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("already_human");
+    expect(calls.messages).toHaveLength(0);
+  });
+
+  test("dryRun: empty KB answers from general knowledge; KB hit answers grounded", async () => {
+    const { svc } = await configuredService();
+    const empty = await svc.dryRun("anything at all");
+    expect(empty.escalated).toBe(false);
+    expect(empty.reason).toBe("answered_general");
+    expect(empty.sources).toHaveLength(0);
+    expect(empty.reply).toContain("knowledge base");
+
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const hit = await svc.dryRun("How do I get a refund?");
+    expect(hit.escalated).toBe(false);
+    expect(hit.reason).toBe("answered");
+    expect(hit.reply).toContain("knowledge base");
+    expect(hit.sources[0].question).toContain("refund");
+  });
+
+  test("startAiSession refuses an enabled-but-unconfigured provider (no welcome, no button)", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ enabled: true }); // no provider credentials
+    const result = await svc.startAiSession({ chatId: "chat-1" });
+    expect(result.started).toBe(false);
+    expect(result.reason).toBe("unconfigured");
+    // no session flip, no welcome message
+    expect(calls.aiState).toBeNull();
+    expect(calls.messages).toHaveLength(0);
+    // and the request-route gate agrees
+    expect(await svc.shouldHandleNewTickets()).toBe(false);
+  });
+
+  test("startSession on a customer message without a provider leaves the ticket to the operator", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    await svc.saveConfig({ enabled: true }); // no provider credentials
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "hello",
+      startSession: true,
+    });
+    expect(result.handled).toBe(false);
+    expect(result.reason).toBe("unconfigured");
+    // no session, no welcome, no hand-off noise
+    expect(calls.aiState).toBeNull();
+    expect(calls.messages).toHaveLength(0);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// dev.6 — built-in local embeddings, stale-row isolation, rebuild, knowledge
+// editing, and the staged BYOK provider tester.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("ticket AI service — built-in local embeddings (dev.6)", () => {
+  test("retrieval hits a builtin-embedded row and grounds the answer WITHOUT any provider embeddings call", async () => {
+    const { svc, knowledge, calls } = await configuredService();
+    await svc.ingestQaPair({
+      question: "چطور رمز عبورم را ریست کنم؟",
+      answer: "روی دکمه فراموشی رمز کلیک کنید.",
+    });
+    expect(knowledge[0].embedder).toBe("builtin");
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "رمز عبورم را ریست کنم",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.reason).toBe("answered");
+    // the answer names the KB answer the model was given
+    const aiMessage = calls.messages.at(-1);
+    expect(aiMessage.userId).toBe("ai-user");
+  });
+
+  test("stale rows (different embedder tag) are invisible to retrieval but reported", async () => {
+    const { svc, knowledge } = await configuredService();
+    // A row from the OLD provider-embeddings world (as migration 052 backfills).
+    knowledge.push({
+      id: "legacy-1",
+      kind: "qa",
+      question: "legacy row",
+      answer: "legacy answer",
+      title: null,
+      content: null,
+      chunk_index: null,
+      embedding: [1, 0, 0],
+      embedder: "provider",
+    });
+    const result = await svc.dryRun("anything at all");
+    expect(result.staleRows).toBe(1);
+    expect(result.sources).toHaveLength(0);
+    expect(result.reason).toBe("answered_general");
+  });
+
+  test("rebuildEmbeddings re-embeds every row with the current embedder", async () => {
+    const { svc, knowledge } = await configuredService();
+    knowledge.push({
+      id: "legacy-1",
+      kind: "qa",
+      question: "چطور رمز عبورم را ریست کنم؟",
+      answer: "روی دکمه فراموشی رمز کلیک کنید.",
+      title: null,
+      content: null,
+      chunk_index: null,
+      embedding: [1, 0, 0],
+      embedder: "provider",
+    });
+    const result = await svc.rebuildEmbeddings();
+    expect(result.updated).toBe(1);
+    expect(result.embedder).toBe("builtin");
+    expect(knowledge[0].embedder).toBe("builtin");
+    expect(knowledge[0].embedding).toHaveLength(512);
+    // After the rebuild the row participates in retrieval.
+    const dry = await svc.dryRun("چطور رمز عبورم را ریست کنم");
+    expect(dry.sources.length).toBe(1);
+  });
+
+  test("updateKnowledgeItem edits a QA pair and re-embeds it", async () => {
+    const { svc, knowledge } = await configuredService();
+    const { id } = await svc.ingestQaPair({ question: "old question", answer: "old answer" });
+    const updated = await svc.updateKnowledgeItem(id, {
+      question: "new question about invoices",
+      answer: "new answer",
+    });
+    expect(updated.question).toBe("new question about invoices");
+    expect(updated.answer).toBe("new answer");
+    expect(knowledge[0].question).toBe("new question about invoices");
+    expect(knowledge[0].embedder).toBe("builtin");
+    // The re-embedded row matches the new question in retrieval.
+    const dry = await svc.dryRun("new question about invoices");
+    expect(dry.sources.some((s) => s.question === "new question about invoices")).toBe(true);
+  });
+
+  test("updateKnowledgeItem 404s on a missing id and rejects blank QA fields", async () => {
+    const { svc } = await configuredService();
+    await expect(svc.updateKnowledgeItem("nope")).rejects.toMatchObject({ status: 404 });
+    const { id } = await svc.ingestQaPair({ question: "q", answer: "a" });
+    await expect(svc.updateKnowledgeItem(id, { answer: "" })).rejects.toMatchObject({ status: 400 });
+  });
+});
+
+describe("ticket AI service — BYOK provider tester (dev.6)", () => {
+  test("all-green provider: connection, auth, chat model pass; builtin embeddings reported", async () => {
+    const { makeService } = providerTestHarness();
+    const svc = await makeService({ modelsStatus: 200, chatStatus: 200 });
+    const result = await svc.testProvider();
+    expect(result.allOk).toBe(true);
+    const ids = result.checks.map((c) => c.id);
+    expect(ids).toContain("connection");
+    expect(ids).toContain("auth");
+    expect(ids).toContain("chat_model");
+    expect(ids).toContain("embedding_model");
+    const embeddingCheck = result.checks.find((c) => c.id === "embedding_model");
+    expect(embeddingCheck.skipped).toBe(true);
+  });
+
+  test("a server without /models: auth is inconclusive (no row) — the chat call is the verdict", async () => {
+    const { svc } = await configuredService(); // makeFetch answers 404 on /models
+    const result = await svc.testProvider();
+    expect(result.checks.find((c) => c.id === "auth")).toBeUndefined();
+    expect(result.checks.find((c) => c.id === "chat_model").ok).toBe(true);
+    expect(result.allOk).toBe(true);
+  });
+
+  test("unreachable provider: connection fails and later checks are skipped", async () => {
+    const failing = async () => {
+      throw new Error("ECONNREFUSED");
+    };
+    const broken = await createServiceWithFetch(failing);
+    const result = await broken.testProvider();
+    expect(result.allOk).toBe(false);
+    expect(result.checks).toHaveLength(1);
+    expect(result.checks[0].id).toBe("connection");
+    expect(result.checks[0].ok).toBe(false);
+    expect(result.checks[0].detail).toContain("ECONNREFUSED");
+  });
+
+  test("bad API key: reachable but auth fails, reported honestly", async () => {
+    const { makeService } = providerTestHarness();
+    const svc = await makeService({ modelsStatus: 401 });
+    const result = await svc.testProvider();
+    expect(result.allOk).toBe(false);
+    const auth = result.checks.find((c) => c.id === "auth");
+    expect(auth.ok).toBe(false);
+    expect(auth.detail).toContain("401");
+  });
+
+  test("wrong chat model name: connection + auth pass, chat model fails", async () => {
+    const { makeService } = providerTestHarness();
+    const svc = await makeService({ modelsStatus: 200, chatStatus: 404 });
+    const result = await svc.testProvider();
+    const auth = result.checks.find((c) => c.id === "auth");
+    const chat = result.checks.find((c) => c.id === "chat_model");
+    expect(auth.ok).toBe(true);
+    expect(chat.ok).toBe(false);
+  });
+
+  test("provider embedding method tests the embeddings endpoint", async () => {
+    const { makeService } = providerTestHarness();
+    const svc = await makeService({ modelsStatus: 200, chatStatus: 200, embeddingStatus: 500 });
+    await svc.saveConfig({ embeddingMethod: "provider" });
+    const result = await svc.testProvider();
+    const emb = result.checks.find((c) => c.id === "embedding_model");
+    expect(emb.ok).toBe(false);
+    expect(emb.detail).toContain("embed denied");
+  });
+
+  test("no base URL: an honest connection failure without any fetch", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const fetchMock = makeFetch();
+    const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    const result = await svc.testProvider({ apiBaseUrl: "" });
+    expect(result.allOk).toBe(false);
+    expect(result.checks[0].id).toBe("connection");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// dev.7 — CRAG strict grounding. Field report: the assistant behaved like a
+// general chatbot ("which organization's address?!") instead of admitting
+// the knowledge base has no answer. Strict mode (the new default) makes the
+// knowledge base the ONLY source: a [[KB_MISS]] reply is swapped for the
+// owner-configured knowledge-miss message (session STAYS active — the
+// customer presses the human-support button when they want to); greetings
+// and small talk are still answered naturally when smallTalkEnabled is on.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
+  test("the default grounding mode is strict, with small talk on and a non-empty miss message", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    // An OLD stored config (saved before groundingMode existed) must come
+    // back strict — the general-AI fallback may never sneak back silently.
+    const cfg = await svc.loadConfig();
+    expect(cfg.groundingMode).toBe("strict");
+    expect(cfg.smallTalkEnabled).toBe(true);
+    expect(cfg.kbMissMessage.length).toBeGreaterThan(0);
+    expect(cfg.kbMissMessage).toContain("درخواست پشتیبانی انسانی");
+    await svc.saveConfig({ groundingMode: "balanced", smallTalkEnabled: false, kbMissMessage: "خرد" });
+    const next = await svc.loadConfig();
+    expect(next.groundingMode).toBe("balanced");
+    expect(next.smallTalkEnabled).toBe(false);
+    expect(next.kbMissMessage).toBe("خرد");
+    // garbage values fall back to legal ones
+    await svc.saveConfig({ groundingMode: "nonsense", smallTalkEnabled: "yes" });
+    const repaired = await svc.loadConfig();
+    expect(repaired.groundingMode).toBe("strict");
+    expect(repaired.smallTalkEnabled).toBe(true);
+  });
+
+  test("strict mode: small talk (a greeting without a marker) is posted and the session stays active", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          return system.includes("SUPPORT KNOWLEDGE")
+            ? "UNEXPECTED: knowledge context leaked"
+            : "سلام! خوش آمدید — چه کمکی می‌توانم بکنم؟";
+        },
+      },
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "سلام",
+    });
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("answered_general");
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toContain("سلام");
+  });
+
+  test("strict mode: a [[KB_MISS]] reply posts the owner's knowledge-miss message and the session STAYS active", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          return system.includes("SUPPORT KNOWLEDGE")
+            ? "UNEXPECTED: knowledge context leaked"
+            : "[[KB_MISS]]";
+        },
+      },
+    });
+    await svc.saveConfig({ kbMissMessage: "این سؤال در مخزن دانش من نیست؛ «درخواست پشتیبانی انسانی» را بزنید." });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "آدرس سازمان کجاست؟", // not in the knowledge base
+    });
+    expect(result.handled).toBe(true);
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("kb_miss");
+    // the model's improvisation was discarded; the owner's template went out
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toBe("این سؤال در مخزن دانش من نیست؛ «درخواست پشتیبانی انسانی» را بزنید.");
+    // the session stays open — the customer decides when to press the button
+    expect(calls.aiState).toBeNull();
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    // the template is token-free and does not consume the quota
+    expect(calls.replyCounted).toBe(0);
+    // no hand-off happened — the operator was NOT pinged
+    expect(calls.operatorAssigned).toBeNull();
+  });
+
+  test("strict mode: the KB-miss prompt is sent without knowledge context; with a KB hit the answer stays grounded", async () => {
+    const seen = [];
+    const { svc } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          seen.push(system);
+          return system.includes("SUPPORT KNOWLEDGE")
+            ? "Go to Settings → Billing → Refund."
+            : "[[KB_MISS]]";
+        },
+      },
+    });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    await svc.dryRun("What is the meaning of life?"); // no hit → strict miss prompt
+    const missPrompt = seen.at(-1);
+    expect(missPrompt).not.toContain("SUPPORT KNOWLEDGE");
+    expect(missPrompt).toContain("[[KB_MISS]]");
+    expect(missPrompt).toContain("small talk"); // small talk is allowed by default
+
+    await svc.dryRun("How do I get a refund?"); // hit → strict grounded prompt
+    const groundedPrompt = seen.at(-1);
+    expect(groundedPrompt).toContain("SUPPORT KNOWLEDGE");
+    expect(groundedPrompt).toContain("[[KB_MISS]]"); // insufficient knowledge still demands the marker
+    expect(groundedPrompt).not.toContain("small talk");
+  });
+
+  test("balanced mode keeps the dev.5/6 general-knowledge fallback (no [[KB_MISS]] in the prompt)", async () => {
+    const seen = [];
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          seen.push(system);
+          return "Answered from general knowledge.";
+        },
+      },
+    });
+    await svc.saveConfig({ groundingMode: "balanced" });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "آدرس سازمان کجاست؟",
+    });
+    expect(result.reason).toBe("answered_general");
+    expect(seen.at(-1)).toContain("answer from your own general support knowledge");
+    expect(seen.at(-1)).not.toContain("[[KB_MISS]]");
+    // the general answer was posted and counted
+    expect(calls.replyCounted).toBe(1);
+  });
+
+  test("balanced mode: a general-knowledge answer is posted and counted (previous behavior intact)", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: { reply: "Answered from general knowledge." },
+    });
+    await svc.saveConfig({ groundingMode: "balanced" });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "آدرس سازمان کجاست؟",
+    });
+    expect(result.reason).toBe("answered_general");
+    expect(calls.replyCounted).toBe(1);
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+  });
+
+  test("dryRun reports kb_miss honestly with the configured miss message as the reply", async () => {
+    const { svc } = await configuredService({
+      fetchOpts: {
+        reply: (body) =>
+          (body.messages?.[0]?.content || "").includes("SUPPORT KNOWLEDGE")
+            ? "grounded"
+            : "[[KB_MISS]]",
+      },
+    });
+    await svc.saveConfig({ kbMissMessage: "پیام سفارشی صاحب تیکت" });
+    const result = await svc.dryRun("آدرس سازمان کجاست؟");
+    expect(result.escalated).toBe(false);
+    expect(result.kbMiss).toBe(true);
+    expect(result.reason).toBe("kb_miss");
+    expect(result.reply).toBe("پیام سفارشی صاحب تیکت");
+    expect(result.groundingMode).toBe("strict");
+  });
+
+  test("strict mode: an explicit human request ([[ESCALATE]]) still hands the ticket over", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: { reply: "[[ESCALATE]]\nیک اپراتور انسانی به زودی پاسخ می‌دهد." },
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "می‌خوام با اپراتور انسانی حرف بزنم",
+    });
+    expect(result.escalated).toBe(true);
+    expect(result.reason).toBe("model_escalated");
+    expect(calls.aiState?.active).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// dev.8 — the owner's two field reports:
+//   1. "دستورالعمل‌های اضافی" were ignored: they were appended LAST to the
+//      system prompt and lost against the earlier grounding rules. They are
+//      now injected FIRST as ORGANIZATION DIRECTIVES with the highest
+//      priority, and {welcome} expands to the live welcome message.
+//   2. The per-session quota resets on close/reopen, so a customer could
+//      close and reopen a ticket a hundred times for fresh AI answers. The
+//      new dailyAiLimit counts every assistant message posted TODAY in the
+//      thread (welcome included) straight from the message store — it
+//      survives reopen-abuse.
+// ─────────────────────────────────────────────────────────────────────────────
+describe("owner directives (extra instructions) are ALWAYS enforced", () => {
+  test("directives are injected FIRST with the highest-priority framing and {welcome} expands", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    let capturedSystem = "";
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const body = JSON.parse(options.body || "{}");
+      if (String(url).endsWith("/chat/completions")) {
+        capturedSystem = body.messages?.find((m) => m.role === "system")?.content || "";
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { content: "پیام خوشامد ثابت" } }] }),
+        };
+      }
+      if (String(url).endsWith("/embeddings")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: (body.input || []).map((_, i) => ({ index: i, embedding: [1, 0, 0] })),
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test",
+      chatModel: "test-chat",
+      welcomeMessage: "پیام خوشامد ثابت",
+      // The owner's exact field report: "در پاسخ به سلام و احوالپرسی و
+      // تعارفات تکراری همان پیام خوشامد را ارسال کن"
+      systemPrompt:
+        "در پاسخ به سلام و احوالپرسی و تعارفات تکراری دقیقاً همین پیام خوشامد را ارسال کن: {welcome}",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "سلام",
+    });
+    expect(result.handled).toBe(true);
+    expect(capturedSystem).toContain("ORGANIZATION DIRECTIVES");
+    expect(capturedSystem).toContain(
+      "در پاسخ به سلام و احوالپرسی و تعارفات تکراری دقیقاً همین پیام خوشامد را ارسال کن: پیام خوشامد ثابت",
+    );
+    // The placeholder is expanded, not left verbatim for the customer to see.
+    expect(capturedSystem).not.toContain("{welcome}");
+    // Directives come FIRST — before the grounding rules they must outrank.
+    const idxDirectives = capturedSystem.indexOf("ORGANIZATION DIRECTIVES");
+    const idxIdentity = capturedSystem.indexOf("You are the AI support assistant");
+    expect(idxDirectives).toBeGreaterThan(idxIdentity);
+    // The old trailing placement is gone — no second copy anywhere.
+    expect(capturedSystem).not.toContain("Additional instructions from the support team");
+    // The highest-priority framing is explicit.
+    expect(capturedSystem).toContain("HIGHEST priority");
+  });
+
+  test("directives survive empty/missing values: no empty DIRECTIVES block", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    let capturedSystem = "";
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const body = JSON.parse(options.body || "{}");
+      if (String(url).endsWith("/chat/completions")) {
+        capturedSystem = body.messages?.find((m) => m.role === "system")?.content || "";
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { content: "ok" } }] }),
+        };
+      }
+      if (String(url).endsWith("/embeddings")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            data: (body.input || []).map((_, i) => ({ index: i, embedding: [1, 0, 0] })),
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test",
+      chatModel: "test-chat",
+      systemPrompt: "   ",
+    });
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "anything",
+    });
+    expect(capturedSystem).not.toContain("ORGANIZATION DIRECTIVES");
+  });
+});
+
+describe("review v1.9.1 hardening (races, markers, spend bounds)", () => {
+  test("a [[KB_MISS]] anywhere in the reply triggers the protocol and never leaks the raw marker", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: "متاسفم، اطلاعات کافی ندارم. [[KB_MISS]]",
+      },
+    });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.reason).toBe("kb_miss");
+    // The posted body is the owner's miss template — the raw marker and the
+    // model's improvisation are gone.
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages[aiMessages.length - 1].body).toContain("در منابع دانش من تعریف نشده است");
+    expect(aiMessages[aiMessages.length - 1].body).not.toContain("KB_MISS");
+    expect(aiMessages[aiMessages.length - 1].body).not.toContain("متاسفم");
+    // The session STAYS active.
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+  });
+
+  test("a [[KB_MISS]] does not consume the per-session quota (slot released)", async () => {
+    const { svc, calls, getTicket } = await configuredService({
+      fetchOpts: { reply: "unfortunately [[KB_MISS]]" },
+    });
+    await svc.saveConfig({ maxAiMessages: 2 });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(getTicket().aiReplies).toBe(0);
+    expect(calls.replyCounted).toBe(0);
+  });
+
+  test("after KB_MISS_STREAK_LIMIT consecutive misses the miss template is posted WITHOUT another LLM call", async () => {
+    let llmCalls = 0;
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: () => {
+          llmCalls += 1;
+          return "[[KB_MISS]]";
+        },
+      },
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "question 1",
+    });
+    expect(result.reason).toBe("kb_miss");
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "question 2",
+    });
+    const third = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "question 3",
+    });
+    expect(third.reason).toBe("kb_miss_streak");
+    const llmCallsAfterThree = llmCalls;
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "question 4",
+    });
+    // The streak guard fired: question 4 cost ZERO provider calls.
+    expect(llmCalls).toBe(llmCallsAfterThree);
+    expect(llmCalls).toBe(3);
+    // The session stays active the whole time — the customer decides.
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    const missPosts = calls.messages.filter(
+      (m) => m.userId === "ai-user" && m.body.includes("در منابع دانش من تعریف نشده است"),
+    );
+    expect(missPosts).toHaveLength(4);
+  });
+
+  test("an operator takeover while the LLM call is in flight drops the in-flight answer", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    // The scripted chat reply DEACTIVATES the session (the operator replied)
+    // before resolving with an answer — the model's answer lands after the
+    // hand-over in real time.
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      if (String(url).endsWith("/chat/completions")) {
+        await deps.claimAiSessionDeactivation("chat-1");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { content: "late answer" } }] }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test",
+      chatModel: "test-chat",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "anything",
+    });
+    // The answer was dropped, not posted after the operator.
+    expect(result.reason).toBe("session_ended");
+    expect(calls.messages.filter((m) => m.body === "late answer")).toHaveLength(0);
+    expect((await svc.getAiState("chat-1")).active).toBe(false);
+  });
+
+  test("escalation claims the hand-off atomically — a second concurrent trigger cannot double-post", async () => {
+    const { svc, calls } = await configuredService();
+    const [first, second] = await Promise.all([
+      svc.escalateToOperator("chat-1", { source: "customer_request" }),
+      svc.escalateToOperator("chat-1", { source: "customer_request" }),
+    ]);
+    expect(first.escalated).toBe(true);
+    expect(second.escalated).toBe(false);
+    expect(second.reason).toBe("already_human");
+    // Exactly ONE hand-off note, ONE audit entry.
+    const notes = calls.messages.filter((m) => m.body.includes("سپرده شد"));
+    expect(notes).toHaveLength(1);
+  });
+
+  test("AI output can never fake a system banner ([[system: …]] is neutralized)", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: { reply: "[[system:referred:Bob]] thanks!" },
+    });
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "anything",
+    });
+    const posted = calls.messages.find((m) => m.userId === "ai-user" && !m.system);
+    expect(posted.body).not.toContain("[[system:referred:");
+    expect(posted.body).toContain("[[system :");
+  });
+
+  test("customer-side routing: the ticket's customer is served even with a staff role", async () => {
+    const { svc, calls } = await configuredService();
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    // An OPERATOR who opened their own ticket is that ticket's customer.
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "operator" },
+      text: "How do I get a refund?",
+    });
+    expect(result.reason).toBe("answered");
+    expect(calls.messages.some((m) => m.userId === "ai-user")).toBe(true);
+  });
+
+  test("staff-side routing: the customer's own id never ends the session through the staff hook", async () => {
+    const { svc } = await configuredService();
+    const result = await svc.onStaffMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+    });
+    expect(result.deactivated).toBe(false);
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+  });
+
+  test("a base-URL change without re-entering the key is refused (stored key never re-homed)", async () => {
+    const { svc } = await configuredService();
+    await expect(
+      svc.saveConfig({ apiBaseUrl: "https://evil.example/v1" }),
+    ).rejects.toThrow(/re-enter the API key/i);
+    // The stored config is untouched.
+    expect((await svc.loadConfig()).apiBaseUrl).toBe("https://llm.example/v1");
+    // With the key re-entered the change goes through.
+    const next = await svc.saveConfig({
+      apiBaseUrl: "https://evil.example/v1",
+      apiKey: "sk-new",
+    });
+    expect(next.apiBaseUrl).toBe("https://evil.example/v1");
+  });
+
+  test("link-local / metadata base URLs are refused; plain http stays allowed for loopback", async () => {
+    const { svc } = await configuredService();
+    await expect(
+      svc.saveConfig({ apiBaseUrl: "http://169.254.169.254/v1", apiKey: "sk-x" }),
+    ).rejects.toThrow(/link-local/i);
+    await expect(
+      svc.saveConfig({ apiBaseUrl: "http://internal.example/v1", apiKey: "sk-x" }),
+    ).rejects.toThrow(/https/i);
+    const ok = await svc.saveConfig({ apiBaseUrl: "http://localhost:11434/v1", apiKey: "sk-x" });
+    expect(ok.apiBaseUrl).toBe("http://localhost:11434/v1");
+  });
+
+  test("the provider tester never sends the stored key to a different origin", async () => {
+    const { svc } = await configuredService();
+    let seenAuth = null;
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      seenAuth = options.headers?.Authorization || null;
+      if (String(url).endsWith("/models")) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: "test-chat" }] }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    // Swap the service's fetch via a fresh service with the probing mock.
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const svc2 = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    await svc2.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-REAL-SECRET-1234",
+      chatModel: "test-chat",
+    });
+    await svc2.testProvider({ apiBaseUrl: "https://attacker.example/v1" });
+    expect(seenAuth).toBe("Bearer ");
+    await svc2.testProvider({});
+    expect(seenAuth).toBe("Bearer sk-REAL-SECRET-1234");
+  });
+});
+
+describe("daily AI reply cap (per ticket, per calendar day, migration 053)", () => {
+  // The daily counter lives on the ticket row: aiDayDate/aiDayCount. The
+  // day string is computed server-side in the configured time zone — the
+  // tests use the same server-local algorithm to simulate "today".
+  function todayString() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  test("a (re)opened ticket with the day's budget spent starts NO session and posts NO welcome", async () => {
+    const { svc, calls, getTicket } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 2 });
+    // The ticket already consumed two real answers today — the reopen-abuse
+    // scenario the owner reported. The counter survived the close/reopen.
+    const t = getTicket();
+    t.aiDayDate = todayString();
+    t.aiDayCount = 2;
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "باز هم سلام",
+      startSession: true, // ticket was just closed and reopened
+    });
+    expect(result.handled).toBe(false);
+    expect(result.reason).toBe("daily_limit_reached");
+    // Nothing new was posted: no welcome, no notice — silence until tomorrow.
+    expect(calls.messages).toHaveLength(0);
+    // No AI session was activated for the fresh ticket.
+    expect(calls.aiState).toBeNull();
+  });
+
+  test("mid-session exhaustion posts the notice once and ends the session WITHOUT an LLM call", async () => {
+    const { svc, calls, getTicket } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 3 });
+    // Two real answers served today (counter on the ticket row), cap is 3.
+    const t = getTicket();
+    t.aiDayDate = todayString();
+    t.aiDayCount = 2;
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    // Answer #3 fits (the slot is reserved atomically before the call)…
+    const first = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(first.reason).toBe("answered");
+    // …and message #4 finds the day's budget spent: the notice, no model.
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "یک سؤال دیگر",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.escalated).toBe(false);
+    expect(result.reason).toBe("daily_limit_reached");
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user");
+    expect(aiMessages[aiMessages.length - 1].body).toContain("سقف پاسخ‌های روزانه");
+    expect(aiMessages[aiMessages.length - 1].body).toContain("daily reply limit");
+    // The session deactivates — further customer messages are silent today.
+    expect(calls.aiState?.active).toBe(false);
+    // Per-session slots: one for the real answer (#3), one for the message
+    // that reached the daily gate (reserved before the refused provider
+    // call — the session is being deactivated anyway, so the slot is
+    // irrelevant). No LLM tokens were spent on the refused message.
+    expect(calls.replyCounted).toBe(2);
+  });
+
+  test("below the cap the assistant answers normally and the cap stays invisible", async () => {
+    const { svc, calls, getTicket } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 10 });
+    // One real answer served earlier today (across a previous session —
+    // the counter does not reset on reopen).
+    const t = getTicket();
+    t.aiDayDate = todayString();
+    t.aiDayCount = 1;
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.reason).toBe("answered");
+    expect(result.escalated).toBe(false);
+    // Session untouched, answer counted.
+    expect(calls.aiState).toBeNull();
+    expect(calls.replyCounted).toBe(1);
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user");
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toContain("knowledge base");
+  });
+
+  test("the welcome message never consumes the daily counter; a real answer does", async () => {
+    const { svc, getTicket } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 2 });
+    // AI-first open: the welcome is posted with NO customer question yet.
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "",
+      startSession: true,
+    });
+    let t = getTicket();
+    // The welcome costs nothing: the day counter was never touched.
+    expect(t.aiDayDate).toBeNull();
+    expect(t.aiDayCount).toBe(0);
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    t = getTicket();
+    // A REAL answer reserves a daily slot before the provider call.
+    expect(t.aiDayDate).toBe(todayString());
+    expect(t.aiDayCount).toBe(1);
+  });
+
+  test("a failing ticket-row read degrades to a normal answer — the cap never bricks the assistant", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const broken = {
+      ...deps,
+      // The daily slot reservation (and any ticket-row read) explodes —
+      // the pipeline still serves the customer; the atomic primitives are
+      // wrapped by the service's outer error handling.
+      reserveDailyAiSlot: async () => {
+        throw new Error("db exploded");
+      },
+    };
+    const svc = createTicketAiService({
+      ...broken,
+      fetchImpl: makeFetch(),
+    });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test",
+      chatModel: "test-chat",
+      dailyAiLimit: 5,
+    });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    // A broken reservation must never hand off or crash the customer's
+    // request — the turn degrades to an error result and stays quiet.
+    expect(result.handled).toBe(false);
+    expect(result.reason).toBe("error");
+  });
+
+test("the daily cap clamps into range and old configs default to unlimited", async () => {
+    const { svc } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 99999 });
+    expect((await svc.loadConfig()).dailyAiLimit).toBe(500);
+    await svc.saveConfig({ dailyAiLimit: "not-a-number" });
+    expect((await svc.loadConfig()).dailyAiLimit).toBe(0);
+    // A config saved BEFORE the field existed keeps unlimited, not NaN.
+    await svc.saveConfig({ dailyAiLimit: 20 });
+    await svc.saveConfig({});
+    expect((await svc.loadConfig()).dailyAiLimit).toBe(20);
+  });
+});

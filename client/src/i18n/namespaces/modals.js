@@ -175,15 +175,23 @@ export const modals = {
       title: "Contact support",
       close: "Close support dialog",
       subtitle:
-        "Pick a department — your message goes straight to its team.",
+        "Pick a department — the conversation opens right away and support answers there.",
       loadingDepartments: "Loading departments...",
       noDepartments:
         "No departments are available yet. Ask an administrator to create one.",
-      messageLabel: "Your message",
-      messagePlaceholder: "Describe your issue...",
       loadError: "Could not load departments.",
       startError: "Unable to start the conversation.",
       start: "Start conversation",
+      messageLabel: "Your message",
+      messageHint:
+        "Describe your question or problem — the operator with the fewest open conversations is assigned and replies here.",
+      messageRequired: "A first message is required to open a support ticket.",
+      // SupportPickerPage (the full-page picker shown after signup).
+      welcome: "Welcome, {name}!",
+      pickerSubtitle: "Which department can help you today?",
+      noDepartmentsPage:
+        "No departments are available yet. You can start one later from the chat screen via {support}.",
+      skipLater: "I'll do this later",
     },
     whatsNew: {
       title: "What's New",
@@ -237,12 +245,16 @@ export const modals = {
       signInSubtitle: "Sign in",
       signUpSubtitle: "Create account",
       welcome: "Welcome",
-      join: "Join the flock",
+      join: "Organizational Messenger",
       toggleDarkMode: "Toggle dark mode",
       nickname: "Nickname",
-      username: "Username",
+      // Login field: regular users type their national ID, operators/owner
+      // their minted ID.
+      username: "National ID or user ID",
       usernameHint:
         "Use english letters, numbers, dot (.), and underscore (_).",
+      nationalId: "National ID",
+      nationalIdHint: "Enter your 10-digit national ID number.",
       password: "Password",
       confirmPassword: "Confirm password",
       showPassword: "Show password",
@@ -423,15 +435,23 @@ export const modals = {
       title: "تماس با پشتیبانی",
       close: "بستن گفتگوی پشتیبانی",
       subtitle:
-        "یک بخش را انتخاب کنید — پیام شما مستقیماً به تیم همان بخش می‌رسد.",
+        "یک بخش را انتخاب کنید — گفت‌وگو بی‌درنگ باز می‌شود و پشتیبانی همان‌جا پاسخ می‌دهد.",
       loadingDepartments: "در حال دریافت بخش‌ها...",
       noDepartments:
         "هنوز بخشی موجود نیست. از مدیر بخواهید بخشی بسازد.",
-      messageLabel: "پیام شما",
-      messagePlaceholder: "مشکل خود را توضیح دهید...",
       loadError: "دریافت بخش‌ها ممکن نشد.",
       startError: "شروع گفتگو ممکن نشد.",
       start: "شروع گفتگو",
+      messageLabel: "پیام شما",
+      messageHint:
+        "سؤال یا مشکل خود را بنویسید — اپراتوری که کمترین گفت‌وگوی باز را دارد اختصاص می‌یابد و همین‌جا پاسخ می‌دهد.",
+      messageRequired: "برای باز کردن تیکت پشتیبانی، نوشتن اولین پیام الزامی است.",
+      // صفحهٔ انتخاب بخش (بعد از ثبت‌نام).
+      welcome: "خوش آمدید، {name}!",
+      pickerSubtitle: "امروز کدام بخش می‌تواند به شما کمک کند؟",
+      noDepartmentsPage:
+        "هنوز بخشی موجود نیست. بعداً می‌توانید از صفحهٔ گفتگو با «{support}» شروع کنید.",
+      skipLater: "بعداً انجام می‌دهم",
     },
     whatsNew: {
       title: "تازه‌ها",
@@ -483,12 +503,14 @@ export const modals = {
       signInSubtitle: "ورود",
       signUpSubtitle: "ساخت حساب کاربری",
       welcome: "خوش آمدید",
-      join: "به دسته بپیوندید",
+      join: "پیام‌رسان سازمانی",
       toggleDarkMode: "تغییر حالت تاریک",
       nickname: "نام نمایشی",
-      username: "نام کاربری",
+      username: "کد ملی یا شناسه کاربری",
       usernameHint:
         "از حروف انگلیسی، اعداد، نقطه (.) و زیرخط (_) استفاده کنید.",
+      nationalId: "کد ملی",
+      nationalIdHint: "کد ملی ۱۰ رقمی خود را وارد کنید.",
       password: "گذرواژه",
       confirmPassword: "تأیید گذرواژه",
       showPassword: "نمایش گذرواژه",

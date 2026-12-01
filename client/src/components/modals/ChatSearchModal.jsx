@@ -11,6 +11,7 @@ import { useFocusTrap } from "../../hooks/useFocusTrap.js";
 import { searchChatMessages } from "../../api/chatApi.js";
 import { parseServerDate } from "../../utils/chatFormat.js";
 import { useI18n } from "../../i18n/index.js";
+import { formatCompactCount, formatFullCount } from "../../utils/numerals.js";
 
 /**
  * ChatSearchModal — full-history search inside ONE thread, opened from the
@@ -212,7 +213,7 @@ export default function ChatSearchModal({
             {title}
             {!loading && !error && searchedTerm ? (
               <span className="rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-500 dark:bg-white/10 dark:text-slate-300">
-                {total.toLocaleString("en-US")}
+                <span title={formatFullCount(total)}>{formatCompactCount(total)}</span>
               </span>
             ) : null}
           </h3>

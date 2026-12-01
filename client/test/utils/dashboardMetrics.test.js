@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { appMemoryPct, appMemoryCeiling } from "../../src/utils/dashboardMetrics.js";
+import { appMemoryPct, appMemoryCeiling, appMemoryLimitIsDefault } from "../../src/utils/dashboardMetrics.js";
 
 // Regression: the dashboard's app-memory gauge used to divide heapUsed by
 // heapTotal. V8's GC keeps live usage NEAR the allocated heap by design, so
@@ -45,5 +45,23 @@ describe("appMemoryPct", () => {
     expect(appMemoryPct(undefined)).toBe(0);
     expect(appMemoryPct({})).toBe(0);
     expect(appMemoryPct({ heapUsed: 0, heapTotal: 0, heapLimit: 0 })).toBe(0);
+  });
+});
+
+describe("appMemoryLimitIsDefault", () => {
+  const GB2 = 1024 * 1024 * 1024;
+  it("is true when the server reports a Node-default heap ceiling", () => {
+    expect(appMemoryLimitIsDefault({ heapLimit: 2.1 * GB2, heapLimitSource: "node-default" })).toBe(true);
+  });
+
+  it("is false when the installer configured --max-old-space-size", () => {
+    expect(appMemoryLimitIsDefault({ heapLimit: 2.8 * GB2, heapLimitSource: "configured" })).toBe(false);
+  });
+
+  it("is false for old server payloads without heapLimitSource", () => {
+    expect(appMemoryLimitIsDefault({ heapLimit: 2.1 * GB2 })).toBe(false);
+    expect(appMemoryLimitIsDefault(null)).toBe(false);
+    expect(appMemoryLimitIsDefault(undefined)).toBe(false);
+    expect(appMemoryLimitIsDefault({})).toBe(false);
   });
 });

@@ -5,6 +5,7 @@ import {
   AlertCircle,
   Brush,
   Check,
+  History,
   HardDriveDownload,
   HardDriveUpload,
   LoaderCircle,
@@ -17,6 +18,7 @@ import {
 import { api } from "./adminShared.js";
 import { TypedConfirmModal, SectionHeading } from "./AdminCommon.jsx";
 import ConfirmModal from "../modals/ConfirmModal.jsx";
+import AdminCleanupModal from "./AdminCleanupModal.jsx";
 import { useI18n } from "../../i18n/index.js";
 
 // ─── Status badge — shown on the right side of an action row ────────────────
@@ -160,9 +162,9 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
   const isOwner = String(currentUser?.role || "").toLowerCase() === "owner";
   const [appInfo, setAppInfo] = useState(null);
   const [maintenanceInfo, setMaintenanceInfo] = useState({
-    engine: "sqlite",
-    backupExtension: ".db",
-    restoreAccept: ".db,application/x-sqlite3,application/vnd.sqlite3",
+    engine: "postgres",
+    backupExtension: ".dump",
+    restoreAccept: ".dump,application/octet-stream",
     deleteAvailable: false,
     offlineRestoreRequired: false,
     offlineDeleteRequired: false,
@@ -175,6 +177,7 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
   const [serviceAction, setServiceAction] = useState(null);
   const [danger, setDanger] = useState(null);
   const [vacuumConfirmOpen, setVacuumConfirmOpen] = useState(false);
+  const [cleanupOpen, setCleanupOpen] = useState(false);
   const fileRef = useRef(null);
 
   useEffect(
@@ -238,7 +241,7 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
       }
       const blob = await res.blob();
       const contentDisposition = res.headers.get("content-disposition");
-      let filename = "chatdesk-backup.db";
+      let filename = "chatdesk-backup.dump";
       if (contentDisposition) {
         const match = contentDisposition.match(/filename="?([^";]+)"?/);
         if (match && match[1]) filename = match[1];
@@ -359,7 +362,7 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
             icon={HardDriveDownload}
             iconAnim="icon-anim-drop"
             label={t("admin.actions.backupDb")}
-            description={maintenanceInfo.engine === "postgres" ? t("admin.actions.backupDescPg") : t("admin.actions.backupDesc")}
+            description={t("admin.actions.backupDescPg")}
             onClick={downloadDb}
             status={rowStatus.backup}
           />
@@ -383,10 +386,21 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
             icon={Brush}
             iconAnim="icon-anim-wiggle"
             label={t("admin.actions.vacuumDb")}
-            description={maintenanceInfo.engine === "postgres" ? t("admin.actions.vacuumDescPg") : t("admin.actions.vacuumDesc")}
+            description={t("admin.actions.vacuumDescPg")}
             onClick={() => setVacuumConfirmOpen(true)}
             status={rowStatus.vacuum}
           />
+          {isOwner && (
+            <ActionRow
+              icon={History}
+              iconAnim="icon-anim-wiggle"
+              label={t("admin.actions.cleanup")}
+              description={t("admin.actions.cleanupDesc")}
+              onClick={() => setCleanupOpen(true)}
+              status={rowStatus.cleanup}
+              danger
+            />
+          )}
         </div>
       </div>
 
@@ -459,10 +473,15 @@ const ActionsTab = forwardRef(function ActionsTab({ serviceStatus, currentUser =
         </div>
       </div>
 
+      <AdminCleanupModal
+        open={cleanupOpen}
+        onClose={() => setCleanupOpen(false)}
+      />
+
       <ConfirmModal
         open={vacuumConfirmOpen}
         title={t("admin.actions.vacuumDb")}
-        message={maintenanceInfo.engine === "postgres" ? t("admin.actions.vacuumConfirmPg") : t("admin.actions.vacuumConfirm")}
+        message={t("admin.actions.vacuumConfirmPg")}
         confirmLabel={rowStatus.vacuum?.type === "busy" ? t("admin.actions.vacuuming") : t("admin.actions.vacuum")}
         busy={rowStatus.vacuum?.type === "busy"}
         onConfirm={confirmVacuum}

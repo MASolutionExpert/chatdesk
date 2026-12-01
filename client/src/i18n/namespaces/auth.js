@@ -15,6 +15,8 @@ export const auth = {
       unableToSignIn: "Unable to sign in.",
       unableToCreateAccount: "Unable to create account.",
       passwordMismatch: "Passwords do not match.",
+      nationalIdInvalid:
+        "Please enter your 10-digit national ID number.",
     },
   },
   fa: {
@@ -26,6 +28,7 @@ export const auth = {
       unableToSignIn: "ورود انجام نشد.",
       unableToCreateAccount: "ساخت حساب کاربری انجام نشد.",
       passwordMismatch: "گذرواژه‌ها یکسان نیستند.",
+      nationalIdInvalid: "کد ملی ۱۰ رقمی خود را وارد کنید.",
     },
   },
 };

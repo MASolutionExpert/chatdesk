@@ -1,15 +1,13 @@
 import knex from "knex";
-import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import pg from "pg";
 
 // node-pg returns BIGINT (int8) columns as strings by default, but "0" is
-// truthy in JS, which breaks flag checks (e.g. users.banned, users.verified)
-// and diverges from better-sqlite3, which returns numbers. Parse int8 as a
-// Number so both drivers behave the same. All bigint values in this schema
-// (flags, counts) are well within Number-safe range.
+// truthy in JS, which breaks flag checks (e.g. users.banned, users.verified).
+// Parse int8 as a Number so flag checks keep working. All bigint values in
+// this schema (flags, counts) are well within Number-safe range.
 pg.types.setTypeParser(pg.types.builtins.INT8, (value) =>
   value === null ? null : Number.parseInt(value, 10),
 );
@@ -19,11 +17,6 @@ const projectRootDir = path.resolve(serverDir, "..", "..");
 const serverRootDir = path.resolve(serverDir, "..");
 dotenv.config({ path: path.join(projectRootDir, ".env"), quiet: true });
 dotenv.config({ path: path.join(serverRootDir, ".env"), quiet: true });
-
-const dataDir = path.resolve(
-  process.env.DATA_DIR || path.resolve(projectRootDir, "data"),
-);
-const dbPath = path.join(dataDir, "chatdesk.db");
 
 // ---------------------------------------------------------------------------
 // Timeout hardening (v1.1.0-dev.10).
@@ -146,44 +139,27 @@ function buildPgConnection() {
   };
 }
 
+// ChatDesk is Postgres-only: every knex instance is the "pg" client.
+// DB_CLIENT / POSTGRES_URL / DATABASE_URL only influence the connection
+// TARGET (see buildPgConnection), never the client choice.
 export function createKnexInstance() {
-  const dbClient = (
-    process.env.DB_CLIENT ||
-    (process.env.POSTGRES_URL || process.env.DATABASE_URL ? "postgres" : "sqlite3")
-  ).toLowerCase();
+  const timeouts = getPostgresTimeouts();
 
-  if (
-    dbClient === "postgres" ||
-    dbClient === "postgresql" ||
-    dbClient === "pg"
-  ) {
-    const timeouts = getPostgresTimeouts();
-
-    return knex({
-      client: "pg",
-      connection: buildPgConnection(),
-      pool: {
-        // min 0: never keep idle connections alive to a server that may have
-        // gone away (serverless / firewalled Postgres) — stale sockets are a
-        // classic cause of infinite hangs on the next query.
-        min: 0,
-        max: Number(process.env.DB_POOL_MAX || 10),
-        createTimeoutMillis: timeouts.poolCreateTimeoutMs,
-        acquireTimeoutMillis: timeouts.acquireTimeoutMs,
-        idleTimeoutMillis: 30_000,
-        reapIntervalMillis: 1_000,
-      },
-      acquireConnectionTimeout: timeouts.acquireTimeoutMs,
-      useNullAsDefault: true,
-    });
-  }
-
-  // Default: better-sqlite3
   return knex({
-    client: "better-sqlite3",
-    connection: {
-      filename: dbPath,
+    client: "pg",
+    connection: buildPgConnection(),
+    pool: {
+      // min 0: never keep idle connections alive to a server that may have
+      // gone away (serverless / firewalled Postgres) — stale sockets are a
+      // classic cause of infinite hangs on the next query.
+      min: 0,
+      max: Number(process.env.DB_POOL_MAX || 10),
+      createTimeoutMillis: timeouts.poolCreateTimeoutMs,
+      acquireTimeoutMillis: timeouts.acquireTimeoutMs,
+      idleTimeoutMillis: 30_000,
+      reapIntervalMillis: 1_000,
     },
+    acquireConnectionTimeout: timeouts.acquireTimeoutMs,
     useNullAsDefault: true,
   });
 }

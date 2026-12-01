@@ -3,7 +3,6 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme {
-  --font-display: 'Fraunces', serif;
   --font-body: 'DM Sans', system-ui, sans-serif;
   --font-fa: 'Vazirmatn', 'DM Sans', system-ui, sans-serif;
 

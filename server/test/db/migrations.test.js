@@ -1,13 +1,20 @@
 import { describe, expect, test, afterEach } from "vitest";
 import { createRawTestDb, createTestDb, migrations } from "./testDbHelper.js";
 
+// Postgres mode: every helper call returns a Promise — await everything.
+// Sync-style migration bodies queue their writes on the context's statement
+// chain, so flush it before asserting/advancing the schema version.
+async function flushContext(migrationContext) {
+  await migrationContext.db.run("SELECT 1");
+}
+
 describe("Database Migrations Integration", () => {
   let activeDb = null;
 
-  afterEach(() => {
+  afterEach(async () => {
     if (activeDb) {
       try {
-        activeDb.close();
+        await activeDb.close();
       } catch {}
       activeDb = null;
     }
@@ -15,7 +22,7 @@ describe("Database Migrations Integration", () => {
 
   test("applies all migrations sequentially from version 0 to latest", async () => {
     activeDb = await createRawTestDb();
-    expect(activeDb.getSchemaVersion()).toBe(0);
+    expect(await activeDb.getSchemaVersion()).toBe(0);
 
     const sortedMigrations = [...migrations].sort(
       (a, b) => a.version - b.version,
@@ -25,18 +32,22 @@ describe("Database Migrations Integration", () => {
     let expectedVersion = 0;
     for (const migration of sortedMigrations) {
       await migration.up(activeDb.migrationContext);
-      activeDb.setSchemaVersion(migration.version);
+      await flushContext(activeDb.migrationContext);
+      await activeDb.setSchemaVersion(migration.version);
       expectedVersion = migration.version;
-      expect(activeDb.getSchemaVersion()).toBe(expectedVersion);
+      expect(await activeDb.getSchemaVersion()).toBe(expectedVersion);
     }
 
-    expect(activeDb.getSchemaVersion()).toBe(migrations.length);
+    expect(await activeDb.getSchemaVersion()).toBe(
+      sortedMigrations[sortedMigrations.length - 1].version,
+    );
   });
 
   test("migration idempotency: running migrations twice on the same DB instance does not fail", async () => {
     activeDb = await createTestDb();
-    const initialVersion = activeDb.getSchemaVersion();
-    expect(initialVersion).toBe(migrations.length);
+    const initialVersion = await activeDb.getSchemaVersion();
+    const latestVersion = Math.max(...migrations.map((m) => m.version));
+    expect(initialVersion).toBe(latestVersion);
 
     const sortedMigrations = [...migrations].sort(
       (a, b) => a.version - b.version,
@@ -45,8 +56,9 @@ describe("Database Migrations Integration", () => {
     // Run all migration up functions a second time
     for (const migration of sortedMigrations) {
       await migration.up(activeDb.migrationContext);
+      await flushContext(activeDb.migrationContext);
     }
 
-    expect(activeDb.getSchemaVersion()).toBe(migrations.length);
+    expect(await activeDb.getSchemaVersion()).toBe(latestVersion);
   });
 });

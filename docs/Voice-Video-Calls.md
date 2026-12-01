@@ -21,8 +21,10 @@ WebRTC establishes an encrypted direct peer-to-peer connection between two parti
 Add the following environment variables to your `.env` file:
 
 ```txt
-# WebRTC STUN server URL (default: Google public STUN)
-TURN_STUN_URL="stun:stun.l.google.com:19302"
+# WebRTC STUN server URL — no third-party default. The installer writes the
+# self-hosted coturn address here; when TURN_URL is set but this is not, a
+# stun: entry for the same host is derived automatically.
+TURN_STUN_URL="stun:your-domain.com:3478"
 
 # Optional TURN server settings
 TURN_URL="turn:your-turn-server.example.com:3478"
@@ -55,7 +57,7 @@ Calls can be turned off per server via environment variables (or the admin panel
 
 ### When is a TURN server required?
 
-- **Local / Direct Network:** For most home networks and standard connections, the default STUN server (`stun:stun.l.google.com:19302`) is sufficient.
+- **Local / Direct Network:** For most home networks and standard connections, a STUN server on your own domain (written automatically by the installer when coturn is configured, or via `TURN_URL`/`TURN_STUN_URL`) is sufficient. ChatDesk ships NO third-party STUN fallback — the running app never contacts external services.
 - **Mobile Networks / Restrictive Corporate Firewalls:** If participants are on mobile carrier connections with symmetric NAT or behind corporate firewalls, WebRTC peer-to-peer negotiation may fail without a TURN relay server (such as [Coturn](https://github.com/coturn/coturn)).
 
 ## Setting Up Coturn
@@ -146,7 +148,34 @@ no-tls
 no-dtls
 log-file=/var/log/turnserver.log
 simple-log
+
+# Relay targets: deny peers on private / infrastructure networks. Without
+# these, any client holding the shared credential could relay traffic into
+# the host's private network or the cloud metadata endpoint (169.254.169.254).
+# IPv4 reserved / private ranges:
+denied-peer-ip=0.0.0.0-0.255.255.255
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=100.64.0.0-100.127.255.255
+denied-peer-ip=127.0.0.0-127.255.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+# IPv6 unique-local, link-local and IPv4-mapped equivalents:
+denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+denied-peer-ip=::ffff:0:0-::ffff:ffff:ffff
+# coturn built-in peer filters
+no-loopback-peers
+no-multicast-peers
 ```
+
+:::warning Do not set `listening-ip` to your public IP on NAT'd VMs
+`listening-ip` must be an address that exists on a local interface. On NAT'd
+cloud VMs (AWS EC2, GCP, most VPS providers) the public IP is not bound to an
+interface, so coturn fails to start. Do not set `listening-ip` at all — coturn
+binds to all interfaces — and only set `external-ip=` to advertise the public
+address.
+:::
 
 :::info WebRTC & Encryption
 WebRTC media traffic is end-to-end encrypted via SRTP/DTLS by default. Plain `turn:...:3478` with UDP provides the lowest latency and optimal relay performance. If you require TLS encapsulation over port `5349` (`turns:`), obtain an SSL certificate (e.g. Let's Encrypt), open port `5349` (`tcp`/`udp`), and configure `cert` and `pkey` paths in `turnserver.conf`.

@@ -1,6 +1,21 @@
-import { describe, test, expect, vi, beforeEach, afterEach } from "vitest";
-import { dbKnex } from "../../db/knex.js";
-import {
+import { describe, test, expect, vi, afterEach, afterAll } from "vitest";
+
+// Postgres-only coverage for the full db.js function surface (remote-channel
+// sources/queue, message files, user/membership mutations, push subscriptions,
+// admin mutations and settings helpers). The old dual-driver file also ran
+// SQLite legs; those are gone — the same guarantees are asserted here in
+// Postgres mode: the Postgres legs are kept 1:1 and the "no row for an
+// unknown id" guarantees the SQLite legs pinned are now asserted against the
+// real Postgres database.
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("pgDialectQueries");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
+
+const {
   getRemoteChannelSourceByChatId,
   getRemoteChannelSourceById,
   upsertRemoteChannelSource,
@@ -26,7 +41,6 @@ import {
   listMessageFilesByMessageIds,
   listMessageFilesNeedingMetadata,
   updateMessageFileMetadata,
-  setMessageExpiresAt,
   editMessage,
   hideMessageForUser,
   hideMessageForEveryone,
@@ -65,54 +79,43 @@ import {
   dbSetSetting,
   dbDeleteSetting,
   dbGetAllSettings,
-  getRow,
-  getAll,
-  run,
-} from "../../db.js";
+} = await import("../../db.js");
+// knex.js must be imported AFTER the harness has set POSTGRES_URL — the
+// dbKnex singleton captures the connection settings at module load.
+const { dbKnex } = await import("../../db/knex.js");
 
-describe("Dual Driver Complete DB Functions Coverage", () => {
-  let originalDbClient;
-
-  beforeEach(() => {
-    originalDbClient = process.env.DB_CLIENT;
-  });
-
+describe("Postgres Driver Complete DB Functions Coverage", () => {
   afterEach(() => {
-    if (originalDbClient !== undefined) {
-      process.env.DB_CLIENT = originalDbClient;
-    } else {
-      delete process.env.DB_CLIENT;
-    }
     vi.restoreAllMocks();
   });
 
-  describe("Remote Channel Source and Queue Functions under Dual Drivers", () => {
-    test("getRemoteChannelSourceByChatId handles SQLite and Postgres modes", async () => {
-      // Postgres mode
-      process.env.DB_CLIENT = "postgres";
+  describe("Remote Channel Source and Queue Functions under Postgres mode", () => {
+    test("getRemoteChannelSourceByChatId resolves the matched row in Postgres mode", async () => {
       vi.spyOn(dbKnex, "raw").mockResolvedValue({
         rows: [{ id: 10, chat_id: "c1", provider: "telegram" }],
       });
       const pgRes = await getRemoteChannelSourceByChatId("c1");
       expect(pgRes).toEqual({ id: 10, chat_id: "c1", provider: "telegram" });
-
-      // SQLite mode
-      delete process.env.DB_CLIENT;
-      const sqliteRes = getRemoteChannelSourceByChatId("nonexistent");
-      expect(sqliteRes).toBeDefined();
     });
 
-    test("getRemoteChannelSourceById handles SQLite and Postgres modes", async () => {
-      process.env.DB_CLIENT = "postgres";
+    test("getRemoteChannelSourceById resolves the matched row in Postgres mode", async () => {
       vi.spyOn(dbKnex, "raw").mockResolvedValue({
         rows: [{ id: 5, chat_id: "c2" }],
       });
       const pgRes = await getRemoteChannelSourceById(5);
       expect(pgRes).toEqual({ id: 5, chat_id: "c2" });
+    });
 
-      delete process.env.DB_CLIENT;
-      const sqliteRes = getRemoteChannelSourceById(999999);
-      expect(sqliteRes).toBeNull();
+    test("remote channel source lookups return null for unknown ids against the real database", async () => {
+      // Ported from the former SQLite legs: no source row exists for these
+      // ids, so both lookups must resolve to null (Postgres getRow contract).
+      const byChatId = await getRemoteChannelSourceByChatId(
+        "00000000-0000-4000-8000-000000000000",
+      );
+      expect(byChatId).toBeNull();
+
+      const byId = await getRemoteChannelSourceById(999999);
+      expect(byId).toBeNull();
     });
 
     test("upsertRemoteChannelSource handles null/empty payload", async () => {
@@ -121,7 +124,6 @@ describe("Dual Driver Complete DB Functions Coverage", () => {
     });
 
     test("updateRemoteChannelSourceSeen / Error / Paused under Postgres mode", async () => {
-      process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockImplementation(async (sql) => {
         const lower = String(sql || "").toLowerCase();
         if (lower.includes("select")) {
@@ -145,7 +147,6 @@ describe("Dual Driver Complete DB Functions Coverage", () => {
     });
 
     test("getCurrentRemoteChannelQueueItemId, skipCurrentRemoteChannelQueueItem, skipAllRemoteChannelQueueItems under Postgres mode", async () => {
-      process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockImplementation(async (sql) => {
         const lower = String(sql || "").toLowerCase();
         if (lower.includes("select")) {
@@ -169,7 +170,6 @@ describe("Dual Driver Complete DB Functions Coverage", () => {
     });
 
     test("getRemoteChannelProviderState and setRemoteChannelProviderState under Postgres mode", async () => {
-      process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockImplementation(async (sql) => {
         const lower = String(sql || "").toLowerCase();
         if (lower.includes("select")) {
@@ -188,7 +188,6 @@ describe("Dual Driver Complete DB Functions Coverage", () => {
     });
 
     test("enqueueRemoteChannelQueueItem and getRemoteChannelQueueSummary under Postgres mode", async () => {
-      process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockImplementation(async (sql) => {
         const lower = String(sql || "").toLowerCase();
         if (
@@ -221,7 +220,6 @@ describe("Dual Driver Complete DB Functions Coverage", () => {
     });
 
     test("queue lifecycle functions (releaseStale, claimNext, markDone, markSkipped, markRetry, purgeOld) under Postgres mode", async () => {
-      process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockImplementation(async (sql) => {
         const lower = String(sql || "").toLowerCase();
         if (lower.includes("select q.id")) {
@@ -252,9 +250,8 @@ describe("Dual Driver Complete DB Functions Coverage", () => {
     });
   });
 
-  describe("Message Files and Metadata Functions under Dual Drivers", () => {
+  describe("Message Files and Metadata Functions under Postgres mode", () => {
     test("createMessageFiles, findMessageFileById, listMessageFilesByMessageIds, listMessageFilesNeedingMetadata, updateMessageFileMetadata", async () => {
-      process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockImplementation(async (sql) => {
         const lower = String(sql || "").toLowerCase();
         if (lower.includes("select") && lower.includes("chat_message_files")) {
@@ -294,9 +291,8 @@ describe("Dual Driver Complete DB Functions Coverage", () => {
     });
   });
 
-  describe("User Profile, Password, Status, and Membership Mutation Functions under Dual Drivers", () => {
+  describe("User Profile, Password, Status, and Membership Mutation Functions under Postgres mode", () => {
     test("user updates and membership functions under Postgres mode", async () => {
-      process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockResolvedValue({ rows: [], rowCount: 1 });
 
       await updateUserProfile("u1", "newname", "New Nick", "http://avatar.jpg");
@@ -318,9 +314,8 @@ describe("Dual Driver Complete DB Functions Coverage", () => {
     });
   });
 
-  describe("Push Subscriptions, Mutes, Hiding and Admin Mutations under Dual Drivers", () => {
+  describe("Push Subscriptions, Mutes, Hiding and Admin Mutations under Postgres mode", () => {
     test("push subscriptions and mutes under Postgres mode", async () => {
-      process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockImplementation(async (sql) => {
         const lower = String(sql || "").toLowerCase();
         if (lower.includes("select") && lower.includes("push_subscriptions")) {
@@ -341,7 +336,6 @@ describe("Dual Driver Complete DB Functions Coverage", () => {
     });
 
     test("admin operations (ban, deleteUser, deleteChat, clearAllMessages, resetDatabase, bootstrap) under Postgres mode", async () => {
-      process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockResolvedValue({
         rows: [{ stored_name: "f1.png" }],
         rowCount: 1,
@@ -384,7 +378,6 @@ describe("Dual Driver Complete DB Functions Coverage", () => {
     });
 
     test("dbSettings helpers under Postgres mode", async () => {
-      process.env.DB_CLIENT = "postgres";
       vi.spyOn(dbKnex, "raw").mockImplementation(async (sql) => {
         const lower = String(sql || "").toLowerCase();
         if (lower.includes("select")) {

@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeAll } from "vitest";
+import { describe, expect, test, beforeAll, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,9 +7,9 @@ import path from "node:path";
 // Per-thread message search db layer — searchChatMessagesForUser /
 // countChatMessageSearchForUser.
 //
-// Guarantees under test (SQLite driver):
+// Guarantees under test (Postgres driver):
 //   * matches message text from BOTH sides, newest first, with sender identity
-//   * matches are case-insensitive (mirrors the PostgreSQL lower() path)
+//   * matches are case-insensitive (lower() path)
 //   * single characters and numbers are valid search terms
 //   * attachment file names match too (message with empty body still found)
 //   * LIKE wildcards (% _) are matched LITERALLY, not as patterns
@@ -19,10 +19,11 @@ import path from "node:path";
 //   * offset/limit pagination + count agree
 // ─────────────────────────────────────────────────────────────────────────────
 
-// The sandbox/host may leak Postgres env vars; this suite is SQLite-only.
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("chatSearch");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-chatsearch-"));
 
 const {
@@ -48,14 +49,16 @@ const FILE = (name, mime = "application/pdf") => ({
   sizeBytes: 1234,
 });
 
-describe("per-thread message search (db layer)", () => {
-  const aliceId = createUser("search-alice", "hash", "Alice", null, null, {
-    role: "user",
-  });
-  const bobId = createUser("search-bob", "hash", "Bob", null, null, {
-    role: "user",
-  });
+// Postgres mode: every db.js call returns a Promise — user creation is
+// hoisted to top-level await so the describe scope has real ids.
+const aliceId = await createUser("search-alice", "hash", "Alice", null, null, {
+  role: "user",
+});
+const bobId = await createUser("search-bob", "hash", "Bob", null, null, {
+  role: "user",
+});
 
+describe("per-thread message search (db layer)", () => {
   let chatId;
   beforeAll(async () => {
     chatId = await sync(createChat(null, "dm"));

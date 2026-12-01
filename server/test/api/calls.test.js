@@ -60,14 +60,50 @@ describe("/api/calls endpoints", () => {
       expect(res.status).toBe(401);
     });
 
-    it("returns 200 with ICE server list when authenticated", async () => {
+    it("returns 200 with the configured ICE server list when authenticated", async () => {
       const res = await request(app)
         .get("/api/calls/ice-servers")
         .set("Cookie", "sid=alice-token");
       expect(res.status).toBe(200);
       expect(Array.isArray(res.body)).toBe(true);
-      expect(res.body.length).toBeGreaterThan(0);
-      expect(res.body[0]).toHaveProperty("urls");
+      // Self-hosting rule: with no TURN/STUN configured the list is EMPTY —
+      // the app must never hand a third-party STUN endpoint to the browser.
+      expect(res.body).toEqual([]);
+    });
+
+    it("serves the self-hosted TURN/STUN configuration when set in env", async () => {
+      const previousStun = process.env.TURN_STUN_URL;
+      const previousTurn = process.env.TURN_URL;
+      process.env.TURN_STUN_URL = "stun:coturn.example.internal:3478";
+      process.env.TURN_URL = "turn:coturn.example.internal:3478";
+      try {
+        const configured = makeApp({
+          userStore: makeUserStore([
+            ALICE,
+            { id: BOB_ID, username: "bob", nickname: "Bob", avatar_url: "" },
+          ]),
+          deps: {
+            findChatById: vi.fn((id) => (id === CHAT_ID ? chat : null)),
+            isMember: vi.fn(),
+            listChatMembers: vi.fn(),
+            emitSseEvent,
+          },
+        });
+        configured.sessionStore.createSession(ALICE_ID, "ice-token");
+        const res = await request(configured.app)
+          .get("/api/calls/ice-servers")
+          .set("Cookie", "sid=ice-token");
+        expect(res.status).toBe(200);
+        expect(res.body[0]).toEqual({ urls: "stun:coturn.example.internal:3478" });
+        expect(res.body[1]).toMatchObject({
+          urls: "turn:coturn.example.internal:3478",
+        });
+      } finally {
+        if (previousStun === undefined) delete process.env.TURN_STUN_URL;
+        else process.env.TURN_STUN_URL = previousStun;
+        if (previousTurn === undefined) delete process.env.TURN_URL;
+        else process.env.TURN_URL = previousTurn;
+      }
     });
   });
 

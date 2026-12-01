@@ -81,5 +81,34 @@ export default function UserRoleBadge({ role, size = 15, className = "" }) {
     );
   }
 
+  if (normalizedRole === "ai") {
+    return (
+      <Tooltip label="AI Assistant" className={`shrink-0 ${className}`}>
+        <span className="inline-flex shrink-0 items-center" role="img" aria-label="AI Assistant">
+          {/*
+            Bot head — lucide Bot paths filled with violet, white face details.
+            Rendered for the synthetic `ai-assistant` user (users.role = 'ai',
+            ticket AI layer): the badge that marks an AI-written message.
+          */}
+          <svg
+            width={size}
+            height={size}
+            viewBox="0 0 24 24"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
+            fill="none"
+          >
+            <rect x="4" y="8" width="16" height="12" rx="3" fill="#a855f7" className="dark:fill-purple-400" />
+            <path d="M12 8V4h-4" stroke="#a855f7" strokeWidth="2" strokeLinecap="round" className="dark:stroke-purple-400" />
+            <path d="M2 14h2" stroke="#a855f7" strokeWidth="2" strokeLinecap="round" className="dark:stroke-purple-400" />
+            <path d="M20 14h2" stroke="#a855f7" strokeWidth="2" strokeLinecap="round" className="dark:stroke-purple-400" />
+            <path d="M9 13v2" stroke="white" strokeWidth="2" strokeLinecap="round" />
+            <path d="M15 13v2" stroke="white" strokeWidth="2" strokeLinecap="round" />
+          </svg>
+        </span>
+      </Tooltip>
+    );
+  }
+
   return null;
 }

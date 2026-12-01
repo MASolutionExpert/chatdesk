@@ -1,10 +1,11 @@
 // ═══════════════════════════════════════════════════════════════════════════
 // Support performance report — pure aggregation layer.
 //
-// Deliberately driver-neutral and I/O-free: `server/db.js` fetches the raw
-// rows (chats, messages, tickets, users, departments) from SQLite or
-// PostgreSQL and hands them here; every metric is computed in plain JS so
-// both database backends produce identical numbers.
+// Deliberately I/O-free: `server/db.js` fetches the raw rows (chats,
+// messages, tickets, users, departments) from PostgreSQL and hands them here;
+// every metric is computed in plain JS so the numbers stay testable and
+// deterministic. Chat messages arrive newest-first (created_at DESC, id DESC)
+// from the db layer, so same-second rows classify consistently.
 //
 // Metric definitions (all ranges inclusive, evaluated on UTC timestamps):
 //   conversations        support chats of the department CREATED in the range
@@ -55,8 +56,8 @@
 
 const STAFF_ROLES = new Set(["operator", "owner"]);
 
-// SQLite's `datetime('now')` yields "YYYY-MM-DD HH:MM:SS" (UTC, no zone);
-// Postgres rows and newer SQLite writes carry ISO strings. Normalize both to
+// Legacy rows carry "YYYY-MM-DD HH:MM:SS" (UTC, no zone — the historical
+// app-layer write format); newer rows carry ISO strings. Normalize both to
 // epoch milliseconds so mixed-format columns compare correctly.
 function parseTime(value) {
   if (value === null || value === undefined || value === "") return null;
@@ -65,7 +66,7 @@ function parseTime(value) {
   }
   let text = String(value).trim();
   if (!text) return null;
-  // "YYYY-MM-DD HH:MM:SS(.sss)" → treat as UTC (SQLite convention).
+  // "YYYY-MM-DD HH:MM:SS(.sss)" → treat as UTC (legacy write convention).
   if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?(\.\d+)?$/.test(text)) {
     text = text.replace(" ", "T") + "Z";
   }

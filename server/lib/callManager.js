@@ -55,13 +55,34 @@ export function createCallManager(deps) {
     }
   }
 
-  const TURN_STUN_URL = env.TURN_STUN_URL || "stun:stun.l.google.com:19302";
+  // Self-hosting rule: the running app must never depend on an external
+  // online service, so there is NO hardcoded third-party STUN fallback
+  // anymore (the old stun.l.google.com default silently sent every call
+  // setup to Google). STUN comes from TURN_STUN_URL — the installer writes
+  // the self-hosted coturn server there — or is derived from the configured
+  // TURN URL's own host. An install with neither simply uses host/mDNS
+  // candidates (same-LAN calls keep working).
+  function deriveStunFromTurnUrl(turnUrl) {
+    const match = /^(?:turns?)(?::\/\/|:)([^/?#]+)/i.exec(String(turnUrl || "").trim());
+    if (!match) return "";
+    let host = match[1];
+    // Strip credentials (turn:user:pass@host:port).
+    const at = host.lastIndexOf("@");
+    if (at !== -1) host = host.slice(at + 1);
+    host = host.replace(/:\d+$/, "");
+    return host ? `stun:${host}` : "";
+  }
+
+  const TURN_STUN_URL = env.TURN_STUN_URL || deriveStunFromTurnUrl(env.TURN_URL);
   const TURN_URL = env.TURN_URL || "";
   const TURN_USERNAME = env.TURN_USERNAME || "";
   const TURN_CREDENTIAL = env.TURN_CREDENTIAL || "";
 
   function getIceServers() {
-    const servers = [{ urls: TURN_STUN_URL }];
+    const servers = [];
+    if (TURN_STUN_URL) {
+      servers.push({ urls: TURN_STUN_URL });
+    }
     if (TURN_URL) {
       servers.push({
         urls: TURN_URL,
@@ -334,6 +355,45 @@ export function createCallManager(deps) {
       : call.callerUsername;
   }
 
+  // Shared startCall decision for an existing call in the target chat:
+  // - ringing + same caller -> resume the ring (200)
+  // - stale -> force-end it and proceed with the new call (done=false)
+  // - otherwise -> 409 "already in progress"
+  // Extracted so startCall can re-run the exact same decision after its
+  // awaits, closing the check-then-set race window (see startCall below).
+  function resolveExistingCallDecision(key, user) {
+    const existingCall = activeCalls.get(key);
+    if (!existingCall) {
+      return { done: false, result: null };
+    }
+    // A redial from the same caller while the ring is still up (e.g. the
+    // caller's browser refreshed mid-ring and lost the call screen):
+    // resume the same ring instead of a scary 409 -> "Call failed".
+    const sameCaller =
+      String(existingCall.callerUsername).toLowerCase() ===
+      String(user.username).toLowerCase();
+    if (existingCall.status === "ringing" && sameCaller) {
+      return { done: true, result: { status: 200, call: existingCall } };
+    }
+    // A stale entry (participants gone, or an ancient leftover) must not
+    // poison the chat forever — take it over.
+    if (isCallStale(existingCall)) {
+      forceEndCall(existingCall, {
+        logStatus:
+          existingCall.status === "ringing" ? "missed" : "connected",
+        durationSeconds:
+          existingCall.status === "ringing"
+            ? null
+            : secondsSinceStart(existingCall),
+      });
+      return { done: false, result: null };
+    }
+    return {
+      done: true,
+      result: { status: 409, error: "Call already in progress in this chat" },
+    };
+  }
+
   async function startCall({ user, chatId, type = "voice" }) {
     if (!user?.username) {
       return { status: 401, error: "Not authenticated" };
@@ -366,31 +426,22 @@ export function createCallManager(deps) {
     }
 
     const key = normalizedChatId.toLowerCase();
-    const existingCall = activeCalls.get(key);
-    if (existingCall) {
-      // A redial from the same caller while the ring is still up (e.g. the
-      // caller's browser refreshed mid-ring and lost the call screen):
-      // resume the same ring instead of a scary 409 -> "Call failed".
-      const sameCaller =
-        String(existingCall.callerUsername).toLowerCase() ===
-        String(user.username).toLowerCase();
-      if (existingCall.status === "ringing" && sameCaller) {
-        return { status: 200, call: existingCall };
-      }
-      // A stale entry (participants gone, or an ancient leftover) must not
-      // poison the chat forever — take it over.
-      if (isCallStale(existingCall)) {
-        forceEndCall(existingCall, {
-          logStatus:
-            existingCall.status === "ringing" ? "missed" : "connected",
-          durationSeconds:
-            existingCall.status === "ringing"
-              ? null
-              : secondsSinceStart(existingCall),
-        });
-      } else {
-        return { status: 409, error: "Call already in progress in this chat" };
-      }
+    const decision = resolveExistingCallDecision(key, user);
+    if (decision.done) {
+      return decision.result;
+    }
+
+    // A caller with two devices/chats must not start overlapping calls as
+    // caller (the callee-busy check below only covered the receiving side).
+    // At this point any same-chat ring for this caller was resolved above,
+    // so an active call found here is necessarily in a DIFFERENT chat.
+    const callerBusyCall = findActiveCallForUser(user.username);
+    if (callerBusyCall) {
+      return {
+        status: 409,
+        error: "You are busy — already in another call.",
+        code: "caller_busy",
+      };
     }
 
     const members =
@@ -425,6 +476,19 @@ export function createCallManager(deps) {
         error: "The person you are calling is busy.",
         code: "callee_busy",
       };
+    }
+
+    // Re-run the existing-call decision right before the synchronous
+    // check-then-set: between the initial check and here we awaited
+    // (listChatMembers, findUserById), so a simultaneous start from the
+    // other side of the DM (or a redial from another device) may have
+    // created a call meanwhile. Without this re-check the loser would
+    // overwrite the winner's entry and orphan its ring. activeCalls is
+    // in-memory single-process, so keeping the window synchronous is
+    // sufficient.
+    const redecision = resolveExistingCallDecision(key, user);
+    if (redecision.done) {
+      return redecision.result;
     }
 
     const call = {
@@ -670,6 +734,20 @@ export function createCallManager(deps) {
     return { status: 200, ok: true };
   }
 
+  // Signal relay allowlist: the only payload keys a call participant may
+  // push to their peer. Derived from what callManager's own call flow puts
+  // into signal payloads (offer/answer SDP, ICE candidates, camera and
+  // screen-share state — see the /api/calls routes and the WS gateway's
+  // call_signal action). Without it, `...payload` used to spread AFTER
+  // type/chatId, so a participant could override the envelope and forge
+  // arbitrary realtime events (e.g. `{type:'chat_message', username:'ceo'}`).
+  const ALLOWED_SIGNAL_KEYS = new Set([
+    "sdp",
+    "candidate",
+    "cameraOff",
+    "sharing",
+  ]);
+
   async function relaySignal({ user, chatId, signalType, payload = {} }) {
     if (!user?.username) {
       return { status: 401, error: "Not authenticated" };
@@ -686,10 +764,19 @@ export function createCallManager(deps) {
 
     const peer = peerUsernameOf(call, user.username);
     if (typeof emitToUser === "function" && peer) {
+      // Spread the (allowlisted) payload FIRST so the event envelope always
+      // wins — the wire format stays exactly what the client's signal
+      // handlers expect: { type, chatId, ...signalKeys }.
+      const filteredPayload = {};
+      for (const [signalKey, signalValue] of Object.entries(payload || {})) {
+        if (ALLOWED_SIGNAL_KEYS.has(signalKey)) {
+          filteredPayload[signalKey] = signalValue;
+        }
+      }
       emitToUser(peer, {
+        ...filteredPayload,
         type: `call:${signalType}`,
         chatId: call.chatId,
-        ...payload,
       });
     }
 

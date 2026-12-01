@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, afterAll } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,9 +22,11 @@ import path from "node:path";
 //     table)
 // ─────────────────────────────────────────────────────────────────────────────
 
-process.env.DB_CLIENT = "sqlite3";
-delete process.env.DATABASE_URL;
-delete process.env.POSTGRES_URL;
+import { setupPgTestDb, dropPgTestDb } from "../helpers/pgTestDb.js";
+const __pgDb = await setupPgTestDb("userSearch");
+afterAll(async () => {
+  await dropPgTestDb(__pgDb);
+});
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-usersearch-"));
 
 const {
@@ -39,9 +41,13 @@ const {
 const sync = (value) =>
   value && typeof value.then === "function" ? Promise.resolve(value) : value;
 
+// Postgres mode: every db.js call returns a Promise — user creation is
+// hoisted to top-level await so the describe scopes have real ids.
+const aliceId = await createUser("alice", "hash", "Alice Cooper", null, null, { role: "user" });
+const bobId = await createUser("bob", "hash", "Bob", null, null, { role: "user" });
+const viewerId = await createUser("viewer", "hash", "Viewer", null, null, { role: "user" });
+
 describe("searchUsers", () => {
-  const aliceId = createUser("alice", "hash", "Alice Cooper", null, null, { role: "user" });
-  const bobId = createUser("bob", "hash", "Bob", null, null, { role: "user" });
 
   test("finds a user by exact username", async () => {
     const rows = await sync(searchUsers("bob", "alice"));
@@ -92,8 +98,6 @@ describe("searchUsers", () => {
 });
 
 describe("searchPublicGroups / searchPublicChannels", () => {
-  const viewerId = createUser("viewer", "hash", "Viewer", null, null, { role: "user" });
-
   test("finds a public group with a mixed-case name, lowercase query", async () => {
     const chatId = await sync(
       createChat("Support Team", "group", { groupUsername: "support-team" }),

@@ -131,7 +131,7 @@ and operator performance with a precise time filter (from/to dates, plus
 Today / Last 7 days / Last 30 days / All-time presets).
 
 Every number is computed **server-side** (`GET /api/admin/support/report`),
-so SQLite and PostgreSQL installations report identical figures. Metrics:
+against the PostgreSQL database. Metrics:
 
 | Metric | Definition |
 | --- | --- |
@@ -158,6 +158,70 @@ the department summary.
 
 > گزارش عملکرد دپارتمان — با کلیک روی نام هر دپارتمان در خلاصهٔ میز خدمت، صفحهٔ اختصاصی آن دپارتمان باز می‌شود: فهرست اپراتورها، خلاصهٔ وضعیت و عملکرد آن‌ها، و یک پنل گزارش‌گیری استاندارد با فیلتر زمانی دقیق (از/تا + میان‌برهای امروز، ۷ روز، ۳۰ روز و همهٔ زمان‌ها). «میانگین اولین پاسخ» در همان بازهٔ انتخابی سمت سرور محاسبه می‌شود: برای هر اپراتور، میانگین فاصلهٔ «اولین پاسخ منهای زمان ایجاد تیکت» روی تیکت‌هایی که خودش اولین پاسخ را نوشته است (نمونه به اپراتوری تعلق می‌گیرد که واقعاً اولین پاسخ را داده، نه اپراتوری که تیکت هنگام ایجاد به او تخصیص یافته؛ اگر نویسندهٔ اولین پاسخ در فهرست اپراتورهای دپارتمان نباشد، نمونه به اپراتور ثبت‌شدهٔ روی تیکت برمی‌گردد)؛ و در خلاصهٔ دپارتمان، میانگین روی تمام تیکت‌های پاسخ‌داده‌شدهٔ بازه (میانگین عملکرد همهٔ اپراتورها). تیکت‌های بدون پاسخ در میانگین نمی‌آیند و تعداد «اولین پاسخ‌ها» روی کارت هر اپراتور نشان می‌دهد میانگین بر اساس چند تیکت است. کارت هر اپراتور نُه شاخص فردی را نشان می‌دهد؛ تفکیک پیام‌های پشتیبانی/مشتری فقط در خلاصهٔ دپارتمان نمایش داده می‌شود.
 
+## AI assistant (optional RAG layer inside the tickets)
+
+The owner can put a **minimal, low-resource AI assistant** (qragy-style RAG)
+in front of the operators. When enabled from **Admin → AI Assistant**:
+
+- **Fair routing stays exactly as before**: the ticket is assigned to a human
+  operator at creation (`pickOperatorForDepartment`), the operator is a chat
+  member from the first message and watches the thread live — seeing the
+  whole customer↔AI history. The AI layer only decides WHO ANSWERS FIRST.
+- The assistant (synthetic `ai-assistant` user, role `ai`, violet bot badge)
+  posts the configurable **welcome message** automatically as the first
+  message of every new **or reopened** ticket — it never consumes AI tokens
+  (posted straight from the configuration, no LLM call) and never counts
+  against the quota — then answers from the owner-curated **knowledge base**
+  only.
+- The AI session ends (`tickets.ai_active` → 0, migration 051) the moment:
+  - **the assigned operator replies** (their message IS the handover — they
+    take the mic, the assistant steps down immediately),
+  - nothing in the knowledge base is similar enough (cosine similarity below
+    the configured threshold — a minimal CRAG gate: the assistant hands off
+    instead of guessing),
+  - the model itself answers `[[ESCALATE]]` (it is instructed to do so for
+    account-specific issues, complaints, or explicit human-support requests),
+  - the customer presses **"Request human support"** in the ticket strip
+    (`POST /api/support/tickets/:chatId/escalate`) — the assigned operator is
+    notified exactly like any other new message in their chats (unread badge
+    + push),
+  - the per-session AI reply quota (`maxAiMessages`) runs out, or
+  - the ticket is referred or closed.
+- A **closed-then-reopened ticket repeats the whole flow**: fresh session,
+  welcome message again, quota reset (`tickets.ai_replies` → 0).
+
+**Provider (BYOK).** Any OpenAI-compatible endpoint works — OpenAI,
+OpenRouter, Groq, Ollama, LM Studio, vLLM — configured with base URL, API
+key, chat model and embedding model. The server calls `/chat/completions` and
+`/embeddings` with raw `fetch()` (zero new dependencies); the key is stored
+server-side and never returned to the browser (masked to its last 4
+characters). An unconfigured or failing provider degrades safely: the ticket
+is handed to the assigned operator instead of the AI going silent.
+
+**Knowledge base.** Two content shapes, managed in the same tab:
+
+- **Q&A pairs** — entered directly or imported;
+- **Documents** — uploaded `.txt`/`.md` files (split into ~800-character
+  chunks) and `.csv` (a `question,answer` header makes each row a Q&A pair;
+  any other CSV is treated as text) and `.json` (an array of
+  `{question, answer}` objects). Max 2 MB per file; the first 400
+  rows/chunks per file are embedded. Text is embedded through the configured
+  embedding endpoint and ranked in-process with cosine similarity — no vector
+  database, no extra services.
+
+A **pipeline test** box runs retrieval + the model + the escalation gate for
+real (without posting to any ticket) so the owner can verify the credentials
+and knowledge quality before enabling the layer.
+
+Storage: knowledge rows live in the `ai_knowledge` table (migration
+`050-ai-knowledge`); the AI session state lives on the ticket row
+(`tickets.ai_active` / `tickets.ai_replies`, migration `051-ticket-ai-state`);
+the configuration (toggle, welcome message, quota, provider, threshold) lives
+in the `app_settings` KV store under `ticket_ai_config`. All three are
+included in regular database backups.
+
+> دستیار هوشمند تیکت (اختیاری): با فعال‌کردن تب «AI Assistant» در پنل مدیریت، مسیریابی عادلانه **دقیقاً مثل قبل** اجرا می‌شود — تیکت از همان ابتدا به اپراتور انسانی سپرده می‌شود، اپراتور عضو چت است و کل گفت‌وگوی مشتری و هوش مصنوعی را زنده می‌بیند. هوش مصنوعی فقط «اولین پاسخ‌دهنده» است: پیام خوشامد به‌صورت خودکار و بدون هیچ مصرف توکن به‌عنوان اولین پیام هر تیکت جدید **یا بازگشایی‌شده** ارسال می‌شود و سپس دستیار فقط از مخزن دانش owner پاسخ می‌دهد (جفت‌های پرسش‌وپاسخ یا فایل‌های `.txt`/`.md` تکه‌تکه‌شده، `.csv` با سرستون `question,answer` و `.json` با آرایهٔ `{question, answer}` — حداکثر ۲ مگابایت، ۴۰۰ ردیف/قطعهٔ اول هر فایل). نشست هوش مصنوعی با **پاسخ اپراتور** (همان تحویل کار)، شباهت کسینوسی زیر حد (گیت CRAG مینیمال)، پاسخ `[[ESCALATE]]` مدل، دکمهٔ «درخواست پشتیبانی انسانی» مشتری (نوتیفیکیشن اپراتور دقیقاً مثل پیام‌های عادی)، اتمام سقف پاسخ نشست، یا ارجاع/بستن تیکت پایان می‌یابد و **بازگشایی تیکت کل چرخه را با سقف تازه از نو تکرار می‌کند**. سرویس‌دهنده BYOK است (کلید فقط سمت سرور، ماسک‌شده)؛ پیکربندی ناقص یا خطای سرویس‌دهنده به‌جای سکوت، تیکت را به اپراتور همان تیکت می‌سپارد. جدول `ai_knowledge` (مایگریشن 050)، وضعیت نشست روی ردیف تیکت (`tickets.ai_active`/`tickets.ai_replies`، مایگریشن 051) و کلید `ticket_ai_config` در KV تنظیمات، همگی در بکاپ‌ها لحاظ می‌شوند.
+
 ## Database
 
 Departments are created by migration `042-departments`:
@@ -166,5 +230,4 @@ Departments are created by migration `042-departments`:
 - `users.department_id` (operators)
 - `chats.department_id` (support conversations)
 
-It runs automatically on server boot for both SQLite and PostgreSQL, and is
-included in database backups.
+It runs automatically on server boot and is included in database backups.

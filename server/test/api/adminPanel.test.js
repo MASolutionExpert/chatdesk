@@ -211,65 +211,11 @@ describe("PostgreSQL maintenance actions", () => {
     expect(dropDatabase).not.toHaveBeenCalled();
   });
 
-  test("restores SQLite database through restoreDatabase and reloads settings", async () => {
-    const restoreDatabase = vi.fn(async () => {});
-    const loadSettings = vi.fn(async () => {});
-    const broadcastAll = vi.fn();
-    const { app } = makeAdminApp({
-      restoreDatabase,
-      loadSettings,
-      broadcastAll,
-    });
-
-    const validHeader = Buffer.from("SQLite format 3\0");
-    const mockDbBuffer = Buffer.concat([validHeader, Buffer.alloc(100)]);
-
-    const res = await request(app)
-      .post("/api/admin/maintenance/restore")
-      .set("Cookie", "sid=admin-session")
-      .attach("database", mockDbBuffer, "backup.db");
-
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual({ ok: true });
-    expect(restoreDatabase).toHaveBeenCalledWith(expect.any(Buffer));
-    expect(loadSettings).toHaveBeenCalled();
-    expect(broadcastAll).toHaveBeenCalledWith({ type: "session_revoked" });
-  });
-
-  test("cleans up stale WAL and SHM files in SQLite restore fallback", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "chatdesk-admin-restore-"));
-    temporaryPaths.push(tempDir);
-    const dbPath = path.join(tempDir, "chatdesk.db");
-    const walPath = `${dbPath}-wal`;
-    const shmPath = `${dbPath}-shm`;
-    fs.writeFileSync(dbPath, "OLD_DB");
-    fs.writeFileSync(walPath, "OLD_WAL");
-    fs.writeFileSync(shmPath, "OLD_SHM");
-
-    const reloadDatabase = vi.fn();
-    const { app } = makeAdminApp({
-      dataDir: tempDir,
-      fs,
-      path,
-      restoreDatabase: null,
-      reloadDatabase,
-    });
-
-    const validHeader = Buffer.from("SQLite format 3\0");
-    const newDbBuffer = Buffer.concat([validHeader, Buffer.from("NEW_RESTORED_DB")]);
-
-    const res = await request(app)
-      .post("/api/admin/maintenance/restore")
-      .set("Cookie", "sid=admin-session")
-      .attach("database", newDbBuffer, "backup.db");
-
-    expect(res.status).toBe(200);
-    expect(res.body).toEqual({ ok: true });
-    expect(fs.existsSync(walPath)).toBe(false);
-    expect(fs.existsSync(shmPath)).toBe(false);
-    expect(fs.readFileSync(dbPath)).toEqual(newDbBuffer);
-    expect(reloadDatabase).toHaveBeenCalled();
-  });
+  // The two legacy-restore tests ("restores the database through
+  // restoreDatabase..." and "cleans up stale WAL and SHM files...") were
+  // dropped with the legacy file-based client — Postgres restore is
+  // offline-only and stays covered by "keeps destructive PostgreSQL restore
+  // and deletion offline-only" above.
 });
 describe("async PostgreSQL admin dependencies", () => {
   test("/api/admin/chats awaits the async chat list result", async () => {
@@ -389,5 +335,69 @@ describe("POST /api/admin/users verified status", () => {
     } finally {
       userEvents.off("user:created", handler);
     }
+  });
+});
+
+// ─── Stage 3 Medium (review F7): live session-revocation signals ──────────────
+
+describe("POST /api/admin/users/:id/ban — live revocation signal (F7)", () => {
+  function makeBanApp(extraDeps = {}) {
+    return makeAdminApp({
+      emitSseEvent: vi.fn(),
+      adminBanUser: () => {},
+      ...extraDeps,
+    });
+  }
+
+  test("banning a user emits session_revoked with reason 'banned' (mirrors the CLI ban path)", async () => {
+    const emitSseEvent = vi.fn();
+    const { app } = makeBanApp({ emitSseEvent });
+
+    const res = await request(app)
+      .post("/api/admin/users/b0000000-0000-4000-8000-000000000002/ban")
+      .set("Cookie", "sid=admin-session")
+      .send({ banned: true });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(emitSseEvent).toHaveBeenCalledWith(
+      "bob",
+      expect.objectContaining({ type: "session_revoked", reason: "banned" }),
+    );
+  });
+
+  test("unbanning does not emit session_revoked", async () => {
+    const emitSseEvent = vi.fn();
+    const { app } = makeBanApp({ emitSseEvent });
+
+    const res = await request(app)
+      .post("/api/admin/users/b0000000-0000-4000-8000-000000000002/ban")
+      .set("Cookie", "sid=admin-session")
+      .send({ banned: false });
+
+    expect(res.status).toBe(200);
+    expect(emitSseEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/admin/users/:id/reset-password — live revocation signal (F7)", () => {
+  test("resetting a password emits session_revoked with reason 'password_reset'", async () => {
+    const emitSseEvent = vi.fn();
+    const { app } = makeAdminApp({
+      emitSseEvent,
+      adminBanUser: () => {},
+    });
+
+    const res = await request(app)
+      .post("/api/admin/users/b0000000-0000-4000-8000-000000000002/reset-password")
+      .set("Cookie", "sid=admin-session")
+      .send({ password: "newpass123" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.ok).toBe(true);
+    expect(emitSseEvent).toHaveBeenCalledWith(
+      "bob",
+      expect.objectContaining({ type: "session_revoked", reason: "password_reset" }),
+    );
   });
 });

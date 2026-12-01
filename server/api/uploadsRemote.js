@@ -8,6 +8,27 @@ import { ensureBucketCorsForRequest } from "../lib/bucketCors.js";
 import { resolveWebhookCallbackUrl } from "../lib/webhookUrl.js";
 import { resolveThumbUrl } from "../lib/thumbUrl.js";
 import { readEnvBool } from "../settings/env.js";
+import {
+  resolveServedUploadContentType,
+  shouldServeInline,
+} from "../lib/uploadContentTypes.js";
+
+/**
+ * Timing-safe comparison of the incoming webhook secret header against the
+ * configured secret. Both sides are hashed with SHA-256 first so the compared
+ * buffers always have equal length (timingSafeEqual throws on length
+ * mismatch) and so leaking the secret length via early termination is not
+ * possible.
+ */
+export function webhookSecretMatches(headerSecret, expectedSecret) {
+  if (typeof expectedSecret !== "string" || expectedSecret.length === 0) {
+    return false;
+  }
+  const provided = typeof headerSecret === "string" ? headerSecret : "";
+  const providedHash = crypto.createHash("sha256").update(provided, "utf8").digest();
+  const expectedHash = crypto.createHash("sha256").update(expectedSecret, "utf8").digest();
+  return crypto.timingSafeEqual(providedHash, expectedHash);
+}
 
 export function registerRemoteUploadRoutes(app, deps) {
   const {
@@ -38,6 +59,8 @@ export function registerRemoteUploadRoutes(app, deps) {
       null,
     requireSession,
     getSessionFromRequest,
+    findMessageById = deps.findMessageById,
+    isMember = deps.isMember,
     storageEncryption = defaultStorageEncryption,
     enqueueVideoTranscodeJob = deps.enqueueVideoTranscodeJob,
     listMessageFilesByMessageIds = deps.listMessageFilesByMessageIds,
@@ -103,6 +126,21 @@ export function registerRemoteUploadRoutes(app, deps) {
     handler: (_req, res) =>
       res.status(429).json({ error: "Too many upload requests. Please slow down." }),
   });
+
+  const loadMessageForOwnershipCheck = async (messageId) => {
+    let message = null;
+    if (typeof findMessageById === "function") {
+      const raw = findMessageById(messageId);
+      message = raw && typeof raw.then === "function" ? await raw : raw;
+    }
+    if (!message && typeof adminGetRow === "function") {
+      const raw = callAdminGetRow(
+        dbKnex("chat_messages").select("id", "user_id").where("id", messageId).first(),
+      );
+      message = raw && typeof raw.then === "function" ? await raw : raw;
+    }
+    return message;
+  };
 
   // POST /api/uploads/presign
   app.post("/api/uploads/presign", presignRateLimiter, async (req, res) => {
@@ -220,7 +258,11 @@ export function registerRemoteUploadRoutes(app, deps) {
           try {
             recordPendingPresignedUpload({
               storageKey: finalStorageKey,
-              userId: session?.userId || null,
+              // Session shape: getSessionCombined returns the users row — the
+              // user id is `session.id` (session.userId only exists in test
+              // harnesses). Binding the key to its issuer is what lets the
+              // message-upload endpoint reject other users' keys.
+              userId: session?.userId ?? session?.id ?? null,
             });
           } catch (_) {}
         } else if (typeof adminRun === "function") {
@@ -228,7 +270,7 @@ export function registerRemoteUploadRoutes(app, deps) {
             callAdminRun(
               dbKnex("pending_presigned_uploads").insert({
                 storage_key: finalStorageKey,
-                user_id: session?.userId || null,
+                user_id: session?.userId ?? session?.id ?? null,
                 created_at: new Date().toISOString(),
               }),
             );
@@ -254,6 +296,26 @@ export function registerRemoteUploadRoutes(app, deps) {
       deps.MESSAGE_FILE_LIMITS?.maxFileSizeBytes ||
       (deps.getSetting ? deps.getSetting("FILE_UPLOAD_MAX_SIZE") : null) ||
       100 * 1024 * 1024;
+
+    // Security: a caller-supplied messageId must be the caller's OWN message.
+    // The route previously created chat_message_files rows on any messageId,
+    // letting any user inject attachments into anyone's message. The real
+    // client flow never sends messageId here (files are attached via
+    // POST /api/messages/upload with server-validated storage keys), so a
+    // strict ownership rule is safe; the check fails closed when the message
+    // cannot be loaded.
+    if (messageId) {
+      const targetMessage = await loadMessageForOwnershipCheck(messageId);
+      const sessionUserId = session?.userId ?? session?.id ?? session?.user_id ?? null;
+      const ownerMatches =
+        targetMessage &&
+        targetMessage.user_id != null &&
+        sessionUserId != null &&
+        String(targetMessage.user_id) === String(sessionUserId);
+      if (!ownerMatches) {
+        return res.status(403).json({ error: "Access denied." });
+      }
+    }
 
     if (!size || size <= 0 || size > maxLimit) {
       return res
@@ -347,7 +409,7 @@ export function registerRemoteUploadRoutes(app, deps) {
         try {
           recordPendingPresignedUpload({
             storageKey: finalStorageKey,
-            userId: session?.userId || null,
+            userId: session?.userId ?? session?.id ?? null,
           });
         } catch (_) {}
       } else if (typeof adminRun === "function") {
@@ -355,7 +417,7 @@ export function registerRemoteUploadRoutes(app, deps) {
           callAdminRun(
             dbKnex("pending_presigned_uploads").insert({
               storage_key: finalStorageKey,
-              user_id: session?.userId || null,
+              user_id: session?.userId ?? session?.id ?? null,
               created_at: new Date().toISOString(),
             }),
           );
@@ -507,6 +569,12 @@ export function registerRemoteUploadRoutes(app, deps) {
 
   // GET /api/uploads/thumbs/:fileId — serves video thumbnails.
   app.get("/api/uploads/thumbs/:fileId", async (req, res) => {
+    // Security: thumbnails must only be readable by members of the chat the
+    // parent message lives in — the route previously served (and decrypted)
+    // any file row to ANY unauthenticated caller.
+    const session = await authenticateSession(req, res);
+    if (!session) return;
+
     const fileId = req.params?.fileId;
     if (!fileId) return res.status(404).end();
 
@@ -521,8 +589,54 @@ export function registerRemoteUploadRoutes(app, deps) {
     }
     if (!file) return res.status(404).end();
 
+    const sessionUserId = session.userId ?? session.id ?? session.user_id ?? null;
+    const fileMessageId = file.message_id || file.messageId || null;
+    if (!fileMessageId) return res.status(404).end();
+
+    let message = null;
+    if (typeof findMessageById === "function") {
+      const rawMessage = findMessageById(fileMessageId);
+      message =
+        rawMessage && typeof rawMessage.then === "function"
+          ? await rawMessage
+          : rawMessage;
+    }
+    if (!message && typeof adminGetRow === "function") {
+      const rawMessage = callAdminGetRow(
+        dbKnex("chat_messages").where("id", fileMessageId).first(),
+      );
+      message =
+        rawMessage && typeof rawMessage.then === "function"
+          ? await rawMessage
+          : rawMessage;
+    }
+    const chatId = message?.chat_id || message?.chatId || null;
+    if (!chatId) return res.status(404).end();
+
+    // Chat membership gates the thumbnail. The instance owner (and staff
+    // moderation roles) may inspect any chat's media without membership.
+    const staffRoles = new Set(["owner", "admin"]);
+    const sessionRole = String(session.role || "").toLowerCase();
+    if (!staffRoles.has(sessionRole)) {
+      if (typeof isMember !== "function") {
+        return res.status(403).end();
+      }
+      const rawIsMember = isMember(chatId, sessionUserId);
+      const memberCheck =
+        rawIsMember && typeof rawIsMember.then === "function"
+          ? await rawIsMember
+          : rawIsMember;
+      if (!memberCheck) return res.status(403).end();
+    }
+
     const thumbKey = file.thumb_storage_key || file.thumbStorageKey;
     if (!thumbKey) return res.status(404).end();
+
+    // Security: reject traversal-shaped keys outright — thumb keys must stay
+    // inside the upload root. Combined with the resolved-path containment
+    // check below, a poisoned thumb_storage_key can no longer read arbitrary
+    // server files (e.g. "../secret.env" or "/etc/passwd").
+    if (String(thumbKey).includes("..")) return res.status(404).end();
 
     const enc = storageEncryption || defaultStorageEncryption;
     const sendJpeg = (buf) => {
@@ -537,14 +651,31 @@ export function registerRemoteUploadRoutes(app, deps) {
 
     // Local disk first (covers local-driver deployments).
     const localPaths = [];
+    const resolvedRoot =
+      depUploadRootDir && depPath && typeof depPath.resolve === "function"
+        ? depPath.resolve(depUploadRootDir)
+        : null;
+    const isInsideUploadRoot = (candidate) => {
+      if (!resolvedRoot || !depPath || typeof depPath.resolve !== "function") {
+        return false;
+      }
+      const resolved = depPath.resolve(candidate);
+      return resolved === resolvedRoot || resolved.startsWith(resolvedRoot + depPath.sep);
+    };
     if (depUploadRootDir && depPath && typeof depPath.join === "function") {
-      localPaths.push(depPath.join(depUploadRootDir, String(thumbKey)));
+      const joined = depPath.join(depUploadRootDir, String(thumbKey));
+      if (isInsideUploadRoot(joined)) {
+        localPaths.push(joined);
+      }
       const base =
         typeof depPath.basename === "function"
           ? depPath.basename(String(thumbKey))
           : String(thumbKey).split("/").pop();
       if (base && base !== String(thumbKey)) {
-        localPaths.push(depPath.join(depUploadRootDir, base));
+        const baseJoined = depPath.join(depUploadRootDir, base);
+        if (isInsideUploadRoot(baseJoined)) {
+          localPaths.push(baseJoined);
+        }
       }
     }
     for (const candidate of localPaths) {
@@ -583,14 +714,26 @@ export function registerRemoteUploadRoutes(app, deps) {
   app.post("/api/uploads/webhook/processed", async (req, res) => {
     const expectedSecret =
       deps.webhookSecret !== undefined ? deps.webhookSecret : webhookSecret;
-    if (expectedSecret) {
-      const headerSecret = req.headers["x-chatdesk-webhook-secret"];
-      if (headerSecret !== expectedSecret) {
-        console.warn(
-          `[uploads] Rejected webhook for file ${req.body?.fileId ?? "unknown"}: invalid webhook secret.`,
-        );
-        return res.status(401).json({ error: "Unauthorized webhook request." });
-      }
+    // Fail CLOSED when no secret is configured: this callback lets the caller
+    // mark files as processed and inject storage/thumb keys, so an
+    // unauthenticated caller must never be able to reach it. An unset secret
+    // used to fall through to full access.
+    if (!expectedSecret) {
+      console.warn(
+        "[uploads] Rejected webhook for file " +
+          (req.body?.fileId ?? "unknown") +
+          ": WEBHOOK_SECRET is not configured on this server.",
+      );
+      return res
+        .status(503)
+        .json({ error: "Webhook secret is not configured on this server." });
+    }
+    const headerSecret = req.headers["x-chatdesk-webhook-secret"];
+    if (!webhookSecretMatches(headerSecret, expectedSecret)) {
+      console.warn(
+        `[uploads] Rejected webhook for file ${req.body?.fileId ?? "unknown"}: invalid webhook secret.`,
+      );
+      return res.status(401).json({ error: "Unauthorized webhook request." });
     }
 
     const {
@@ -773,102 +916,27 @@ export function registerRemoteUploadRoutes(app, deps) {
     return res.json({ success: true });
   });
 
-  // POST /api/uploads (fallback multipart upload)
-  app.post("/api/uploads", async (req, res) => {
-    const session = await authenticateSession(req, res);
-    if (!session) return;
-
-    if (deps.getSetting && !deps.getSetting("FILE_UPLOAD")) {
-      return res
-        .status(503)
-        .json({ error: "File uploads are disabled on this server." });
-    }
-
-    const file = req.file || (Array.isArray(req.files) ? req.files[0] : null);
-    const filename =
-      req.body?.filename || file?.originalname || file?.name || "upload.bin";
-    const mimeType =
-      req.body?.contentType ||
-      req.body?.mimeType ||
-      file?.mimetype ||
-      file?.type ||
-      "application/octet-stream";
-    const fileSize = Number(
-      req.body?.fileSize || req.body?.size || file?.size || 0,
-    );
-
-    const ext = path.extname(filename).toLowerCase();
-    const generatedKey = `uploads/messages/${Date.now()}_${crypto.randomBytes(8).toString("hex")}${ext}`;
-
-    let kind = "document";
-    if (mimeType.startsWith("image/")) kind = "image";
-    else if (mimeType.startsWith("video/")) kind = "video";
-    else if (mimeType.startsWith("audio/")) kind = "audio";
-
-    const fileObj = {
-      kind,
-      originalName: filename,
-      storedName: path.basename(generatedKey),
-      mimeType,
-      sizeBytes: fileSize,
-      widthPx: Number.isFinite(Number(req.body?.width))
-        ? Number(req.body?.width)
-        : null,
-      heightPx: Number.isFinite(Number(req.body?.height))
-        ? Number(req.body?.height)
-        : null,
-      durationSeconds: Number.isFinite(Number(req.body?.duration))
-        ? Number(req.body?.duration)
-        : null,
-      processingStatus: "ready",
-      storageDriver: "local",
-      storageKey: generatedKey,
-      blurhash: req.body?.clientWebpThumbBase64 || req.body?.blurhash || null,
-      waveform: req.body?.waveform
-        ? typeof req.body.waveform === "string"
-          ? req.body.waveform
-          : JSON.stringify(req.body.waveform)
-        : null,
-      encryptionType: "none",
-    };
-
-    let inserted = null;
-    if (typeof createMessageFiles === "function") {
-      inserted = createMessageFiles(0, [fileObj]);
-    }
-
-    let fileId = null;
-    if (Array.isArray(inserted) && inserted[0]?.id) {
-      fileId = inserted[0].id;
-    } else if (inserted && typeof inserted === "object" && inserted.id) {
-      fileId = inserted.id;
-    } else if (typeof adminGetRow === "function") {
-      const row = callAdminGetRow(
-        dbKnex("chat_message_files")
-          .select("id")
-          .where("storage_key", generatedKey)
-          .orderBy("id", "desc")
-          .first(),
-      );
-      fileId = row?.id || 1;
-    } else {
-      fileId = 1;
-    }
-
-    return res.json({
-      success: true,
-      fileId,
-      url: `/api/uploads/file/${fileId}`,
-      filename,
-      mimeType,
-      fileSize,
-      waveform: fileObj.waveform,
-      blurhash: fileObj.blurhash,
-    });
-  });
+  // POST /api/uploads (dead fallback multipart route) — REMOVED.
+  // Security review (Stage 4, LOW): this handler had no multer middleware, so
+  // `req.file`/`req.files` were ALWAYS undefined → the filename defaulted to
+  // "upload.bin" with size 0 and fully client-chosen metadata, and it inserted
+  // orphan `message_id = 0` rows via createMessageFiles(0, ...) without ever
+  // storing a single byte. Verified there is no live caller: the client's real
+  // upload flow is presign → PUT → /api/uploads/complete (remote) or the
+  // multer-backed POST /api/messages/upload (local); the only client reference
+  // to POST /api/uploads is an exported-but-never-imported `uploadFile()` in
+  // client/src/api/chatApi.js. The route therefore served as an unauthenticated
+  // orphan-row injection vector and is removed entirely.
 
   // GET /api/uploads/file/:id
   app.get("/api/uploads/file/:id", async (req, res) => {
+    // Security (mirrors GET /api/uploads/thumbs/:fileId): file ids were
+    // enumerable, and the route previously served presigned URLs / decrypted
+    // bytes for ANY remote file to ANY unauthenticated caller. A session and
+    // chat-membership gate on the file's parent message is mandatory here.
+    const session = await authenticateSession(req, res);
+    if (!session) return;
+
     const idParam = req.params?.id;
     if (!idParam) return res.status(404).end();
 
@@ -889,6 +957,62 @@ export function registerRemoteUploadRoutes(app, deps) {
     }
 
     if (!file) return res.status(404).end();
+
+    const sessionUserId = session.userId ?? session.id ?? session.user_id ?? null;
+    const fileMessageId = file.message_id || file.messageId || null;
+    if (!fileMessageId) return res.status(404).end();
+
+    let message = null;
+    if (typeof findMessageById === "function") {
+      const rawMessage = findMessageById(fileMessageId);
+      message =
+        rawMessage && typeof rawMessage.then === "function"
+          ? await rawMessage
+          : rawMessage;
+    }
+    if (!message && typeof adminGetRow === "function") {
+      const rawMessage = callAdminGetRow(
+        dbKnex("chat_messages").where("id", fileMessageId).first(),
+      );
+      message =
+        rawMessage && typeof rawMessage.then === "function"
+          ? await rawMessage
+          : rawMessage;
+    }
+    const chatId = message?.chat_id || message?.chatId || null;
+    if (!chatId) return res.status(404).end();
+
+    // Chat membership gates the file. The instance owner (and staff
+    // moderation roles) may inspect any chat's media without membership.
+    const staffRoles = new Set(["owner", "admin"]);
+    const sessionRole = String(session.role || "").toLowerCase();
+    if (!staffRoles.has(sessionRole)) {
+      if (typeof isMember !== "function") {
+        return res.status(403).end();
+      }
+      const rawIsMember = isMember(chatId, sessionUserId);
+      const memberCheck =
+        rawIsMember && typeof rawIsMember.then === "function"
+          ? await rawIsMember
+          : rawIsMember;
+      if (!memberCheck) return res.status(403).end();
+    }
+
+    // The stored mime_type is client-controlled — never echo it verbatim.
+    // Derive the served Content-Type from the stored filename extension and
+    // force attachment for anything outside the safe inline policy (in
+    // particular any *+xml / html-ish mimetype, which Chromium would parse
+    // on the app origin).
+    const storedRef =
+      file.stored_name || file.storedName || file.storage_key || "";
+    const storedMime = file.mime_type || file.mimeType || "";
+    const applyServeHeaders = () => {
+      res.type(resolveServedUploadContentType(storedRef, storedMime));
+      if (!shouldServeInline(storedRef, storedMime)) {
+        res.setHeader("Content-Disposition", "attachment");
+      }
+      res.setHeader("X-Content-Type-Options", "nosniff");
+    };
 
     const driver = file.storage_driver || file.storageDriver;
     if (driver === "s3" || driver === "remote") {
@@ -930,7 +1054,7 @@ export function registerRemoteUploadRoutes(app, deps) {
             deps.storageEncryption || defaultStorageEncryption
           ).decryptBuffer(cipherBuf);
 
-          if (file.mime_type) res.type(file.mime_type);
+          applyServeHeaders();
           return res.send(decrypted);
         }
 
@@ -943,7 +1067,7 @@ export function registerRemoteUploadRoutes(app, deps) {
     }
 
     // Local storage driver
-    if (file.mime_type) res.type(file.mime_type);
+    applyServeHeaders();
     return res.status(200).send("OK");
   });
 }
