@@ -27,11 +27,13 @@
  */
 export const migration052AiKnowledgeEmbedder = {
   version: 52,
-  up: ({ db, tableExists, hasColumn }) => {
+  // NOTE: `up` MUST be async and MUST await every db.run call, exactly like
+  // migration 050 — see the note in 051.
+  up: async ({ db, tableExists, hasColumn }) => {
     if (!tableExists("ai_knowledge")) return;
     if (!hasColumn("ai_knowledge", "embedder")) {
-      db.run("ALTER TABLE ai_knowledge ADD COLUMN embedder TEXT");
-      db.run(
+      await db.run("ALTER TABLE ai_knowledge ADD COLUMN embedder TEXT");
+      await db.run(
         "UPDATE ai_knowledge SET embedder = 'provider' WHERE embedder IS NULL",
       );
     }

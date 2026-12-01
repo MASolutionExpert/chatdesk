@@ -98,7 +98,16 @@ function registerDepartmentRoutes(app, deps) {
     const session = await requireSession(req, res);
     if (!session) return;
     const departments = await awaitMaybe(listDepartments({ activeOnly: true }));
-    res.json({ departments });
+    // Whether the assistant will greet new tickets (enabled AND fully
+    // configured). The support-request UI needs this: an AI-first ticket may
+    // start empty (the welcome message opens the conversation), but a plain
+    // operator ticket MUST start with a message — the route refuses empty
+    // ones, and without the flag the client could not know in advance.
+    const aiHandled =
+      typeof ticketAiService?.shouldHandleNewTickets === "function"
+        ? Boolean(await awaitMaybe(ticketAiService.shouldHandleNewTickets()))
+        : false;
+    res.json({ departments, aiHandled });
   });
 
   // ─── Create / continue a support conversation ───────────────────────────────
@@ -167,6 +176,14 @@ function registerDepartmentRoutes(app, deps) {
         typeof ticketAiService?.shouldHandleNewTickets === "function"
           ? await awaitMaybe(ticketAiService.shouldHandleNewTickets())
           : false;
+      // An EMPTY ticket is never acceptable when no assistant will greet:
+      // without this guard, every install without a configured AI provider
+      // produced empty open tickets — no prompt for the customer, no push
+      // for the operator, and repeated clicks farmed empty tickets across
+      // every operator's fair-routing workload (field review R1).
+      if (!text && !aiWanted) {
+        return res.status(400).json({ error: "Message is required.", code: "message_required" });
+      }
       const operator = await awaitMaybe(
         pickOperatorForDepartment(department.id)
       );
@@ -284,6 +301,7 @@ function registerDepartmentRoutes(app, deps) {
             user: customer,
             text,
             startSession: aiStartSession,
+            messageId,
           })
           .catch(() => {});
       } else if (
@@ -301,6 +319,24 @@ function registerDepartmentRoutes(app, deps) {
               sendPushNotificationToUsers([operator.username], {
                 title: customer.nickname || customer.username,
                 body: text.slice(0, 200) || "New support message",
+                data: { chatId },
+              })
+            );
+          } catch {
+            // push is best-effort
+          }
+        })();
+      } else if (!text && typeof sendPushNotificationToUsers === "function") {
+        // AI-first ticket without a first message: the operator still gets
+        // a push — an empty open ticket used to arrive silently (field
+        // review) and an offline operator learned nothing until the
+        // customer wrote.
+        void (async () => {
+          try {
+            await awaitMaybe(
+              sendPushNotificationToUsers([operator.username], {
+                title: customer.nickname || customer.username,
+                body: "New support request",
                 data: { chatId },
               })
             );
@@ -401,8 +437,18 @@ function registerDepartmentRoutes(app, deps) {
       await awaitMaybe(setTicketStatusByChatId(chatId, target));
       // Ticket AI session follows the lifecycle: reopening starts a FRESH
       // AI session (token-free welcome again, quota reset — the whole flow
-      // repeats), closing ends any active session.
-      if (target === "open" && typeof ticketAiService?.startAiSession === "function") {
+      // repeats), closing ends any active session. BUT only when the
+      // CUSTOMER reopens: an operator reopening a closed thread to continue
+      // the conversation must not re-post the welcome and put the assistant
+      // back in front of a customer the human was already handling (field
+      // review).
+      const reopenedByCustomer =
+        ticket && String(ticket.customerId) === String(user.id);
+      if (
+        target === "open" &&
+        reopenedByCustomer &&
+        typeof ticketAiService?.startAiSession === "function"
+      ) {
         void ticketAiService.startAiSession({ chatId }).catch(() => {});
       } else if (target === "closed" && typeof ticketAiService?.stopAiSession === "function") {
         void ticketAiService.stopAiSession(chatId).catch(() => {});

@@ -205,24 +205,33 @@ export function createUploadTools({
   };
 
   const removeStoredFileNames = (storedNames = []) => {
-    storedNames.forEach((storedName) => {
-      try {
-        const fileName = path.basename(String(storedName || "").trim());
-        if (!fileName) return;
-        const stillReferenced = adminGetRow(
-          dbKnex("chat_message_files").select(dbKnex.raw("1 as found")).where("stored_name", fileName).first(),
-        );
-        if (stillReferenced?.found) return;
+    // The reference check is a DB query that CAN return a promise — the old
+    // sync `stillReferenced?.found` read `undefined` for every pending
+    // promise and deleted files that were still referenced (review A2/N2:
+    // shared forwarded files vanished). Each name is now checked with an
+    // awaited guard before any unlink; the returned promise lets
+    // callers that care await the sweep, and stays fire-and-forget safe
+    // for the ones that don't.
+    return Promise.all(
+      (Array.isArray(storedNames) ? storedNames : []).map(async (storedName) => {
+        try {
+          const fileName = path.basename(String(storedName || "").trim());
+          if (!fileName) return;
+          const stillReferenced = await adminGetRow(
+            dbKnex("chat_message_files").select(dbKnex.raw("1 as found")).where("stored_name", fileName).first(),
+          );
+          if (stillReferenced?.found) return;
 
-        const filePath = path.join(uploadRootDir, fileName);
+          const filePath = path.join(uploadRootDir, fileName);
 
-        if (fs.existsSync(filePath)) {
-          fs.unlinkSync(filePath);
+          if (fs.existsSync(filePath)) {
+            fs.unlinkSync(filePath);
+          }
+        } catch (_) {
+          // best effort cleanup
         }
-      } catch (_) {
-        // best effort cleanup
-      }
-    });
+      }),
+    ).then(() => undefined);
   };
 
   const removeAvatarByUrl = (avatarUrl = "") => {

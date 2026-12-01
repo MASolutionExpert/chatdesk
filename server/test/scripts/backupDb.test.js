@@ -178,15 +178,28 @@ describe("backup-db.js (Postgres-only)", () => {
     const dataDir = path.join(tempRoot, "data");
     fs.mkdirSync(dataDir, { recursive: true });
 
+    // Force a missing pg_dump instead of ASSUMING the sandbox lacks one:
+    // this environment (and the ubuntu-latest CI runner after the postgres
+    // service landed) HAS pg_dump on PATH, and the test used to fail there
+    // with a successful backup instead of the intended error. A fake
+    // "bin" dir with a deliberately failing pg_dump exercises the real
+    // maintenance layer deterministically.
+    const fakeBin = path.join(tempRoot, "bin");
+    fs.mkdirSync(fakeBin, { recursive: true });
+    const fakeDump = path.join(fakeBin, "pg_dump");
+    fs.writeFileSync(fakeDump, "#!/bin/sh\necho 'simulated missing pg_dump' >&2\nexit 127\n");
+    fs.chmodSync(fakeDump, 0o755);
+
     const { stderr, exitCode } = runBackupScript({
       env: {
         DATA_DIR: dataDir,
         POSTGRES_URL: process.env.POSTGRES_URL || process.env.TEST_POSTGRES_URL,
+        PATH: `${fakeBin}:${path.sep}nonexistent-pg-dir`,
       },
     });
 
-    // pg_dump is not installed in this sandbox — the failure must come from
-    // the PostgreSQL maintenance layer, never from a sqlite fallback.
+    // The failure must come from the PostgreSQL maintenance layer, never
+    // from a sqlite fallback.
     expect(exitCode).not.toBe(0);
     expect(stderr).toMatch(/pg_dump/);
 

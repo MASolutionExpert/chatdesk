@@ -26,6 +26,81 @@ Stable release — the complete 1.9.1 line (`1.9.1-dev.1` … `1.9.1-dev.8`) pro
 - 🧪 **تشخیص صادقانه** — آزمون‌گر مرحله‌ای سرویس‌دهنده (اتصال ← توکن ← مدل گفت‌وگو ← embedding، هر کدام با موفق/شکست و تأخیر، قابل آزمایش روی مقادیر ذخیره‌نشده) و آزمایش خط پردازشِ صادقانه (پاسخ مستند سبز، پاسخ دانش عمومی نارنجی، نبودِ پاسخ در دانش نارنجی با دقیقاً همان متن مشتری) — دورهٔ سبزِ قلابی تمام شد.
 - 🧹 **هوش مصنوعی هرگز جای اشتباه ظاهر نمی‌شود** — حضورش در گروه‌های ارجاعی تضمین‌شده صفر است (مسیر ارجاع نشست را می‌بندد و سرویس هم شکل گروهیِ ارجاع‌شده را نمی‌پذیرد)، نامهٔ تحویل فارسیِ روان دارد («گفت‌وگوی شما اکنون به همکار ما «فلانی» سپرده شد…»)، نشانگر تایپینگ کار می‌کند، «تماس با پشتیبانی» بعد از ارجاع همیشه تیکتِ تازهٔ عادلانه باز می‌کند و فهرست گفتگوهای پنل مدیریت جدیدترین-فعالیت-اول با ستون قابل‌مرتب‌سازی «آخرین فعالیت» مرتب می‌شود.
 
+## 1.9.1-dev.9
+
+Hardening release built from the v1.9.1 field review (races, cost bounds, key safety, CI green). Behavior agreements are untouched: the AI stays the first responder only, the welcome message stays token-free, a knowledge miss still never ends the session, and the stop conditions (human button / operator reply / quota) are unchanged.
+
+### Fixed — AI session races (field review, HIGH)
+
+- 🏁 **The AI no longer replies after the operator takes over.** The takeover (operator reply, close, refer, daily cap, escalation) used to race the in-flight LLM call: the answer landed AFTER the operator's message. The pipeline now re-checks `ai_active` atomically right before every post and drops the reply when the session ended mid-flight.
+- 🔒 **Quota and daily-cap checks are now atomic.** The old read-then-increment let two parallel customer messages both pass a quota of N (paying the LLM twice and overshooting the counter). A per-session slot is now reserved by a single conditional `UPDATE tickets … WHERE ai_active = 1 AND ai_replies < quota` BEFORE each provider call (and released when a KB miss drops the answer). Customer turns are additionally serialized per ticket.
+- ✋ **Escalation is claimed, not read-then-written.** `UPDATE tickets SET ai_active = 0 WHERE ai_active = 1` decides the single winner: double-tapping «درخواست پشتیبانی انسانی», an auto-escalation racing the button, or two messages hitting the quota together can no longer post duplicate hand-off notes, duplicate pushes or duplicate audit rows — every loser gets `already_human`.
+
+### Fixed — unbounded LLM spend (field review, HIGH)
+
+- 💸 **The knowledge-miss loop is bounded.** A customer whose every question missed the knowledge base could loop paid LLM calls forever (misses never consumed the per-session quota, by design). Three guards now bound it: strict mode with small talk OFF and zero retrieval hits posts the token-free miss template with NO provider call at all; after 3 consecutive misses the thread switches to the free template until a real answer or a human reply resets the streak; and every LLM-bound message reserves an atomic daily-cap slot first.
+- 🧮 **The daily cap (`dailyAiLimit`) is rebuilt on an atomic counter (migration 053).** The old message-store count included the welcome message, notices and hand-off notes, so the cap was reached far too early, used the UTC day (resets at 03:30 for Tehran), and raced exactly like the quota. The counter now lives on the ticket row (`ai_day_date` / `ai_day_count`), counts REAL LLM answers only, is reserved before each call, and rolls with the calendar day in the owner's time zone — a new `dailyLimitTimezone` setting (e.g. `Asia/Tehran`; empty = server-local). Close/reopen farming still cannot exceed the day's allowance. The panel copy was updated (the welcome message and notices never count).
+
+### Fixed — admin panel (field review, HIGH/MEDIUM)
+
+- 💾 **The AI tab's Save no longer lies.** `PUT /api/admin/ticket-ai` returns a raw `Response`, and the save handler read `.config`/`.stats` straight off it (always `undefined`) without checking `res.ok`: a failed save showed the green toast, clamped values were never shown back, and saving a new key left the "no key" hint stale. All saves now parse the JSON and surface HTTP errors.
+- 🧩 **Per-section saves send only their own keys** — flipping the Enable toggle no longer silently commits half-typed edits in other sections, and a cleared number field means "unchanged" instead of `Number("") = 0` (which silently disarmed the quota, the daily cap and the similarity gate).
+
+### Fixed — security (field review, MEDIUM)
+
+- 🔑 **The stored BYOK key can never be re-homed.** Saving a new base URL without re-entering the key is refused (HTTP 400), and the staged provider tester runs keyless when the typed URL's origin differs from the stored one — the `Bearer <key>` header can never be pointed at a host the key wasn't meant for.
+- 🌐 **Base-URL validation (SSRF).** `https` is required for public providers; `http` stays allowed for loopback/private-LAN targets (Ollama, LM Studio, vLLM on the LAN); link-local / cloud-metadata addresses are refused.
+- ⏱ **Provider calls can no longer hang forever.** The abort deadline now covers the response BODY, not just the headers (a slow provider used to hold the AI turn/admin request indefinitely), and bodies are hard-capped at 2 MB.
+- 🤖 **AI output can no longer fake system banners** — `[[system:…]]` sequences are neutralized before posting.
+- 👻 **The synthetic `ai-assistant` account is invisible** in user directories, search and member pickers (`role = 'ai'` excluded).
+- 📝 Operator turns in the LLM history are labelled `[Support team]` instead of being attributed to the customer, and the current message is no longer duplicated into the history.
+- 🧯 The panel now warns that owner directives live inside the AI prompt and must never contain secrets (prompt-extraction hardening note, EN+FA).
+
+### Fixed — knowledge base & embedder (field review, MEDIUM)
+
+- 🔤 **The built-in embedder normalizes what Persian users actually type**: Persian punctuation ends tokens now («رمز عبور؟» matches «رمز عبور» 1.0), Persian/Arabic-Indic digits fold to ASCII («سفارش ۱۲۳» = «سفارش 123»), alef/hamza variants fold (أ إ آ ٱ→ا، ى ئ ء→ی، ة→ه), tokens split on Unicode letter/number classes, and a small Persian/English stop-word list drops function words. Unrelated Persian questions that used to clear the 0.25 gate at 0.266 now score ~0.00.
+- 🎚 **The default similarity threshold is 0.35** (builtin) — the per-embedder default the field review asked for; existing saved values are untouched.
+- ⚡ **Retrieval no longer drags the whole knowledge base through JSON parsing on every customer message**: rows are fetched per embedder (id + embedding only), parsed vectors are cached in memory (invalidated on every knowledge write), and the winners' texts are hydrated by id for the top-k rows only.
+- 🧱 Legacy rows tagged bare `'provider'` (migration 052 backfill) are treated as matching the current provider embedder when dimensions agree — switching embedding model/key no longer silently blanks the knowledge base until a manual rebuild.
+- 📏 **Ingest hardening**: file-ingested Q&A pairs are sliced like manual ones (2000/8000 chars), the knowledge base has a 5,000-row cap, and re-uploading the same file name REPLACES its previous rows instead of duplicating them.
+
+### Fixed — ticket flow & UX (field review / regressions)
+
+- 🧾 **No more empty, silent tickets** (regression R1): with the AI off (or unconfigured), the support-request route refuses a message-less ticket (`message_required`) and the picker/modal show a required first-message box; with the AI on, the empty AI-first flow works as before. Either way the assigned operator ALWAYS gets a push — an empty ticket used to arrive silently.
+- 👤 **Reopening a closed ticket starts a fresh AI session only when the CUSTOMER reopens** — an operator reopening a thread no longer re-posts the welcome over a conversation they were handling.
+- 🧭 **Customer "AI is answering" strip stays live**: every `ai_active` flip (operator reply, daily cap, escalation, referral, stop) broadcasts `ticket_updated` + `chat_list_changed`, and the escalate button now surfaces "already with an operator" / errors instead of swallowing them.
+- 🏷 Marker protocol robustness: `[[KB_MISS]]` / `[[ESCALATE]]` are matched ANYWHERE in the reply and always stripped (a preamble like «متاسفم. [[KB_MISS]]» used to leak the raw marker and skip the protocol); `dryRun` follows the same contract.
+- 🧮 Admin "Conversations" ordering is temporal again: `last_message_at` is a real `timestamptz` (the TEXT `MAX` was wrong by up to a day across the two stored formats) and excludes messages hidden for everyone; the Last-activity cell renders date+time.
+- 👥 Customer and staff sides of a ticket are decided by `user.id == ticket.customerId`, not by account role — an operator who opens their own ticket gets AI service, and their replies inside someone else's ticket still hand over.
+
+### Fixed — CI & infra (field review)
+
+- ✅ **The "Shell script tests" job is green again**: the two `ensure_local_postgres_setup` tests now capture the role SQL from the stub's STDIN (the SQL moved off argv in fa0bba0), and the lego test asserts the REAL lego v4 syntax (`renew --days 3` — the review's "lego v5 removed renew" premise was wrong; the latest lego release is v4.35.x, so the installer was never broken). 260/260 bats tests pass.
+- 🐘 **The "Server tests" CI job gets its Postgres service** (`postgres:16` on 127.0.0.1:5433) — the missing database was the red job on every build since v1.8.0-dev.5. The environment-dependent `backupDb` test now FORCES a missing `pg_dump` (fake bin dir) instead of assuming the runner lacks it.
+- 🏷 The 5 stale "Server Admin" browser badge assertions were updated to "Support Operator" (the UI label since 1.7.0) — they were not flakes, they failed every run.
+- 🔥 `firefox` dropped from the Playwright install (no test launches it).
+- 🛡 Infra quick wins from the v1.9.0 review: the text-retention purge actually deletes again (`chat_messages` keyed on `id`, not the nonexistent `message_id`), the shared-file deletion guard is awaited (forwarded files were deleted while still referenced), impossible cleanup dates (`2030-13-45` → bound `NaN-NaN-NaN` → whole-table purge) are rejected, and a forwarded message carries its SERVER-STORED body — a forged client body can no longer be shown under the source author's name.
+- 🧱 Migrations 051/052 are now `async` and await every statement (like 050 documents); a silently failed `ALTER` there would have 500'd every chat list.
+
+**خلاصهٔ فارسی:**
+
+نسخهٔ dev.9 بر اساس گزارش بازبینی امنیتی/فنی v1.9.1 منتشر شد — توافق‌های گردش کار دست‌نخورده باقی است (دستیار فقط پاسخ‌دهندهٔ اول، خوشامد بدون توکن، نبودِ پاسخ در دانش پایان نشست نیست، شرط‌های توقف همان سه مورد).
+
+- 🏁 **دستیار دیگر بعد از تحویلِ اپراتور پاسخ نمی‌دهد** — قبل از هر ارسال، وضعیت نشست اتمی بررسی می‌شود و پاسخِ در راه با پایان نشست حذف می‌شود.
+- 🔒 **سقف‌ها اتمی شدند** — رزرو اسلات سهمیه با یک `UPDATE` شرطی قبل از هر فراخوان؛ دو پیام هم‌زمان دیگر نمی‌توانند سقف N را دور بزنند یا دو برابر هزینه بسازند.
+- ✋ **ارجاع با claim اتمی** — دوبار زدن دکمهٔ «درخواست پشتیبانی انسانی» یا مسابقهٔ ارجاع خودکار دیگر نامه/نوتیفیکیشن تکراری نمی‌سازد.
+- 💸 **هزینهٔ بی‌انتهای LLM مهار شد** — در حالت سخت‌گیرانه با نبودِ کامل تطابق و خاموش بودن سلام‌واحوال‌پرسی، الگوی «در منابع دانش نیست» بدون هیچ فراخوان مدل ارسال می‌شود؛ پس از ۳ نبودِ پیاپی فقط الگوی رایگان می‌رود؛ و هر پیام قبل از فراخوان، اسلات سقف روزانه را اتمی رزرو می‌کند.
+- 🧮 **سقف روزانه بازنویسی شد (migration 053)** — شمارنده روی ردیف تیکت، فقط پاسخ‌های واقعیِ LLM را می‌شمارد (خوشامد و اعلان‌ها هیچ‌وقت)، قبل از هر فراخوان اتمی رزرو می‌شود و با روز تقویمی در منطقهٔ زمانی انتخابیِ شما صفر می‌شود (تنظیم تازهٔ `dailyLimitTimezone`، مثلاً Asia/Tehran). سوءاستفادهٔ بستن/بازگشایی همچنان جواب نمی‌دهد.
+- 💾 **دکمهٔ ذخیرهٔ تب هوش مصنوعی دیگر دروغ نمی‌گوید** — خطای HTTP نشان داده می‌شود، مقادیر clamp‌شدهٔ سرور به فرم برمی‌گردد و ذخیرهٔ هر بخش فقط کلیدهای همان بخش را می‌فرستد؛ فیلد عددیِ خالی یعنی «بدون تغییر» نه صفر.
+- 🔑 **کلید BYOK هرگز به میزبان تازه منتقل نمی‌شود** — تغییر آدرس پایه بدون تایپ مجدد کلید رد می‌شود؛ آزمون‌گر اتصال با URL از origin دیگر بدون کلید اجرا می‌شود. `https` برای سرویس‌دهندهٔ عمومی اجباری است (http فقط برای localhost/شبکهٔ محلی) و آدرس‌های link-local/metadata رد می‌شوند.
+- ⏱ **فراخوان سرویس‌دهنده دیگر بی‌انتها معلق نمی‌ماند** — مهلت لغو حالا بدنهٔ پاسخ را هم می‌پوشاند و بدنه تا ۲ مگابایت سقف دارد.
+- 🔤 **امبددر داخلی فارسیِ واقعی می‌فهمد** — نقطه‌گذاری (؟)، ارقام فارسی/عربی، آ/ا، ى/ی، ة/ه به هم تخت می‌شوند و فهرست ایست‌واژه‌ها اضافه شد؛ سؤال‌های بی‌ربط فارسی که قبلاً با ۰/۲۶۶ از گیت عبور می‌کردند حالا ~۰/۰۰ می‌گیرند. پیش‌فرض شباهت ۰/۳۵ شد.
+- ⚡ **بازیابی دیگر کل جدول دانش را در هر پیام JSON-parse نمی‌کند** — فیلتر بر اساس امبددر در SQL، کش بردارها در حافظه و واکشی متن فقط برای k ردیف برتر.
+- 🧾 **تیکت خالی و بی‌صدا ساخته نمی‌شود** — وقتی هوش مصنوعی خاموش است، فرم پشتیبانی پیام اول را الزامی می‌کند و اپراتور در هر صورت push می‌گیرد؛ بازگشاییِ اپراتوری دیگر خوشامدِ دوباره نمی‌فرستد (فقط بازگشایی مشتری نشست تازه می‌سازد).
+- 🧭 **نوارِ «دستیار در حال پاسخ» زنده است** — هر تغییر `ai_active` به کلاینت‌ها broadcast می‌شود و دکمهٔ ارجاع خطاها را نشان می‌دهد نه اینکه بی‌صدا بلعد.
+- ✅ **CI سبز شد**: سه آزمون bats خراب اصلاح شد (دو آزمون به‌جای argv، STDIN را می‌خوانند؛ آزمون lego به سینتکس واقعی lego v4 برگشت — ادعای «lego v5» در گزارش نادرست بود)، job تست سرور حالا سرویس Postgres دارد، ۵ آزمون مرورگریِ قدیمیِ «Server Admin» به «Support Operator» به‌روز شد و firefox از نصب Playwright حذف شد.
+- 🛡 چند وصلهٔ سریع از یافته‌های v1.9.0: پاک‌سازی نگهداشت متن دوباره واقعاً حذف می‌کند، گارد حذف فایل‌های مشترک await می‌شود، تاریخ ناممکن پاک‌سازی رد می‌شود (دیگر کل جدول پاک نمی‌شد) و body ارجاعِ پیام از سرور خوانده می‌شود نه از کلاینت (فریبِ نام نویسندهٔ مبدأ مسدود شد).
+
 ## 1.9.1-dev.8
 
 ### Added

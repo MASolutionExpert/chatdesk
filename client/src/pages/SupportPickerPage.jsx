@@ -19,13 +19,20 @@ export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
   const [selectedDept, setSelectedDept] = useState(null);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  // Whether the assistant will greet new tickets. When OFF the ticket needs
+  // a first message (the server refuses empty operator tickets — field
+  // review R1), so the picker shows a message box.
+  const [aiHandled, setAiHandled] = useState(false);
+  const [message, setMessage] = useState("");
 
   useEffect(() => {
     let isMounted = true;
     listDepartments()
       .then((res) => res.json())
       .then((data) => {
-        if (isMounted) setDepartments(Array.isArray(data?.departments) ? data.departments : []);
+        if (!isMounted) return;
+        setDepartments(Array.isArray(data?.departments) ? data.departments : []);
+        setAiHandled(Boolean(data?.aiHandled));
       })
       .catch(() => {
         if (isMounted) setError(t("modals.support.loadError"));
@@ -40,15 +47,23 @@ export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
 
   async function submit() {
     if (!selectedDept || submitting) return;
+    if (!aiHandled && !message.trim()) {
+      setError(t("modals.support.messageRequired"));
+      return;
+    }
     setSubmitting(true);
     setError("");
     try {
       const res = await createSupportRequest({
         departmentId: selectedDept.id,
         creator: user?.username,
+        message: message.trim() || undefined,
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (data?.code === "message_required") {
+          throw new Error(t("modals.support.messageRequired"));
+        }
         throw new Error(data?.error || t("modals.support.startError"));
       }
       if (data?.chatId) {
@@ -122,6 +137,28 @@ export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
           </p>
         )}
       </div>
+
+      {!aiHandled && !loading && departments.length ? (
+        <div className="mt-6">
+          <label
+            htmlFor="support-picker-message"
+            className="block text-sm font-semibold text-slate-700 dark:text-slate-200"
+          >
+            {t("modals.support.messageLabel")}
+          </label>
+          <textarea
+            id="support-picker-message"
+            className="mt-1.5 min-h-20 w-full rounded-2xl border border-emerald-200 bg-white px-4 py-3 text-sm text-slate-700 outline-hidden transition focus:border-emerald-400 focus:ring-2 focus:ring-emerald-300/60 dark:border-emerald-500/30 dark:bg-slate-900 dark:text-slate-100"
+            value={message}
+            onChange={(e) => setMessage(e.target.value)}
+            maxLength={4000}
+            dir="auto"
+          />
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400" dir="auto">
+            {t("modals.support.messageHint")}
+          </p>
+        </div>
+      ) : null}
 
       {error ? (
         <p className="mt-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-900/40 dark:text-rose-200">

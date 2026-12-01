@@ -16,14 +16,18 @@
  *
  *   The AI session ends (ai_active → 0) the moment any of these happens:
  *     - the assigned OPERATOR REPLIES (their message is the handover —
- *       the assistant steps down immediately),
+ *       the assistant steps down immediately; the flip is emitted to the
+ *       clients so the customer's "AI is answering" strip updates live),
  *     - the customer presses "Request human support",
  *     - the model answers `[[ESCALATE]]` (strict mode: only on an explicit
  *       human request) or the provider fails,
  *     - the per-session AI reply quota (`maxAiMessages`) runs out,
- *     - the DAILY AI reply cap (`dailyAiLimit`) for this ticket is used up
- *       (counts every assistant message posted today — welcome included —
- *       so closing and reopening the ticket cannot farm unlimited answers),
+ *     - the DAILY AI reply cap (`dailyAiLimit`) for this ticket is used up.
+ *       The cap counts REAL LLM answers only (welcome message and the
+ *       token-free templates never touch it), is reserved ATOMICALLY in the
+ *       tickets row (migration 053) before each provider call, and rolls
+ *       only with the calendar day in the owner's configured time zone —
+ *       so closing and reopening the ticket cannot farm unlimited answers,
  *     - the ticket is referred or closed.
  *   A knowledge miss is NOT a session end: in the default STRICT grounding
  *   mode the customer receives the owner-configured knowledge-miss message
@@ -113,10 +117,15 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   maxAiMessages: 5,
   // Maximum assistant messages per ticket per calendar day (0 = unlimited).
   // The per-session quota above resets when a closed ticket is reopened —
-  // this cap does NOT: it counts every assistant message actually posted
-  // in the thread today (welcome message included), read live from the
-  // message store, so reopen-abuse cannot farm unlimited AI answers.
+  // this cap does NOT: it counts real LLM answers, reserved atomically in
+  // the ticket row (migration 053) BEFORE each provider call, so
+  // reopen-abuse cannot farm unlimited AI answers.
   dailyAiLimit: 0,
+  // IANA time zone used for the daily cap's "today" (e.g. "Asia/Tehran").
+  // Empty = the server's local time zone. Only affects the day boundary of
+  // the daily cap above — a UTC-dated server with Iranian users wants
+  // "Asia/Tehran" so the cap resets at local midnight, not 03:30.
+  dailyLimitTimezone: "",
   apiBaseUrl: "https://api.openai.com/v1",
   apiKey: "",
   chatModel: "gpt-4o-mini",
@@ -127,10 +136,12 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   embeddingModel: "text-embedding-3-small",
   // Minimum cosine similarity for a knowledge row to be used as context
   // (0..1). Below it the row is simply left out of the context — the
-  // question still reaches the model (dev.5). The built-in lexical embedder
-  // typically scores shared-keyword questions around 0.15–0.4, so 0.25 is a
-  // sane default; provider embeddings usually want ~0.3+.
-  similarityThreshold: 0.25,
+  // question still reaches the model (dev.5). Defaults are per embedder:
+  // the built-in lexical embedder scores unrelated Persian questions up to
+  // ~0.27 because of shared function words (field review: 0.25 let
+  // irrelevant knowledge into the prompt), so its floor is 0.35; provider
+  // semantic embeddings are cleaner and usually want ~0.3+.
+  similarityThreshold: 0.35,
   // Number of knowledge rows injected into the prompt.
   contextRows: 4,
   // Extra owner-written instructions appended to the system prompt.
@@ -164,6 +175,86 @@ function clampNumber(value, min, max, fallback) {
   return Math.min(max, Math.max(min, n));
 }
 
+function isValidTimezone(tz) {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ── Provider base-URL safety (review v1.9.1: SSRF + key-leak guard) ────────
+//
+// The BYOK base URL is owner-supplied, but the server is the one that
+// fetches it — with the stored API key attached. Two guards, applied at
+// SAVE time (and in the provider tester):
+//   1. scheme/host sanity — https for anything non-local, and never a
+//      link-local/metadata address (169.254.x, fe80::). Loopback and
+//      private-LAN hosts keep http so documented BYOK targets (Ollama,
+//      LM Studio, vLLM on the LAN) keep working.
+//   2. origin change ⇒ key re-entry — saveConfig refuses a base-URL change
+//      that does not come with a re-entered key, so the stored key can
+//      never be pointed at a host its owner did not intend.
+function providerUrlInfo(raw) {
+  let url;
+  try {
+    url = new URL(String(raw || ""));
+  } catch {
+    return null;
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const isLoopback =
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    host === "::1";
+  const isPrivateLan =
+    /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa") ||
+    /^(fd|fc)[0-9a-f]{2}:/i.test(host);
+  const isLinkLocal =
+    /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host) ||
+    /^fe[89ab][0-9a-f]:/i.test(host) ||
+    host === "metadata.google.internal";
+  return { url, host, isLoopback, isPrivateLan, isLinkLocal };
+}
+
+function assertSafeProviderBaseUrl(raw) {
+  const info = providerUrlInfo(raw);
+  const e = (message) => {
+    const err = new Error(message);
+    err.status = 400;
+    return err;
+  };
+  if (!info) throw e("The provider base URL is not a valid URL.");
+  if (info.url.protocol !== "https:" && info.url.protocol !== "http:") {
+    throw e("The provider base URL must start with http:// or https://.");
+  }
+  if (info.isLinkLocal) {
+    throw e("Link-local / metadata addresses are not allowed as a provider base URL.");
+  }
+  if (
+    info.url.protocol === "http:" &&
+    !info.isLoopback &&
+    !info.isPrivateLan
+  ) {
+    throw e(
+      "Public providers must use https:// — plain http:// is only allowed for local hosts (localhost / private LAN).",
+    );
+  }
+  return info;
+}
+
+function originOf(raw) {
+  const info = providerUrlInfo(raw);
+  return info ? info.url.origin : String(raw || "").replace(/\/+$/, "");
+}
+
 function sanitizeConfig(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   const cfg = { ...DEFAULT_TICKET_AI_CONFIG };
@@ -182,6 +273,13 @@ function sanitizeConfig(raw) {
   cfg.similarityThreshold = clampNumber(src.similarityThreshold, 0, 0.95, cfg.similarityThreshold);
   cfg.contextRows = clampNumber(src.contextRows, 1, 12, cfg.contextRows);
   cfg.systemPrompt = String(src.systemPrompt ?? "").slice(0, 4000);
+  // Daily-cap day boundary. An invalid IANA name would make
+  // Intl.DateTimeFormat throw at answer time, so it is validated here and
+  // falls back to the server's local zone.
+  cfg.dailyLimitTimezone = String(src.dailyLimitTimezone ?? cfg.dailyLimitTimezone).trim().slice(0, 64);
+  if (cfg.dailyLimitTimezone && !isValidTimezone(cfg.dailyLimitTimezone)) {
+    cfg.dailyLimitTimezone = "";
+  }
   // CRAG grounding. "strict" is the default — including for configs saved
   // before this field existed (the owner demanded knowledge-base-only
   // answers; a general-AI fallback must never sneak back in silently).
@@ -230,6 +328,13 @@ export function createTicketAiService(deps) {
     getTicketByChatId,
     setTicketAiStateByChatId,
     incrementTicketAiReplies,
+    // Atomic AI-session primitives (db.js): quota slot reservation, the
+    // hand-off claim, the still-active probe and the daily-cap slot.
+    reserveAiReplySlot,
+    releaseAiReplySlot,
+    claimAiSessionDeactivation,
+    isAiSessionStillActive,
+    reserveDailyAiSlot,
     // Fair routing is only a FALLBACK here: it runs at ticket creation
     // (departments route), never inside this service. It is consulted when
     // the assigned operator account no longer exists at hand-off time.
@@ -291,6 +396,29 @@ export function createTicketAiService(deps) {
 
   async function saveConfig(patch) {
     const current = await loadConfig();
+    // Key-leak guard: a base-URL change without a re-entered key would point
+    // the STORED key at whatever host the new URL names (field review: the
+    // tester and the saved config both send `Authorization: Bearer <key>`).
+    // The owner must re-enter the key when the origin changes — the panel
+    // deliberately never receives the key back, so this is the one gate.
+    if (
+      patch &&
+      typeof patch.apiBaseUrl === "string" &&
+      patch.apiBaseUrl.trim() &&
+      patch.apiKey === undefined &&
+      current.apiKey &&
+      originOf(patch.apiBaseUrl) !== originOf(current.apiBaseUrl)
+    ) {
+      const e = new Error(
+        "For security, re-enter the API key when changing the base URL — the stored key is never sent to a different host.",
+      );
+      e.status = 400;
+      e.code = "api_key_reentry_required";
+      throw e;
+    }
+    if (patch && typeof patch.apiBaseUrl === "string" && patch.apiBaseUrl.trim()) {
+      assertSafeProviderBaseUrl(patch.apiBaseUrl.trim());
+    }
     const next = sanitizeConfig({ ...current, ...patch });
     await awaitMaybe(dbSetSetting(TICKET_AI_CONFIG_KEY, JSON.stringify(next)));
     invalidateConfigCache();
@@ -319,12 +447,22 @@ export function createTicketAiService(deps) {
     const randomSecret = `${Date.now()}-${Math.random().toString(16).slice(2)}-${Math.random()
       .toString(16)
       .slice(2)}`;
-    const id = await awaitMaybe(
-      createUser(AI_USERNAME, randomSecret, "AI Assistant", null, null, {
-        role: AI_ROLE,
-        status: "offline",
-      }),
-    );
+    let id;
+    try {
+      id = await awaitMaybe(
+        createUser(AI_USERNAME, randomSecret, "AI Assistant", null, null, {
+          role: AI_ROLE,
+          status: "offline",
+        }),
+      );
+    } catch {
+      // Two concurrent first-use calls can both reach createUser; the loser
+      // hits the username unique violation. That is fine — re-select the
+      // row the winner created instead of failing the customer's message.
+      const raced = await awaitMaybe(findUserByUsername(AI_USERNAME));
+      if (raced) return raced;
+      throw new Error("failed to create the AI assistant account");
+    }
     info("created synthetic AI user", id);
     return await awaitMaybe(findUserByUsername(AI_USERNAME));
   }
@@ -428,17 +566,36 @@ export function createTicketAiService(deps) {
         ],
       ),
     );
+    vectorCache.clear();
     return id;
   }
 
   async function deleteKnowledge() {
     // The route passes :id; a missing id must not wipe the table.
     await awaitMaybe(dbRun("DELETE FROM ai_knowledge WHERE id = ?", [String(arguments[0] || "")]));
+    vectorCache.clear();
     return true;
   }
 
   async function clearKnowledge() {
     await awaitMaybe(dbRun("DELETE FROM ai_knowledge"));
+    vectorCache.clear();
+  }
+
+  // Hard cap on the knowledge base size (review v1.9.1: ingest allowed
+  // unlimited files × 400 rows, and every customer message paid for the
+  // whole table on retrieval). Owner-facing, generous — 5,000 rows is
+  // several large manuals.
+  const MAX_KB_ROWS = 5000;
+  async function assertKnowledgeNotFull() {
+    const row = await awaitMaybe(dbGetRow("SELECT COUNT(*) AS n FROM ai_knowledge"));
+    if (Number(row?.n || 0) >= MAX_KB_ROWS) {
+      const e = new Error(
+        `The knowledge base is full (max ${MAX_KB_ROWS} rows). Remove entries before adding more.`,
+      );
+      e.status = 400;
+      throw e;
+    }
   }
 
   // ── Embeddings + cosine ranking (the whole "vector DB") ──────────────────
@@ -456,8 +613,13 @@ export function createTicketAiService(deps) {
     }
     const url = `${cfg.apiBaseUrl}/embeddings`;
     const controller = new AbortController();
+    // The deadline covers the WHOLE round-trip — headers AND body. Clearing
+    // the timer after the headers used to let a slow/hostile provider hold
+    // the connection open forever while `response.json()` waited (field
+    // review: the typing indicator stuck and the AI turn never settled).
     const timer = setTimeout(() => controller.abort(), 30000);
     let response;
+    let payload;
     try {
       response = await doFetch(url, {
         method: "POST",
@@ -468,6 +630,7 @@ export function createTicketAiService(deps) {
         body: JSON.stringify({ model: cfg.embeddingModel, input: texts }),
         signal: controller.signal,
       });
+      payload = await readJsonLimited(response);
     } catch (e) {
       const wrapped = new Error(
         e?.name === "AbortError"
@@ -479,10 +642,9 @@ export function createTicketAiService(deps) {
     } finally {
       clearTimeout(timer);
     }
-    const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
       const message = payload?.error?.message || `Embedding API error (HTTP ${response.status}).`;
-      const wrapped = new Error(message);
+      const wrapped = new Error(String(message).slice(0, 300));
       wrapped.status = response.status === 401 || response.status === 403 ? 400 : 502;
       throw wrapped;
     }
@@ -496,6 +658,49 @@ export function createTicketAiService(deps) {
       throw wrapped;
     }
     return vectors;
+  }
+
+  // Read a JSON body under the SAME abort deadline as the headers, with a
+  // hard size cap: a provider that trickles out gigabytes used to be
+  // buffered into memory without limit.
+  const MAX_PROVIDER_BODY_BYTES = 2 * 1024 * 1024;
+  async function readJsonLimited(response, maxBytes = MAX_PROVIDER_BODY_BYTES) {
+    try {
+      const reader = response.body?.getReader?.();
+      if (!reader) return await response.json().catch(() => ({}));
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value?.byteLength || 0;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* already aborted */ }
+          const e = new Error("Provider response exceeded the 2 MB body limit.");
+          e.status = 502;
+          throw e;
+        }
+        chunks.push(value);
+      }
+      const text = new TextDecoder("utf-8").decode(concatChunks(chunks, total));
+      return JSON.parse(text);
+    } catch (e) {
+      // Size-cap and abort(deadline) errors propagate — the caller maps
+      // AbortError to its "timed out" verdict; parse errors become {} so a
+      // provider with a non-JSON body keeps the old behavior.
+      if (e?.status === 502 || e?.name === "AbortError") throw e;
+      return {};
+    }
+  }
+
+  function concatChunks(chunks, total) {
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
   }
 
   function cosineSimilarity(a, b) {
@@ -512,50 +717,127 @@ export function createTicketAiService(deps) {
     return dot / (Math.sqrt(na) * Math.sqrt(nb));
   }
 
+  // Parsed-vector cache, keyed by row id. Every customer message used to
+  // SELECT and JSON.parse the whole ai_knowledge table (field review:
+  // 5,000 builtin rows ≈ 8.4 MB of JSON parsed per message, on the event
+  // loop). The cache is fully invalidated on any knowledge write — the KB
+  // is owner-edited and small, so full invalidation keeps it honest.
+  const vectorCache = new Map();
+
+  function parseCachedVector(id, raw) {
+    if (vectorCache.has(id)) return vectorCache.get(id);
+    let vector = null;
+    try {
+      vector = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(vector)) return null;
+    if (vectorCache.size > 20000) vectorCache.clear();
+    vectorCache.set(id, vector);
+    return vector;
+  }
+
   async function retrieve(question, cfg) {
     const tag = embedderTag(cfg);
-    const rows = await awaitMaybe(
-      dbGetAll("SELECT id, kind, question, answer, title, content, embedding, embedder FROM ai_knowledge"),
-    );
-    // Rows whose vector came from a DIFFERENT embedder (e.g. provider
-    // embeddings from before a switch to the built-in one) must never be
-    // compared against the current query vector — dimensions and semantics
-    // would make the cosine meaningless. They are counted and surfaced to
-    // the panel as stale, with a one-click rebuild available.
-    const staleRows = (rows || []).filter((r) => (r.embedder || "provider") !== tag).length;
-    const candidates = (rows || []).filter((r) => (r.embedder || "provider") === tag);
+    // The query vector comes first: its dimension decides which legacy
+    // rows are comparable.
+    const queryVector = (await embedTexts([question], cfg))[0];
+    const dims = Array.isArray(queryVector) ? queryVector.length : null;
+
+    // Only rows the CURRENT embedder can compare are fetched — and only
+    // id + embedding for scoring. The full texts are loaded afterwards,
+    // for the top-k rows only, instead of dragging every row's text and
+    // vector across the wire on every customer message.
+    //
+    // Legacy compatibility (migration 052 backfill): rows tagged bare
+    // 'provider' predate per-model tags. They are treated as matching the
+    // current provider embedder when the dimensions agree, so switching
+    // embedding models/keys no longer silently blanks the knowledge base
+    // until a manual rebuild (field review).
+    const legacyProviderTag = tag.startsWith("provider:") ? "provider" : null;
+    let rows;
+    if (legacyProviderTag && dims) {
+      rows = await awaitMaybe(
+        dbGetAll(
+          "SELECT id, embedding, embedder, dimensions FROM ai_knowledge WHERE embedder = ? OR (embedder = ? AND dimensions = ?)",
+          [tag, legacyProviderTag, dims],
+        ),
+      );
+    } else {
+      rows = await awaitMaybe(
+        dbGetAll("SELECT id, embedding, embedder FROM ai_knowledge WHERE embedder = ?", [tag]),
+      );
+    }
+    const candidates = rows || [];
     if (!candidates.length) {
+      // Distinguish "no rows at all" from "rows exist under another
+      // embedder" so the panel can keep its rebuild hint honest.
+      const totalRow = await awaitMaybe(
+        dbGetRow("SELECT COUNT(*) AS n FROM ai_knowledge"),
+      );
+      // Stale = rows the current embedder can never compare: bare-NULL
+      // tags, or any tag that is neither the current one nor the legacy
+      // bare-'provider' tag a provider embedder may still hydrate.
+      const staleRow = await awaitMaybe(
+        dbGetRow(
+          "SELECT COUNT(*) AS n FROM ai_knowledge WHERE embedder IS NULL OR (embedder <> ? AND ? IS NULL)",
+          [tag, legacyProviderTag],
+        ),
+      );
       return {
         hits: [],
-        emptyKnowledgeBase: !(rows || []).length,
-        staleRows,
+        emptyKnowledgeBase: Number(totalRow?.n || 0) === 0,
+        staleRows: Number(staleRow?.n || 0),
       };
     }
 
-    // The retrieval text for a QA pair is its question plus answer prefix —
-    // both phrasings of "what this row knows".
-    const queryVector = (await embedTexts([question], cfg))[0];
-    const hits = [];
+    const scored = [];
     for (const row of candidates) {
-      let vector;
-      try {
-        vector = JSON.parse(row.embedding);
-      } catch {
-        continue;
-      }
-      const text =
-        row.kind === "qa"
-          ? `${row.question || ""}\n${(row.answer || "").slice(0, 400)}`
-          : `${row.title || ""}\n${row.content || ""}`;
-      hits.push({ row, score: cosineSimilarity(queryVector, vector), text });
+      const vector = parseCachedVector(row.id, row.embedding);
+      if (!vector) continue;
+      scored.push({ id: row.id, score: cosineSimilarity(queryVector, vector) });
     }
-    hits.sort((a, b) => b.score - a.score);
-    const top = hits.slice(0, Math.max(1, cfg.contextRows));
+    scored.sort((a, b) => b.score - a.score);
+    const top = scored.slice(0, Math.max(1, cfg.contextRows));
+    const passing = top.filter((h) => h.score >= cfg.similarityThreshold);
+    if (!passing.length) {
+      return {
+        emptyKnowledgeBase: false,
+        hits: [],
+        bestScore: scored.length ? scored[0].score : 0,
+        staleRows: 0,
+      };
+    }
+    // Hydrate the winners' texts by id (chunked IN clause).
+    const textById = new Map();
+    const ids = passing.map((h) => h.id);
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = ids.slice(i, i + 100);
+      const placeholders = batch.map(() => "?").join(",");
+      const textRows = await awaitMaybe(
+        dbGetAll(
+          `SELECT id, kind, question, answer, title, content FROM ai_knowledge WHERE id IN (${placeholders})`,
+          batch,
+        ),
+      );
+      for (const r of textRows || []) textById.set(r.id, r);
+    }
+    const hits = passing
+      .filter((h) => textById.has(h.id))
+      .map((h) => {
+        const row = textById.get(h.id);
+        const text =
+          row.kind === "qa"
+            ? `${row.question || ""}\n${(row.answer || "").slice(0, 400)}`
+            : `${row.title || ""}\n${row.content || ""}`;
+        return { row, score: h.score, text };
+      });
     return {
       emptyKnowledgeBase: false,
-      hits: top.filter((h) => h.score >= cfg.similarityThreshold),
-      bestScore: hits.length ? hits[0].score : 0,
-      staleRows,
+      hits,
+      bestScore: scored.length ? scored[0].score : 0,
+      staleRows: 0,
     };
   }
 
@@ -644,8 +926,10 @@ export function createTicketAiService(deps) {
   async function chatCompletion(messages, cfg) {
     const url = `${cfg.apiBaseUrl}/chat/completions`;
     const controller = new AbortController();
+    // Deadline covers headers AND body (see embedTexts).
     const timer = setTimeout(() => controller.abort(), 60000);
     let response;
+    let payload;
     try {
       response = await doFetch(url, {
         method: "POST",
@@ -661,6 +945,7 @@ export function createTicketAiService(deps) {
         }),
         signal: controller.signal,
       });
+      payload = await readJsonLimited(response);
     } catch (e) {
       const wrapped = new Error(
         e?.name === "AbortError"
@@ -672,10 +957,9 @@ export function createTicketAiService(deps) {
     } finally {
       clearTimeout(timer);
     }
-    const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
       const message = payload?.error?.message || `LLM API error (HTTP ${response.status}).`;
-      const wrapped = new Error(message);
+      const wrapped = new Error(String(message).slice(0, 300));
       wrapped.status = response.status === 401 || response.status === 403 ? 400 : 502;
       throw wrapped;
     }
@@ -712,7 +996,13 @@ export function createTicketAiService(deps) {
   }
 
   async function postAiMessage(chatId, aiUser, text) {
-    const messageId = await awaitMaybe(createMessage(chatId, aiUser.id, text));
+    // Prompt-injection hardening: the model output is posted verbatim by
+    // design, but a `[[system:…]]` body would render as a spoofed system
+    // banner ("X joined/left/was referred") in the client. Break the exact
+    // prefix the banner regex matches so AI output can never fake a
+    // server-generated notice.
+    const safeText = String(text).replace(/\[\[system:/gi, "[[system :");
+    const messageId = await awaitMaybe(createMessage(chatId, aiUser.id, safeText));
     await awaitMaybe(
       emitChatEvent(chatId, {
         type: "chat_message",
@@ -720,7 +1010,7 @@ export function createTicketAiService(deps) {
         messageId,
         username: aiUser.username,
         userId: aiUser.id,
-        body: text,
+        body: safeText,
         chatChannel: "support",
       }),
     );
@@ -736,7 +1026,7 @@ export function createTicketAiService(deps) {
         await awaitMaybe(
           sendPushNotificationToUsers(recipients, {
             title: aiUser.nickname || aiUser.username,
-            body: String(text).slice(0, 200),
+            body: String(safeText).slice(0, 200),
             data: { chatId },
           }),
         );
@@ -745,6 +1035,38 @@ export function createTicketAiService(deps) {
       // push is best-effort
     }
     return messageId;
+  }
+
+  // Broadcast an ai_active flip to every open client. The customer's chat
+  // window derives the "AI assistant is answering" strip and the
+  // "request human support" button from `ticket_ai_active`; without this
+  // ping the strip goes stale after a takeover and the button answers
+  // "already human" (field review). `chat_list_changed` refreshes the
+  // list/active-chat payload (which carries ticket_ai_active); the SSE ping
+  // covers members whose websocket missed the chat event.
+  async function emitAiActiveChange(chatId, { status } = {}) {
+    try {
+      await awaitMaybe(
+        emitChatEvent(chatId, {
+          type: "ticket_updated",
+          chatId,
+          chatChannel: "support",
+          status: status || "open",
+          aiActive: false,
+        }),
+      );
+      await awaitMaybe(emitChatEvent(chatId, { type: "chat_list_changed", chatId }));
+      if (typeof emitSseEvent === "function") {
+        const members = (await awaitMaybe(listChatMembers(chatId))) || [];
+        for (const m of members) {
+          if (m?.username) {
+            await awaitMaybe(emitSseEvent(m.username, { type: "chat_list_changed", chatId }));
+          }
+        }
+      }
+    } catch {
+      // realtime fan-out is best-effort
+    }
   }
 
   // ── Hand-off to the assigned human operator ─────────────────────────────
@@ -761,15 +1083,22 @@ export function createTicketAiService(deps) {
   // Only fallback: if the assigned operator account no longer exists
   // (deleted mid-conversation), fair routing picks a replacement.
   async function escalateToOperator(chatId, { source } = {}) {
-    const state = await getAiState(chatId);
-    const ticket = state.ticket;
+    const ticket = (await awaitMaybe(getTicketByChatId(chatId)));
     if (!ticket) {
       return { escalated: false, reason: "not_a_ticket" };
     }
     if (String(ticket.status || "").toLowerCase() === "closed") {
       return { escalated: false, reason: "ticket_closed" };
     }
-    if (!state.active) {
+
+    // Atomic claim: flip ai_active 1 → 0 in ONE conditional UPDATE. Only
+    // the first concurrent trigger (double button tap, an auto-escalation
+    // racing the customer's tap, two messages hitting the quota together)
+    // wins and posts the hand-off; every loser sees `already_human`
+    // instead of the duplicated notes/pushes/audit rows the old
+    // read-then-write sequence produced.
+    const claimed = await awaitMaybe(claimAiSessionDeactivation(chatId));
+    if (!claimed) {
       return {
         escalated: false,
         reason: "already_human",
@@ -777,8 +1106,9 @@ export function createTicketAiService(deps) {
       };
     }
 
-    // Deactivate FIRST — one hand-off even under concurrent triggers.
-    await awaitMaybe(setTicketAiStateByChatId(chatId, false));
+    // The strip must flip for every open client the moment the session
+    // ends — not only when the next payload fetch happens.
+    await emitAiActiveChange(chatId, { status: ticket.status });
 
     const aiUser = await ensureAiUser();
 
@@ -934,22 +1264,23 @@ export function createTicketAiService(deps) {
       ],
       cfg,
     );
-    const escalated = reply.startsWith(ESCALATE_MARKER);
-    // Strict grounding: a [[KB_MISS]] reply means the knowledge base has no
-    // answer — the customer would receive the owner's knowledge-miss
-    // message (shown here verbatim so the owner sees the real wording).
-    const kbMiss = !escalated && reply.startsWith(KB_MISS_MARKER);
+    // Markers are matched anywhere and always stripped (same protocol as
+    // the live pipeline) — a preamble like «متاسفم. [[KB_MISS]]» used to
+    // show the raw marker to the owner.
+    const escalated = reply.includes(ESCALATE_MARKER);
+    const kbMiss = !escalated && reply.includes(KB_MISS_MARKER);
     const missText =
       (cfg.kbMissMessage && cfg.kbMissMessage.trim()) || DEFAULT_TICKET_AI_CONFIG.kbMissMessage;
+    const cleaned = reply.split(ESCALATE_MARKER).join("").split(KB_MISS_MARKER).join("").trim();
     return {
       escalated,
       kbMiss,
       groundingMode: cfg.groundingMode === "balanced" ? "balanced" : "strict",
       reply: escalated
-        ? reply.replace(ESCALATE_MARKER, "").trim()
+        ? cleaned
         : kbMiss
           ? missText
-          : reply,
+          : cleaned,
       sources: hits.map((h) => ({
         kind: h.row.kind,
         title: h.row.title || null,
@@ -1035,8 +1366,12 @@ export function createTicketAiService(deps) {
   /** End the AI session without any announcement (operator replied, referral, close). */
   async function stopAiSession(chatId) {
     try {
-      await awaitMaybe(setTicketAiStateByChatId(chatId, false));
-      return { stopped: true };
+      // Claim instead of a blind write: only an actual 1 → 0 flip emits the
+      // realtime ping, so repeated stops (close + referral + operator reply
+      // racing each other) never flood the clients.
+      const claimed = await awaitMaybe(claimAiSessionDeactivation(chatId));
+      if (claimed) await emitAiActiveChange(chatId);
+      return { stopped: true, changed: claimed };
     } catch (e) {
       err("stopAiSession failed", e?.message || e);
       return { stopped: false, reason: "error" };
@@ -1062,37 +1397,70 @@ export function createTicketAiService(deps) {
       const state = await getAiState(chatId);
       if (!state.active) return { deactivated: false, reason: "not_ai_active" };
       if (String(state.ticket?.status || "").toLowerCase() === "closed") {
-        await awaitMaybe(setTicketAiStateByChatId(chatId, false));
+        await awaitMaybe(claimAiSessionDeactivation(chatId));
         return { deactivated: true, reason: "ticket_closed" };
       }
-      await awaitMaybe(setTicketAiStateByChatId(chatId, false));
-      info(`ticket ${chatId}: operator ${user?.username} replied — AI session ended`);
-      return { deactivated: true, reason: "operator_replied" };
+      // Side-of-the-ticket routing (field review: role-based routing made
+      // an operator who is the CUSTOMER of another department's ticket kill
+      // the AI session with their own first message). Staff means "not the
+      // ticket's customer", not "any staff-role account".
+      if (String(state.ticket?.customerId) === String(user?.id)) {
+        return { deactivated: false, reason: "sender_is_customer" };
+      }
+      // Atomic claim: one takeover even when several staff messages land
+      // together; the flip is broadcast so the customer's strip updates.
+      const claimed = await awaitMaybe(claimAiSessionDeactivation(chatId));
+      if (claimed) {
+        await emitAiActiveChange(chatId, { status: state.ticket?.status });
+        info(`ticket ${chatId}: operator ${user?.username} replied — AI session ended`);
+      }
+      return { deactivated: claimed, reason: claimed ? "operator_replied" : "not_ai_active" };
     } catch (e) {
       err("onStaffMessage failed", e?.message || e);
       return { deactivated: false, reason: "error", error: e?.message || String(e) };
     }
   }
 
-  // How many assistant messages were posted in this thread TODAY (UTC day,
-  // matching the chat_messages created_at format "YYYY-MM-DD HH:MM:SS").
-  // Read live from the store — no counter to reset, so a closed-and-reopened
-  // ticket cannot outrun the daily cap. A failed count fails OPEN (0): the
-  // cap must never silence a working assistant because of a counting bug.
-  async function countAiMessagesToday(chatId, aiUserId) {
+  // "Today" in the owner-configured time zone (empty = the server's local
+  // zone). The daily cap's day boundary must match what the notice text
+  // promises — local midnight, not the UTC day (a UTC server resets the cap
+  // at 03:30 for Tehran users).
+  function aiDayString(cfg) {
+    const tz = String(cfg?.dailyLimitTimezone || "").trim();
     try {
-      const dayStart = `${new Date().toISOString().slice(0, 10)} 00:00:00`;
-      const row = await awaitMaybe(
-        dbGetRow(
-          "SELECT COUNT(*) AS n FROM chat_messages WHERE chat_id = ? AND user_id = ? AND created_at >= ?",
-          [String(chatId), String(aiUserId), dayStart],
-        ),
-      );
-      return Number(row?.n || 0);
-    } catch (e) {
-      err("daily reply count failed — ignoring the cap", e?.message || e);
-      return 0;
+      if (tz) {
+        return new Intl.DateTimeFormat("en-CA", {
+          timeZone: tz,
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        }).format(new Date());
+      }
+    } catch {
+      // invalid zone: fall through to server-local
     }
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  // Consecutive knowledge-miss streak per ticket (in-memory; a restart
+  // simply resets the guard). Field review: a customer whose questions are
+  // all outside the knowledge base could otherwise loop paid LLM calls
+  // forever — every miss is a provider call that never consumes the
+  // per-session quota. After KB_MISS_STREAK_LIMIT consecutive misses the
+  // service stops calling the LLM for that thread and posts the (free)
+  // miss template directly — the session STAYS active and the customer can
+  // always press the human-support button, but the spend is bounded.
+  const KB_MISS_STREAK_LIMIT = 3;
+  const missStreaks = new Map();
+  function bumpMissStreak(chatId) {
+    const next = (Number(missStreaks.get(chatId)) || 0) + 1;
+    missStreaks.set(chatId, next);
+    return next;
+  }
+  function resetMissStreak(chatId) {
+    missStreaks.delete(chatId);
   }
 
   /**
@@ -1103,8 +1471,27 @@ export function createTicketAiService(deps) {
    * Never throws into the caller: every failure degrades to either a
    * hand-off to the assigned operator or silence (the customer can always
    * press "request human support").
+   *
+   * Turns are SERIALIZED per ticket (per-process promise chain) and every
+   * quota/cap check is an ATOMIC conditional UPDATE (db.js), so parallel
+   * customer messages can no longer bypass the per-session quota, double
+   * the LLM spend or double the hand-off notes.
    */
-  async function onCustomerMessage({ chatId, user, text, startSession = false }) {
+  async function onCustomerMessage(args) {
+    const chatId = String(args?.chatId || "");
+    const prev = aiTurnChains.get(chatId) || Promise.resolve();
+    const job = prev.catch(() => {}).then(() => runCustomerTurn(args));
+    aiTurnChains.set(chatId, job);
+    try {
+      return await job;
+    } finally {
+      if (aiTurnChains.get(chatId) === job) aiTurnChains.delete(chatId);
+    }
+  }
+
+  const aiTurnChains = new Map();
+
+  async function runCustomerTurn({ chatId, user, text, startSession = false, messageId = null }) {
     try {
       const cfg = await loadConfig();
       if (!cfg.enabled) return { handled: false, reason: "disabled" };
@@ -1117,12 +1504,18 @@ export function createTicketAiService(deps) {
       if (await isReferredGroup(chatId)) {
         // Referred group: the customer talks to the staff directly — the
         // assistant never answers here, and a stale session is shut down.
-        if (state.active) await awaitMaybe(setTicketAiStateByChatId(chatId, false));
+        if (state.active) {
+          await awaitMaybe(claimAiSessionDeactivation(chatId));
+          await emitAiActiveChange(chatId, { status: state.ticket?.status });
+        }
         return { handled: false, reason: "referred_group" };
       }
-      // Only plain customers drive the assistant; staff messages never do.
-      const senderRole = String(user?.role || "").toLowerCase();
-      if (senderRole === AI_ROLE || senderRole === "owner" || senderRole === "operator") {
+      // Side-of-the-ticket routing (field review): only the ticket's own
+      // customer drives the assistant. A staff-role account that opens a
+      // ticket IS the customer of THAT ticket and is served like one; a
+      // staff member replying inside someone else's ticket goes through
+      // onStaffMessage instead.
+      if (String(user?.id) !== String(state.ticket.customerId)) {
         return { handled: false, reason: "sender_not_customer" };
       }
       // A fresh session requires a usable provider: an enabled-but-
@@ -1138,26 +1531,22 @@ export function createTicketAiService(deps) {
 
       const aiUser = await ensureAiUser();
 
-      // DAILY cap (per ticket, per calendar day): counts every assistant
-      // message actually posted in this thread today — the welcome message
-      // included — straight from the message store. Unlike the per-session
-      // quota (maxAiMessages, reset by close/reopen), this one survives
-      // reopen-abuse: a customer cannot close and reopen the ticket a
-      // hundred times to farm fresh AI answers.
+      // DAILY cap (per ticket, per calendar day, migration 053): counts
+      // REAL LLM answers only — the welcome message and the token-free
+      // templates never touch it. The counter lives in the ticket row and
+      // rolls only with the calendar day (in the owner's time zone), so a
+      // close/reopen cycle cannot farm fresh answers. Start-session turns
+      // peek (no session = nothing to reserve yet); mid-session turns
+      // reserve an atomic slot right before the provider call.
       const dailyLimit = Number(cfg.dailyAiLimit || 0);
-      if (dailyLimit > 0) {
-        const usedToday = await countAiMessagesToday(chatId, aiUser.id);
-        if (usedToday >= dailyLimit) {
-          if (startSession) {
-            // Today's budget is spent: the (re)opened ticket stays a plain
-            // operator ticket until tomorrow — no session, no welcome.
-            return { handled: false, reason: "daily_limit_reached" };
-          }
-          if (state.active) {
-            await postAiMessage(chatId, aiUser, DAILY_LIMIT_NOTICE);
-            await awaitMaybe(setTicketAiStateByChatId(chatId, false));
-            return { handled: true, escalated: false, reason: "daily_limit_reached" };
-          }
+      const today = aiDayString(cfg);
+      if (startSession) {
+        const fresh = await awaitMaybe(getTicketByChatId(chatId));
+        const usedToday =
+          fresh && fresh.aiDayDate === today ? Number(fresh.aiDayCount || 0) : 0;
+        if (dailyLimit > 0 && usedToday >= dailyLimit) {
+          // Today's budget is spent: the (re)opened ticket stays a plain
+          // operator ticket until tomorrow — no session, no welcome.
           return { handled: false, reason: "daily_limit_reached" };
         }
       }
@@ -1168,21 +1557,7 @@ export function createTicketAiService(deps) {
         if (cfg.welcomeMessage && cfg.welcomeMessage.trim()) {
           await postAiMessage(chatId, aiUser, cfg.welcomeMessage.trim());
         }
-      }
-
-      // Quota: after N AI answers in this session the operator takes over.
-      const quota = Number(cfg.maxAiMessages || 0);
-      // A fresh session just reset the counter — its quota starts at zero
-      // regardless of what any previous session consumed.
-      const used = startSession ? 0 : Number(state.ticket.aiReplies || 0);
-      if (quota > 0 && used >= quota) {
-        await postAiMessage(
-          chatId,
-          aiUser,
-          "شما به سقف گفت‌وگو با دستیار هوشمند رسیده‌اید؛ درخواست شما به اپراتور انسانی ارجاع می‌شود.\n—\nYou have reached the AI assistant conversation limit; your request is being transferred to your operator.",
-        );
-        const handoff = await escalateToOperator(chatId, { source: "quota" });
-        return { handled: true, escalated: handoff.escalated, reason: "quota_reached" };
+        resetMissStreak(chatId);
       }
 
       const question = String(text || "").slice(0, 4000);
@@ -1192,6 +1567,25 @@ export function createTicketAiService(deps) {
         // Half-configured deployment: never leave the customer hanging.
         const handoff = await escalateToOperator(chatId, { source: "unconfigured" });
         return { handled: true, escalated: handoff.escalated, reason: "unconfigured" };
+      }
+
+      // Quota (per session): after N AI answers the operator takes over.
+      // The reservation is a single conditional UPDATE — the stale snapshot
+      // read-then-increment used to let two parallel messages both pass a
+      // quota of N.
+      const quota = Number(cfg.maxAiMessages || 0);
+      if (quota > 0 && !(await awaitMaybe(reserveAiReplySlot(chatId, quota)))) {
+        const stillActive = await getAiState(chatId);
+        if (stillActive.active) {
+          await postAiMessage(
+            chatId,
+            aiUser,
+            "شما به سقف گفت‌وگو با دستیار هوشمند رسیده‌اید؛ درخواست شما به اپراتور انسانی ارجاع می‌شود.\n—\nYou have reached the AI assistant conversation limit; your request is being transferred to your operator.",
+          );
+          const handoff = await escalateToOperator(chatId, { source: "quota" });
+          return { handled: true, escalated: handoff.escalated, reason: "quota_reached" };
+        }
+        return { handled: false, reason: "session_ended" };
       }
 
       // From here on the customer waits on the assistant: signal typing for
@@ -1217,11 +1611,58 @@ export function createTicketAiService(deps) {
 
         const hits =
           !retrieval.error && Array.isArray(retrieval.hits) ? retrieval.hits : [];
+        const strict = cfg.groundingMode !== "balanced";
+
+        // FREE knowledge-miss fast path (strict mode only): when retrieval
+        // found NOTHING and small talk is off, the model could only ever
+        // reply [[KB_MISS]] — so spend nothing and post the template
+        // directly. With small talk on the model must still judge whether
+        // this is a greeting, so the call happens (and is bounded by the
+        // daily cap + the miss-streak guard below).
+        const kbMissText =
+          (cfg.kbMissMessage && cfg.kbMissMessage.trim()) ||
+          DEFAULT_TICKET_AI_CONFIG.kbMissMessage;
+        // Consecutive-miss guard, checked BEFORE the provider call: a
+        // thread that already produced KB_MISS_STREAK_LIMIT misses in a row
+        // gets the token-free template directly — zero further spend until
+        // a real answer or a human reply resets the streak.
+        if (strict && (Number(missStreaks.get(chatId)) || 0) >= KB_MISS_STREAK_LIMIT) {
+          const stillActive = await awaitMaybe(isAiSessionStillActive(chatId));
+          if (!stillActive) return { handled: false, reason: "session_ended" };
+          await postAiMessage(chatId, aiUser, kbMissText);
+          bumpMissStreak(chatId);
+          return { handled: true, escalated: false, reason: "kb_miss_streak" };
+        }
+        if (strict && !hits.length && !cfg.smallTalkEnabled) {
+          const stillActive = await awaitMaybe(isAiSessionStillActive(chatId));
+          if (!stillActive) return { handled: false, reason: "session_ended" };
+          await postAiMessage(chatId, aiUser, kbMissText);
+          bumpMissStreak(chatId);
+          return { handled: true, escalated: false, reason: "kb_miss" };
+        }
+
+        // DAILY slot: reserved atomically BEFORE the provider call. A
+        // KB_MISS gives the slot back (the miss template is quota-free by
+        // agreement) — but the reservation window still bounds how many
+        // provider calls a flood of parallel messages can trigger.
+        if (dailyLimit > 0 && !(await awaitMaybe(reserveDailyAiSlot(chatId, dailyLimit, today)))) {
+          const stillActive = await getAiState(chatId);
+          if (stillActive.active) {
+            await postAiMessage(chatId, aiUser, DAILY_LIMIT_NOTICE);
+            await emitAiActiveChange(chatId, { status: stillActive.ticket?.status });
+            await awaitMaybe(claimAiSessionDeactivation(chatId));
+            return { handled: true, escalated: false, reason: "daily_limit_reached" };
+          }
+          return { handled: false, reason: "daily_limit_reached" };
+        }
 
         let reply = null;
         let usedModel = false;
         try {
-          const history = await buildHistory(chatId, aiUser.id);
+          const history = await buildHistory(chatId, aiUser.id, {
+            customerId: state.ticket.customerId,
+            excludeMessageId: messageId,
+          });
           const systemContent = hits.length
             ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${hits
                 .map((h, i) => `[[${i + 1}]] ${h.text}`)
@@ -1240,29 +1681,53 @@ export function createTicketAiService(deps) {
           err("LLM call failed — handing off", e?.message || e);
         }
 
-        const escalatedReply = usedModel && reply && reply.startsWith(ESCALATE_MARKER);
-        if (escalatedReply) {
-          reply = reply.replace(ESCALATE_MARKER, "").trim();
+        // Marker protocol, made robust (field review: a preamble like
+        // «متاسفم. [[KB_MISS]]» used to post the raw marker to the
+        // customer and skip the protocol). Markers are matched ANYWHERE in
+        // the reply and always stripped; an escalation wins over a miss.
+        const escalatedReply = usedModel && !!reply && reply.includes(ESCALATE_MARKER);
+        const kbMissReply =
+          usedModel && !!reply && !escalatedReply && reply.includes(KB_MISS_MARKER);
+        if (usedModel && reply) {
+          reply = reply
+            .split(ESCALATE_MARKER)
+            .join("")
+            .split(KB_MISS_MARKER)
+            .join("")
+            .trim();
         }
 
-        // CRAG strict grounding: the model judged the knowledge base cannot
-        // answer ([[KB_MISS]]). The LLM's improvisation is DISCARDED — the
-        // customer gets the owner-configured knowledge-miss message instead
-        // of a general-chatbot answer (field-reported: "which organization's
-        // address?!"). The session STAYS ACTIVE: the message points at the
-        // "request human support" button and the customer decides when to
-        // press it. The template is token-free and does not consume quota.
-        const kbMissReply = usedModel && reply && !escalatedReply && reply.startsWith(KB_MISS_MARKER);
-        if (kbMissReply) {
-          const missText =
-            (cfg.kbMissMessage && cfg.kbMissMessage.trim()) || DEFAULT_TICKET_AI_CONFIG.kbMissMessage;
-          await postAiMessage(chatId, aiUser, missText);
+        if (usedModel && kbMissReply) {
+          // Give the per-session slot back (miss template = quota-free),
+          // then bound the loop: a customer whose every question misses the
+          // knowledge base used to be able to loop paid LLM calls forever.
+          await awaitMaybe(releaseAiReplySlot(chatId));
+          const streak = bumpMissStreak(chatId);
+          const stillActive = await awaitMaybe(isAiSessionStillActive(chatId));
+          if (!stillActive) return { handled: false, reason: "session_ended" };
+          if (streak >= KB_MISS_STREAK_LIMIT) {
+            // Free template only from here on — no more provider calls for
+            // this thread until a real answer or a human reply resets it.
+            await postAiMessage(chatId, aiUser, kbMissText);
+            return { handled: true, escalated: false, reason: "kb_miss_streak" };
+          }
+          await postAiMessage(chatId, aiUser, kbMissText);
           return { handled: true, escalated: false, reason: "kb_miss" };
         }
+        resetMissStreak(chatId);
 
         if (usedModel && reply && !escalatedReply) {
+          // Takeover check (field review: the operator replied while the
+          // LLM call was in flight and the AI still posted after the
+          // hand-over). The atomic probe re-reads ai_active RIGHT before
+          // the post — a closed/referred/deactivated session drops the
+          // reply instead of landing after the operator's message.
+          const stillActive = await awaitMaybe(isAiSessionStillActive(chatId));
+          if (!stillActive) {
+            await awaitMaybe(releaseAiReplySlot(chatId));
+            return { handled: false, reason: "session_ended" };
+          }
           await postAiMessage(chatId, aiUser, reply);
-          await awaitMaybe(incrementTicketAiReplies(chatId));
           return {
             handled: true,
             escalated: false,
@@ -1272,6 +1737,10 @@ export function createTicketAiService(deps) {
 
         if (usedModel && escalatedReply && reply) {
           await postAiMessage(chatId, aiUser, reply);
+        } else if (usedModel && !escalatedReply) {
+          // Empty/failed model output with no escalation marker: give the
+          // reserved session slot back and hand off below.
+          await awaitMaybe(releaseAiReplySlot(chatId));
         }
         const handoff = await escalateToOperator(chatId, {
           source: escalatedReply ? "model" : "no_answer",
@@ -1291,16 +1760,36 @@ export function createTicketAiService(deps) {
     }
   }
 
-  async function buildHistory(chatId, aiUserId, limit = 8) {
+  async function buildHistory(chatId, aiUserId, { customerId = null, excludeMessageId = null, limit = 8 } = {}) {
     try {
-      const rows = await awaitMaybe(listRecentMessages(chatId, limit));
+      const rows = await awaitMaybe(listRecentMessages(chatId, limit + 4));
       const recent = (rows || [])
-        .filter((m) => m && m.body && !String(m.body).startsWith("[[system:"))
+        .filter((m) => {
+          if (!m || !m.body) return false;
+          if (String(m.body).startsWith("[[system:")) return false;
+          // The hooks fire AFTER the customer's message is stored, so the
+          // current question is already in the list — sending it again as
+          // the final turn duplicated it (field review).
+          if (excludeMessageId && String(m.id) === String(excludeMessageId)) return false;
+          return true;
+        })
         .slice(-limit);
-      return recent.map((m) => ({
-        role: String(m.user_id) === String(aiUserId) ? "assistant" : "user",
-        content: String(m.body).slice(0, 2000),
-      }));
+      return recent.map((m) => {
+        if (String(m.user_id) === String(aiUserId)) {
+          return { role: "assistant", content: String(m.body).slice(0, 2000) };
+        }
+        if (customerId && String(m.user_id) === String(customerId)) {
+          return { role: "user", content: String(m.body).slice(0, 2000) };
+        }
+        // Operator/staff turns used to be mapped to role:"user", so the
+        // model read the operator's words as the customer's. They are now
+        // labelled, which also keeps an injection via an operator turn
+        // distinguishable from the customer's own question.
+        return {
+          role: "user",
+          content: `[Support team] ${String(m.body).slice(0, 2000)}`,
+        };
+      });
     } catch {
       return [];
     }
@@ -1441,6 +1930,7 @@ export function createTicketAiService(deps) {
     }
 
     let inserted = 0;
+    const qaTotal = qaPairs.length;
     const embeddedDimension = await (async () => {
       // One probe embedding fixes the vector dimensionality for this batch.
       const vectors = await embedTexts(["dimension probe"], cfg);
@@ -1448,11 +1938,25 @@ export function createTicketAiService(deps) {
     })();
 
     if (qaPairs.length) {
+      // Field review: file ingest did NOT slice question/answer (the manual
+      // Q&A form does), so a 2 MB CSV row landed whole in the store and in
+      // every matching prompt. Same caps as ingestQaPair.
+      qaPairs = qaPairs.slice(0, 400).map((p) => ({
+        question: String(p.question || "").slice(0, 2000),
+        answer: String(p.answer || "").slice(0, 8000),
+      }));
+      // Idempotent re-upload: the same file (same title) replaces its
+      // previous rows instead of duplicating every one of them. Not
+      // transactional — the store is append-only knowledge, and a partial
+      // file is visible and re-uploadable, never corrupt.
+      await awaitMaybe(dbRun("DELETE FROM ai_knowledge WHERE title = ?", [name]));
+      vectorCache.clear();
       const vectors = await embedTexts(
-        qaPairs.slice(0, 400).map((p) => `${p.question}\n${p.answer.slice(0, 400)}`),
+        qaPairs.map((p) => `${p.question}\n${p.answer.slice(0, 400)}`),
         cfg,
       );
-      for (let i = 0; i < qaPairs.slice(0, 400).length; i += 1) {
+      for (let i = 0; i < qaPairs.length; i += 1) {
+        await assertKnowledgeNotFull();
         await insertKnowledgeRow({
           kind: "qa",
           question: qaPairs[i].question,
@@ -1468,8 +1972,11 @@ export function createTicketAiService(deps) {
     if (plainText) {
       const chunks = chunkText(plainText);
       if (chunks.length) {
+        await awaitMaybe(dbRun("DELETE FROM ai_knowledge WHERE title = ?", [name]));
+        vectorCache.clear();
         const vectors = await embedTexts(chunks.slice(0, 400), cfg);
         for (let i = 0; i < chunks.slice(0, 400).length; i += 1) {
+          await assertKnowledgeNotFull();
           await insertKnowledgeRow({
             kind: "doc",
             title: name,
@@ -1487,7 +1994,7 @@ export function createTicketAiService(deps) {
       inserted,
       kind: qaPairs.length ? "qa" : "doc",
       dimensions: embeddedDimension,
-      truncated: qaPairs.length > 400 || chunkText(plainText || "").length > 400,
+      truncated: qaTotal > 400 || chunkText(plainText || "").length > 400,
     };
   }
 
@@ -1506,6 +2013,7 @@ export function createTicketAiService(deps) {
       throw e;
     }
     const [vector] = await embedTexts([`${q}\n${a.slice(0, 400)}`], cfg);
+    await assertKnowledgeNotFull();
     const id = await insertKnowledgeRow({
       kind: "qa",
       question: q,
@@ -1567,6 +2075,7 @@ export function createTicketAiService(deps) {
         [JSON.stringify(vector), Array.isArray(vector) ? vector.length : null, embedderTag(cfg), row.id],
       ),
     );
+    vectorCache.clear();
     return getKnowledgeItem(id);
   }
 
@@ -1612,6 +2121,7 @@ export function createTicketAiService(deps) {
         updated += 1;
       }
     }
+    vectorCache.clear();
     info(`knowledge re-embedded with ${tag}: ${updated} rows`);
     return { updated, embedder: tag };
   }
@@ -1632,13 +2142,28 @@ export function createTicketAiService(deps) {
   // the owner can test exactly what is in the form before committing it.
   async function testProvider(overrides = {}) {
     const saved = await loadConfig();
+    // The tester accepts OVERRIDES (base URL / key / models typed but not
+    // yet saved) — but the stored key is NEVER sent to a base URL the
+    // owner did not pair it with (field review: the tester merged the new
+    // URL with the stored key, so any owner-session holder could extract
+    // the secret to their own host). A different origin without a typed
+    // key runs the probe keyless: the auth check honestly fails.
+    const urlChanged =
+      overrides.apiBaseUrl !== undefined &&
+      originOf(overrides.apiBaseUrl) !== originOf(saved.apiBaseUrl);
     const cfg = sanitizeConfig({
       ...saved,
       ...overrides,
-      // Absent/blank key in the override = keep the stored key (the panel
-      // only sends the field when the owner typed a new one).
-      apiKey: overrides.apiKey ? String(overrides.apiKey) : saved.apiKey,
+      apiKey: overrides.apiKey
+        ? String(overrides.apiKey)
+        : urlChanged
+          ? ""
+          : saved.apiKey,
     });
+    // SSRF/scheme guard runs on the tester too (same rules as saveConfig).
+    // An EMPTY base URL is left to the tester's own honest "No base URL
+    // configured." check below.
+    if (cfg.apiBaseUrl) assertSafeProviderBaseUrl(cfg.apiBaseUrl);
     const checks = [];
     const push = (id, ok, detail, latencyMs, extra = {}) =>
       checks.push({ id, ok: Boolean(ok), detail: String(detail || ""), latencyMs, ...extra });
@@ -1663,12 +2188,15 @@ export function createTicketAiService(deps) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 20000);
       let response;
+      let modelsPayload = null;
       try {
         response = await doFetch(`${cfg.apiBaseUrl}/models`, {
           method: "GET",
           headers: { Authorization: `Bearer ${cfg.apiKey}` },
           signal: controller.signal,
         });
+        // Body read stays under the SAME deadline (see embedTexts).
+        modelsPayload = await readJsonLimited(response);
       } finally {
         clearTimeout(timer);
       }
@@ -1678,7 +2206,7 @@ export function createTicketAiService(deps) {
         detail = `Reachable, but the API key was rejected (HTTP ${response.status}).`;
       } else if (response.status >= 200 && response.status < 300) {
         authState = "ok";
-        const payload = await response.json().catch(() => ({}));
+        const payload = modelsPayload;
         modelIds = (payload?.data || [])
           .map((m) => m?.id)
           .filter((v) => typeof v === "string");

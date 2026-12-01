@@ -1069,21 +1069,30 @@ export default function ChatWindowPanel({
     activeChat?.ticket_ai_active === true;
   const [ticketActionBusy, setTicketActionBusy] = useState(false);
   const [escalateBusy, setEscalateBusy] = useState(false);
+  // Field review: the escalate button used to swallow every error silently —
+  // a stale strip plus a dead button with zero feedback. Any non-success
+  // outcome now surfaces here.
+  const [escalateNotice, setEscalateNotice] = useState("");
 
   const handleEscalateToHuman = async () => {
     if (!activeChatId || escalateBusy) return;
     setEscalateBusy(true);
+    setEscalateNotice("");
     try {
-      await escalateTicketToHuman({
+      const result = await escalateTicketToHuman({
         chatId: activeChatId,
         creator: user?.username,
       });
-      // The server announces the handoff in-thread (system message +
-      // ticket_updated + chat_list_changed); the parent's realtime handlers
-      // refresh the chat shape. No local mutation needed here.
-    } catch {
+      if (result?.alreadyHuman || result?.escalated === false) {
+        setEscalateNotice(t("common.ticketAlreadyHuman"));
+      }
+      // A successful hand-off is announced in-thread by the server (the
+      // hand-off note + ticket_updated + chat_list_changed); the strip
+      // flips via the refreshed chat payload.
+    } catch (e) {
       // Server keeps the authority (403 non-member / 400 closed /
-      // 503 no operator available) — the strip simply stays as-is.
+      // 503 no operator available) — but the customer must SEE that.
+      setEscalateNotice(e?.message || t("common.ticketEscalateFailed"));
     } finally {
       setEscalateBusy(false);
     }
@@ -1865,6 +1874,15 @@ export default function ChatWindowPanel({
                   >
                     {t("common.ticketRequestHuman")}
                   </button>
+                ) : null}
+                {escalateNotice ? (
+                  <span
+                    role="status"
+                    className="max-w-[240px] truncate text-[11px] font-medium text-orange-600 dark:text-orange-300"
+                    title={escalateNotice}
+                  >
+                    {escalateNotice}
+                  </span>
                 ) : null}
                 {/* Permission-gated (1.7.0): the close action needs
                     'ticket.close'; refer needs 'ticket.refer'. */}

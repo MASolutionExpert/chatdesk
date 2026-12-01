@@ -182,6 +182,10 @@ export const modals = {
       loadError: "Could not load departments.",
       startError: "Unable to start the conversation.",
       start: "Start conversation",
+      messageLabel: "Your message",
+      messageHint:
+        "Describe your question or problem — the operator with the fewest open conversations is assigned and replies here.",
+      messageRequired: "A first message is required to open a support ticket.",
       // SupportPickerPage (the full-page picker shown after signup).
       welcome: "Welcome, {name}!",
       pickerSubtitle: "Which department can help you today?",
@@ -438,6 +442,10 @@ export const modals = {
       loadError: "دریافت بخش‌ها ممکن نشد.",
       startError: "شروع گفتگو ممکن نشد.",
       start: "شروع گفتگو",
+      messageLabel: "پیام شما",
+      messageHint:
+        "سؤال یا مشکل خود را بنویسید — اپراتوری که کمترین گفت‌وگوی باز را دارد اختصاص می‌یابد و همین‌جا پاسخ می‌دهد.",
+      messageRequired: "برای باز کردن تیکت پشتیبانی، نوشتن اولین پیام الزامی است.",
       // صفحهٔ انتخاب بخش (بعد از ثبت‌نام).
       welcome: "خوش آمدید، {name}!",
       pickerSubtitle: "امروز کدام بخش می‌تواند به شما کمک کند؟",

@@ -635,10 +635,13 @@ export const admin = {
         "After this many AI replies the assigned operator takes over automatically. The counter resets every time a ticket is reopened. 0 = unlimited.",
       dailyLimitLabel: "Daily AI reply cap (per ticket)",
       dailyLimitHint:
-        "Maximum assistant messages per ticket in one calendar day — the welcome message counts too. Closing and reopening the ticket does NOT reset this counter, so it cannot be farmed. 0 = unlimited.",
+        "Maximum real AI answers per ticket in one calendar day — the welcome message and system notices never count. The counter is reserved before each AI call and is NOT reset by closing and reopening the ticket, so it cannot be farmed. 0 = unlimited.",
+      dailyLimitTimezoneLabel: "Daily-cap time zone (optional)",
+      dailyLimitTimezoneHint:
+        "IANA zone used for the daily cap's “today” (e.g. Asia/Tehran). Empty = the server's local time zone — on a UTC server the cap would otherwise reset at 03:30 for Tehran users.",
       systemPromptLabel: "Extra instructions (optional)",
       systemPromptHint:
-        "Always enforced, in every chat, with the HIGHEST priority — before any other rule. Use {welcome} to embed the current welcome-message text, e.g. “On greetings, send exactly this welcome message: {welcome}”.",
+        "Always enforced, in every chat, with the HIGHEST priority — before any other rule. Use {welcome} to embed the current welcome-message text, e.g. “On greetings, send exactly this welcome message: {welcome}”. Note: directives live inside the AI prompt, so treat them as customer-visible — never put secrets here.",
       systemPromptPlaceholder: "e.g. Always mention the return policy link…",
       groundingLabel: "Answering mode",
       groundingStrict: "Knowledge base only (strict RAG)",
@@ -669,7 +672,7 @@ export const admin = {
       embeddingModelLabel: "Embedding model",
       thresholdLabel: "Minimum similarity",
       thresholdHint:
-        "Knowledge hits below this cosine similarity are left out of the context. 0 = use whatever exists. With the built-in embedder, 0.15–0.25 is typical; with provider embeddings, 0.3+.",
+        "Knowledge hits below this cosine similarity are left out of the context. 0 = use whatever exists. With the built-in embedder, 0.35 is the default — unrelated Persian questions can score up to ~0.27; with provider embeddings, 0.3+.",
       contextRowsLabel: "Knowledge rows per answer",
       save: "Save settings",
       clearKey: "Remove key",
@@ -1382,10 +1385,13 @@ export const admin = {
         "پس از این تعداد پاسخ، اپراتورِ همان تیکت به‌طور خودکار کار را دست می‌گیرد. شمارنده با هر بازگشایی تیکت صفر می‌شود. صفر = نامحدود.",
       dailyLimitLabel: "سقف پاسخ‌های هوش مصنوعی در هر روز",
       dailyLimitHint:
-        "حداکثر پیام‌های دستیار برای هر تیکت در یک روز تقویمی — پیام خوشامد هم شمرده می‌شود. بستن و بازگشایی تیکت این شمارنده را صفر نمی‌کند، پس نمی‌توان از آن سوءاستفاده کرد. صفر = نامحدود.",
+        "حداکثر پاسخ‌های واقعی هوش مصنوعی برای هر تیکت در یک روز تقویمی — پیام خوشامد و اعلان‌های سیستمی هرگز شمرده نمی‌شوند. سهمیه قبل از هر فراخوان رزرو می‌شود و بستن و بازگشایی تیکت آن را صفر نمی‌کند، پس نمی‌توان سوءاستفاده کرد. صفر = نامحدود.",
+      dailyLimitTimezoneLabel: "منطقهٔ زمانی سقف روزانه (اختیاری)",
+      dailyLimitTimezoneHint:
+        "نام IANA برای محاسبهٔ «امروزِ» سقف روزانه (مثلاً Asia/Tehran). خالی = منطقهٔ زمانی سرور — روی سرور UTC سقف به‌جای نیمه‌شب تهران ساعت ۳:۳۰ صبح صفر می‌شد.",
       systemPromptLabel: "دستورالعمل اضافه (اختیاری)",
       systemPromptHint:
-        "همیشه و در تمام چت‌ها با بالاترین اولویت اعمال می‌شود — حتی اگر با بقیه قوانین تضاد داشته باشد. با {welcome} می‌توانید متن فعلی پیام خوشامد را داخل دستور بیاورید؛ مثلاً «در پاسخ به سلام و احوال‌پرسی دقیقاً همین پیام خوشامد را بفرست: {welcome}».",
+        "همیشه و در تمام چت‌ها با بالاترین اولویت اعمال می‌شود — حتی اگر با بقیه قوانین تضاد داشته باشد. با {welcome} می‌توانید متن فعلی پیام خوشامد را داخل دستور بیاورید؛ مثلاً «در پاسخ به سلام و احوال‌پرسی دقیقاً همین پیام خوشامد را بفرست: {welcome}». توجه: این دستورها داخل پرامپت هوش مصنوعی قرار می‌گیرند، پس مشتری می‌تواند مدل را وادار به بازگویی آنها کند — هرگز رمز یا اطلاعات محرمانه اینجا ننویسید.",
       systemPromptPlaceholder: "مثلاً همیشه لینک سیاست بازگشت کالا را ذکر کن…",
       groundingLabel: "حالت پاسخ‌گویی",
       groundingStrict: "فقط مخزن دانش (RAG سخت‌گیرانه)",
@@ -1416,7 +1422,7 @@ export const admin = {
       embeddingModelLabel: "مدل embedding",
       thresholdLabel: "حداقل شباهت",
       thresholdHint:
-        "مورد دانشی که شباهت کسینوسی‌اش از این مقدار کمتر باشد از بافت پاسخ حذف می‌شود. صفر = استفاده از هر چه موجود است. با embedder داخلی معمولاً ۰/۱۵ تا ۰/۲۵ مناسب است؛ با embedding سرویس‌دهنده ۰/۳ به بالا.",
+        "مورد دانشی که شباهت کسینوسی‌اش از این مقدار کمتر باشد از بافت پاسخ حذف می‌شود. صفر = استفاده از هر چه موجود است. با embedder داخلی مقدار پیش‌فرض ۰/۳۵ است — سؤال‌های بی‌ربط فارسی تا حدود ۰/۲۷ هم امتیاز می‌گیرند؛ با embedding سرویس‌دهنده ۰/۳ به بالا.",
       contextRowsLabel: "تعداد ردیف دانش در هر پاسخ",
       save: "ذخیرهٔ تنظیمات",
       clearKey: "حذف کلید",

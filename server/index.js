@@ -1625,7 +1625,12 @@ async function cleanupExpiredTextOnlyMessages() {
     await adminTransaction(async (transactionRun) => {
       for (const chunk of chunkArray(messageIds, 500)) {
         for (const table of ["chat_message_reads", "hidden_chat_messages", "chat_messages"]) {
-          const { sql, params } = toSql(dbKnex(table).whereIn("message_id", chunk).del());
+          // The two join tables key on message_id; chat_messages keys on
+          // id. Using message_id for chat_messages made the final DELETE
+          // fail with `column "message_id" does not exist` on EVERY run —
+          // the text-retention purge never deleted anything (review A3).
+          const keyColumn = table === "chat_messages" ? "id" : "message_id";
+          const { sql, params } = toSql(dbKnex(table).whereIn(keyColumn, chunk).del());
           await transactionRun(sql, params);
         }
       }

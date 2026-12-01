@@ -30,13 +30,18 @@
  */
 export const migration051TicketAiState = {
   version: 51,
-  up: ({ db, tableExists, hasColumn }) => {
+  // NOTE: `up` MUST be async and MUST await every db.run call, exactly like
+  // migration 050: the runner only guarantees statement ordering through the
+  // awaited promise chain. A silently failed (or un-awaited) ALTER here is
+  // NOT cosmetic — `listChatsForUser` selects t.ai_active unconditionally,
+  // so a missing column would 500 every user's chat list.
+  up: async ({ db, tableExists, hasColumn }) => {
     if (!tableExists("tickets")) return;
     if (!hasColumn("tickets", "ai_active")) {
-      db.run("ALTER TABLE tickets ADD COLUMN ai_active INTEGER NOT NULL DEFAULT 0");
+      await db.run("ALTER TABLE tickets ADD COLUMN ai_active INTEGER NOT NULL DEFAULT 0");
     }
     if (!hasColumn("tickets", "ai_replies")) {
-      db.run("ALTER TABLE tickets ADD COLUMN ai_replies INTEGER NOT NULL DEFAULT 0");
+      await db.run("ALTER TABLE tickets ADD COLUMN ai_replies INTEGER NOT NULL DEFAULT 0");
     }
   },
 };

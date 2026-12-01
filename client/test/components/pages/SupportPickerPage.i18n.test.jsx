@@ -15,11 +15,11 @@ const DEPARTMENTS = [
   { id: 2, name: "فنی", description: "رفع اشکال محصول", color: "#f59e0b" },
 ];
 
-function mockDepartments(departments = DEPARTMENTS) {
+function mockDepartments(departments = DEPARTMENTS, { aiHandled = true } = {}) {
   return vi.fn((_url) =>
     Promise.resolve({
       ok: true,
-      json: () => Promise.resolve({ departments }),
+      json: () => Promise.resolve({ departments, aiHandled }),
     }),
   );
 }
@@ -71,7 +71,8 @@ describe("SupportPickerPage i18n", () => {
 
     // Selecting a department is ALL the picker needs: no message textarea —
     // the conversation starts with the assistant's welcome message in the
-    // ticket window (AI-first flow), and the start button enables alone.
+    // ticket window (AI-first flow, the departments payload carries
+    // aiHandled: true), and the start button enables alone.
     await userEvent.click(page.getByRole("button", { name: "Sales" }));
     await expect
       .element(page.getByRole("textbox"))
@@ -79,6 +80,25 @@ describe("SupportPickerPage i18n", () => {
     await expect
       .element(page.getByRole("button", { name: "Start conversation" }))
       .toBeEnabled();
+  });
+
+  test("shows a required message box when the assistant will NOT greet (aiHandled false)", async () => {
+    seedLang("en");
+    vi.stubGlobal("fetch", mockDepartments(DEPARTMENTS, { aiHandled: false }));
+    renderPicker({ username: "0012345678", nickname: "Ali" });
+
+    await expect
+      .element(page.getByRole("button", { name: "Sales" }))
+      .toBeInTheDocument();
+    // Plain operator ticket: the first message is required (the server
+    // refuses empty tickets — review R1), so the message box is shown.
+    const box = page.getByRole("textbox");
+    await expect.element(box).toBeInTheDocument();
+    await userEvent.click(page.getByRole("button", { name: "Sales" }));
+    await userEvent.click(page.getByRole("button", { name: "Start conversation" }));
+    await expect
+      .element(page.getByText("A first message is required to open a support ticket."))
+      .toBeInTheDocument();
   });
 
   test("renders Persian strings when the UI language is fa", async () => {

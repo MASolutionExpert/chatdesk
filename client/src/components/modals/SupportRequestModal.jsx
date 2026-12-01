@@ -30,6 +30,13 @@ export default function SupportRequestModal({
   const [selectedDept, setSelectedDept] = useState(null);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  // Whether the assistant will greet new tickets (server flag from the
+  // departments payload). When it is OFF the ticket is a classic operator
+  // one, and the server refuses empty tickets — the customer needs a first
+  // message box (field review R1: AI-off installs previously created
+  // silent, empty, unpushed tickets).
+  const [aiHandled, setAiHandled] = useState(false);
+  const [message, setMessage] = useState("");
 
   useEffect(() => {
     if (!open) return;
@@ -40,7 +47,9 @@ export default function SupportRequestModal({
     listDepartments()
       .then((res) => res.json())
       .then((data) => {
-        if (isMounted) setDepartments(Array.isArray(data?.departments) ? data.departments : []);
+        if (!isMounted) return;
+        setDepartments(Array.isArray(data?.departments) ? data.departments : []);
+        setAiHandled(Boolean(data?.aiHandled));
       })
       .catch(() => {
         if (isMounted) setError(t("modals.support.loadError"));
@@ -58,15 +67,25 @@ export default function SupportRequestModal({
 
   async function submit() {
     if (!selectedDept || submitting) return;
+    if (!aiHandled && !message.trim()) {
+      // AI is off: the operator ticket needs a first message (server 400s
+      // otherwise) — catch it here instead of a round-trip.
+      setError(t("modals.support.messageRequired"));
+      return;
+    }
     setSubmitting(true);
     setError("");
     try {
       const res = await createSupportRequest({
         departmentId: selectedDept.id,
         creator: username,
+        message: message.trim() || undefined,
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (data?.code === "message_required") {
+          throw new Error(t("modals.support.messageRequired"));
+        }
         throw new Error(data?.error || t("modals.support.startError"));
       }
       onCreated?.(data);
@@ -157,6 +176,28 @@ export default function SupportRequestModal({
             </p>
           )}
         </div>
+
+        {!aiHandled && !departmentsLoading && departments.length ? (
+          <div className="mt-4">
+            <label
+              htmlFor="support-request-message"
+              className="block text-sm font-semibold text-slate-700 dark:text-slate-200"
+            >
+              {t("modals.support.messageLabel")}
+            </label>
+            <textarea
+              id="support-request-message"
+              className="mt-1.5 min-h-20 w-full rounded-2xl border border-emerald-200 bg-white px-4 py-3 text-sm text-slate-700 outline-hidden transition focus:border-emerald-400 focus:ring-2 focus:ring-emerald-300/60 dark:border-emerald-500/30 dark:bg-slate-900 dark:text-slate-100"
+              value={message}
+              onChange={(e) => setMessage(e.target.value)}
+              maxLength={4000}
+              dir="auto"
+            />
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {t("modals.support.messageHint")}
+            </p>
+          </div>
+        ) : null}
 
         {error ? (
           <p className="mt-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-900/40 dark:text-rose-200">

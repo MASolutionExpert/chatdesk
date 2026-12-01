@@ -1027,7 +1027,11 @@ EOF
   local calls_file="$TEST_DIR/psql_calls.log"
   local created_db_file="$TEST_DIR/db_created"
   local created_role_file="$TEST_DIR/role_created"
+  local captured_role_sql="$TEST_DIR/psql_calls.role.sql"
 
+  # Since fa0bba0 the role SQL (containing the password) is piped via
+  # STDIN from a 0600 temp file — never through argv. The stub must read
+  # its stdin to see the SQL (the old argv-only stub was blind to it).
   sudo() {
     local args=("$@")
     echo "${args[*]}" >> "$calls_file"
@@ -1044,8 +1048,14 @@ EOF
       return 0
     fi
 
-    if [[ "${args[*]}" == *'CREATE ROLE "custom_user"'* ]]; then
-      touch "$created_role_file"
+    # The stdin-fed role SQL: capture and inspect it.
+    if [[ "${args[*]}" == *"psql -v ON_ERROR_STOP=1"* ]] && [[ " ${args[*]} " != *" -c "* ]]; then
+      # NB: the capture path must NOT be named role_sql_file —
+      # ensure_local_postgres_setup declares its own `local role_sql_file`
+      # (mktemp), and `local` PRESERVES the export attribute, overwriting
+      # the value exported to the sudo stub's child bash.
+      cat > "$captured_role_sql"
+      grep -q 'CREATE ROLE "custom_user"' "$captured_role_sql" && touch "$created_role_file"
       return 0
     fi
 
@@ -1065,12 +1075,14 @@ EOF
     return 0
   }
   export -f sudo
-  export calls_file created_db_file created_role_file
+  export calls_file created_db_file created_role_file captured_role_sql
 
   run ensure_local_postgres_setup
   [ "$status" -eq 0 ]
   [ -f "$created_role_file" ]
   [ -f "$created_db_file" ]
+  grep -q 'CREATE ROLE "custom_user"' "$captured_role_sql"
+  grep -q "custom_pass" "$captured_role_sql"
 }
 
 @test "ensure_local_postgres_setup: updates role and skips CREATE DATABASE when database and role already exist" {
@@ -1083,7 +1095,9 @@ POSTGRES_USER=existing_user
 POSTGRES_PASSWORD=updated_pass
 EOF
   local calls_file="$TEST_DIR/psql_calls_existing.log"
+  local captured_role_sql="$TEST_DIR/psql_calls_existing.role.sql"
 
+  # The ALTER ROLE statement travels via STDIN (fa0bba0) — capture it.
   sudo() {
     local args=("$@")
     echo "${args[*]}" >> "$calls_file"
@@ -1102,16 +1116,21 @@ EOF
       return 0
     fi
 
+    if [[ "${args[*]}" == *"psql -v ON_ERROR_STOP=1"* ]] && [[ " ${args[*]} " != *" -c "* ]]; then
+      cat > "$captured_role_sql"
+      return 0
+    fi
+
     return 0
   }
   export -f sudo
-  export calls_file
+  export calls_file captured_role_sql
 
   run ensure_local_postgres_setup
   [ "$status" -eq 0 ]
-  # Role was altered, not created
-  grep -q 'ALTER ROLE "existing_user"' "$calls_file"
-  ! grep -q 'CREATE ROLE "existing_user"' "$calls_file"
+  # Role was altered (via the captured stdin SQL), not created
+  grep -q 'ALTER ROLE "existing_user"' "$captured_role_sql"
+  ! grep -q 'CREATE ROLE "existing_user"' "$captured_role_sql"
   # Database was not re-created
   ! grep -q 'CREATE DATABASE "existing_db"' "$calls_file"
   # Permissions were still granted
@@ -1879,7 +1898,7 @@ setup_test_git_repo() {
   [[ "$args" =~ "--profile shortlived" ]]
 }
 
-@test "configure_lego_renewal_timer: writes ExecStart with run subcommand and valid lego v5 flags" {
+@test "configure_lego_renewal_timer: writes ExecStart with the lego v4 renew command and valid flags" {
   LEGO_BIN="$TEST_DIR/fake_lego"
   touch "$LEGO_BIN"
   chmod +x "$LEGO_BIN"
@@ -1894,7 +1913,11 @@ setup_test_git_repo() {
   run configure_lego_renewal_timer
   [ "$status" -eq 0 ]
   [ -f "$LEGO_RENEW_SERVICE_FILE" ]
-  grep -Fq "ExecStart=$LEGO_BIN run --accept-tos --email test@example.com --path $TEST_DIR/lego --http --http.webroot $TEST_DIR/acme --domains 1.2.3.4 --profile shortlived" "$LEGO_RENEW_SERVICE_FILE"
+  # lego v4 syntax (the latest released lego is v4.35.x — there is no v5):
+  # `renew --days N` is the supported renewal invocation. An earlier draft
+  # of this test expected a hypothetical v5 `run` subcommand and failed
+  # every CI run since v1.9.0 without any real bug behind it.
+  grep -Fq "ExecStart=$LEGO_BIN renew --days 3 --accept-tos --email test@example.com --path $TEST_DIR/lego --http --http.webroot $TEST_DIR/acme --domains 1.2.3.4 --profile shortlived" "$LEGO_RENEW_SERVICE_FILE"
 }
 
 @test "write_nginx_site_config: listens on port 80 for initial HTTP setup in IP certbot mode" {

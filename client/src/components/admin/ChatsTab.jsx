@@ -1,6 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { ChevronDown, Filter, Globe, Headset, Lock, Megaphone, MessageCircleMore, Pencil, Phone, Plus, Trash, User, Users } from "../../icons/lucide.js";
-import { api, cardCls, btnPrimary, iconBtn, inputSmCls, fmtDate, DEFAULT_PAGE_SIZE } from "./adminShared.js";
+import { api, cardCls, btnPrimary, iconBtn, inputSmCls, fmtDate, fmtDateTime, DEFAULT_PAGE_SIZE } from "./adminShared.js";
 import { LoadingRows, EmptyState, FilterPopover, SortTh, Pagination, TabToolbar, TabSearchInput } from "./AdminCommon.jsx";
 import CallsHistory from "./CallsHistory.jsx";
 import AdminGroupModal from "./AdminGroupModal.jsx";
@@ -390,9 +390,9 @@ const ChatsTab = forwardRef(function ChatsTab({ active = true, onMutated, onStat
                       )}
                       <span className="flex items-center gap-1"><Users size={11} className="text-slate-400" />{formatCompactCount(c.member_count, { lang })}</span>
                       <span className="flex items-center gap-1 tabular-nums" title={formatFullCount(c.message_count)}><MessageCircleMore size={11} className="text-slate-400" />{formatCompactCount(c.message_count, { lang })}</span>
-                      <span className="flex items-center gap-1 tabular-nums" title={c.last_message_at ? fmtDate(c.last_message_at) : ""}>
+                      <span className="flex items-center gap-1 tabular-nums" title={c.last_message_at ? fmtDateTime(c.last_message_at) : ""}>
                         <MessageCircleMore size={11} className="text-slate-400" />
-                        <span className="text-slate-400 dark:text-slate-500">{c.last_message_at ? fmtDate(c.last_message_at) : "—"}</span>
+                        <span className="text-slate-400 dark:text-slate-500">{c.last_message_at ? fmtDateTime(c.last_message_at) : "—"}</span>
                       </span>
                       <span className="text-slate-400 dark:text-slate-500">{fmtDate(c.created_at)}</span>
                     </div>
@@ -495,7 +495,7 @@ const ChatsTab = forwardRef(function ChatsTab({ active = true, onMutated, onStat
                         <span className="flex items-center gap-1 tabular-nums" title={formatFullCount(c.message_count)}><MessageCircleMore size={11} className="text-slate-400" />{formatCompactCount(c.message_count, { lang })}</span>
                       </td>
                       <td className="px-4 py-2.5 text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
-                        {c.last_message_at ? fmtDate(c.last_message_at) : "—"}
+                        {c.last_message_at ? fmtDateTime(c.last_message_at) : "—"}
                       </td>
                       <td className="px-4 py-2.5 text-[11px] text-slate-400 dark:text-slate-500">{fmtDate(c.created_at)}</td>
                       <td className="px-4 py-2.5">

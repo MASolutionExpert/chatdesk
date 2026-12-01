@@ -2293,7 +2293,7 @@ function registerMessageRoutes(app, deps) {
       !result.deduped
     ) {
       void ticketAiService
-        .onCustomerMessage({ chatId, chat, user, text: bodyText })
+        .onCustomerMessage({ chatId, chat, user, text: bodyText, messageId: result.messageId })
         .catch(() => {});
     }
     // Ticket AI layer: a HUMAN staff reply in the thread IS the handover —
@@ -2527,7 +2527,6 @@ function registerMessageRoutes(app, deps) {
       username,
       sourceMessageId,
       targetChatIds = [],
-      body,
     } = req.body || {};
     if (!username || !sourceMessageId || !Array.isArray(targetChatIds) || !targetChatIds.length) {
       return res.status(400).json({
@@ -2564,7 +2563,17 @@ function registerMessageRoutes(app, deps) {
     }
     const forwardOrigin = await deriveForwardOrigin(sourceMessage, sourceChat);
 
-    const forwardBody = String(body || "");
+    // The forwarded body is the SERVER-STORED source content (edited body
+    // when the message was edited) — never the client's `body` field.
+    // Field review N5: the client-supplied body used to be forwarded
+    // verbatim while the target message carried the SOURCE author's
+    // forward-origin metadata, so arbitrary forged text appeared under
+    // someone else's name ("The CEO said …").
+    const forwardBody = String(
+      sourceMessage.edited
+        ? (sourceMessage.edited_body ?? sourceMessage.body ?? "")
+        : (sourceMessage.body ?? ""),
+    );
     if (!forwardBody.trim()) {
       return res.status(400).json({ error: "Forwarded message body is required." });
     }

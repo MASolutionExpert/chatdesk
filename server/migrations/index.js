@@ -50,6 +50,7 @@ import { migration049PushMessagePreviewRestore } from "./049-push-message-previe
 import { migration050AiKnowledge } from "./050-ai-knowledge.js";
 import { migration051TicketAiState } from "./051-ticket-ai-state.js";
 import { migration052AiKnowledgeEmbedder } from "./052-ai-knowledge-embedder.js";
+import { migration053TicketAiDailyCap } from "./053-ticket-ai-daily-cap.js";
 
 export const migrations = [
   migration001InitialSchema,
@@ -104,4 +105,5 @@ export const migrations = [
   migration050AiKnowledge,
   migration051TicketAiState,
   migration052AiKnowledgeEmbedder,
+  migration053TicketAiDailyCap,
 ];

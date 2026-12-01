@@ -381,7 +381,7 @@ describe("ChatProfileModal — member list row badges", () => {
       />,
     );
     await expect
-      .element(page.getByLabelText("Server Admin"))
+      .element(page.getByLabelText("Support Operator"))
       .toBeInTheDocument();
   });
 
@@ -403,7 +403,7 @@ describe("ChatProfileModal — member list row badges", () => {
     );
     await expect.element(page.getByLabelText("Verified")).toBeInTheDocument();
     await expect
-      .element(page.getByLabelText("Server Admin"))
+      .element(page.getByLabelText("Support Operator"))
       .toBeInTheDocument();
   });
 

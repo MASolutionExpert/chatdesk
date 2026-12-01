@@ -179,29 +179,75 @@ export default function AiTab() {
     setConfig((prev) => ({ ...prev, [key]: value }));
   };
 
+  // Number fields store `e.target.value` strings. A CLEARED field must
+  // mean "unchanged" — `Number("")` is 0, and 0 means unlimited quota /
+  // disabled gate / everything-passes threshold (field review: clearing a
+  // number input silently disarmed the quota). Returns undefined so the
+  // key is omitted from the patch and the server keeps the stored value.
+  const numOrOmit = (value) => {
+    if (value === "" || value === null || value === undefined) return undefined;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : undefined;
+  };
+
+  // Per-section save (field review: every Save button used to send the
+  // WHOLE editable mirror, so flipping the enable toggle silently committed
+  // half-typed edits in other sections). Each section passes its own keys;
+  // empty number fields are omitted rather than coerced to 0.
+  const BEHAVIOR_KEYS = [
+    "welcomeMessage",
+    "maxAiMessages",
+    "dailyAiLimit",
+    "dailyLimitTimezone",
+    "systemPrompt",
+    "groundingMode",
+    "smallTalkEnabled",
+    "kbMissMessage",
+  ];
+  const PROVIDER_KEYS = [
+    "apiBaseUrl",
+    "chatModel",
+    "embeddingMethod",
+    "embeddingModel",
+    "similarityThreshold",
+    "contextRows",
+  ];
+  const NUMBER_KEYS = new Set(["maxAiMessages", "dailyAiLimit", "similarityThreshold", "contextRows"]);
+
   const saveConfig = useCallback(
-    async (extraPatch) => {
+    async (extraPatch, sectionKeys = null) => {
       if (!config) return;
       setSaving(true);
       try {
-        const patch = {
-          enabled: Boolean(config.enabled),
-          welcomeMessage: config.welcomeMessage ?? "",
-          maxAiMessages: Number(config.maxAiMessages ?? 5),
-          dailyAiLimit: Number(config.dailyAiLimit ?? 0),
-          apiBaseUrl: config.apiBaseUrl ?? "",
-          chatModel: config.chatModel ?? "",
-          embeddingMethod: config.embeddingMethod === "provider" ? "provider" : "builtin",
-          embeddingModel: config.embeddingModel ?? "",
-          similarityThreshold: Number(config.similarityThreshold ?? 0.25),
-          contextRows: Number(config.contextRows ?? 4),
-          systemPrompt: config.systemPrompt ?? "",
-          groundingMode: config.groundingMode === "balanced" ? "balanced" : "strict",
-          smallTalkEnabled: config.smallTalkEnabled === undefined ? true : Boolean(config.smallTalkEnabled),
-          kbMissMessage: config.kbMissMessage ?? "",
-          ...extraPatch,
-        };
-        const data = await api.put("/api/admin/ticket-ai", patch);
+        const patch = {};
+        const sourceKeys = sectionKeys
+          ? sectionKeys.filter((k) => !NUMBER_KEYS.has(k))
+          : BEHAVIOR_KEYS.filter((k) => !NUMBER_KEYS.has(k));
+        for (const key of sourceKeys) {
+          const value = config[key];
+          if (value !== undefined) patch[key] = value;
+        }
+        const numberKeys = sectionKeys
+          ? sectionKeys.filter((k) => NUMBER_KEYS.has(k))
+          : BEHAVIOR_KEYS.filter((k) => NUMBER_KEYS.has(k));
+        for (const key of numberKeys) {
+          const n = numOrOmit(config[key]);
+          if (n !== undefined) patch[key] = n;
+        }
+        // Behavior-section defaults keep the form self-consistent when a
+        // full save is requested.
+        if (!sectionKeys) {
+          patch.enabled = Boolean(config.enabled);
+        }
+        Object.assign(patch, extraPatch);
+        // api.put returns the raw Response (only api.get parses JSON), so
+        // the body must be unwrapped AND the HTTP status checked — a failed
+        // save used to show the green toast and leave stale values on
+        // screen (field review).
+        const data = await parseJsonResponse(
+          await api.put("/api/admin/ticket-ai", patch),
+          t("admin.ai.saveFailed"),
+        );
         applyPayload({ config: data.config, stats: data.stats });
         setApiKeyDraft("");
         flash(t("admin.ai.saveOk"));
@@ -211,12 +257,16 @@ export default function AiTab() {
         setSaving(false);
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [applyPayload, config, flash, t],
   );
 
   const toggleEnabled = (next) => {
     patchConfig("enabled", next);
-    saveConfig({ enabled: next });
+    // Only the toggle's own key: committing half-typed edits in other
+    // sections alongside the flip was an invisible side effect (field
+    // review).
+    saveConfig({ enabled: next }, ["__none__"]);
   };
 
   // `api.post` returns the raw fetch Response (only api.get parses JSON),
@@ -543,6 +593,24 @@ export default function AiTab() {
             </div>
           </div>
           <div>
+            <label className={labelCls} htmlFor="ai-daily-limit-tz">
+              {t("admin.ai.dailyLimitTimezoneLabel")}
+            </label>
+            <input
+              id="ai-daily-limit-tz"
+              type="text"
+              className={`${inputCls} mt-1.5`}
+              value={config?.dailyLimitTimezone ?? ""}
+              onChange={(e) => patchConfig("dailyLimitTimezone", e.target.value)}
+              placeholder="Asia/Tehran"
+              dir="ltr"
+              autoComplete="off"
+            />
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {t("admin.ai.dailyLimitTimezoneHint")}
+            </p>
+          </div>
+          <div>
             <label className={labelCls} htmlFor="ai-system-prompt">
               {t("admin.ai.systemPromptLabel")}
             </label>
@@ -732,7 +800,7 @@ export default function AiTab() {
                 max={0.95}
                 step={0.05}
                 className={`${inputCls} mt-1.5`}
-                value={config?.similarityThreshold ?? 0.25}
+                value={config?.similarityThreshold ?? 0.35}
                 onChange={(e) => patchConfig("similarityThreshold", e.target.value)}
               />
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
@@ -759,9 +827,7 @@ export default function AiTab() {
               type="button"
               className={btnPrimary}
               disabled={saving}
-              onClick={() =>
-                saveConfig(apiKeyDraft.trim() ? { apiKey: apiKeyDraft.trim() } : {})
-              }
+              onClick={() => saveConfig(undefined, PROVIDER_KEYS)}
             >
               {saving ? (
                 <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
@@ -773,7 +839,7 @@ export default function AiTab() {
                 type="button"
                 className={btnSecondary}
                 disabled={saving}
-                onClick={() => saveConfig({ apiKey: "" })}
+                onClick={() => saveConfig({ apiKey: "" }, ["__none__"])}
               >
                 {t("admin.ai.clearKey")}
               </button>

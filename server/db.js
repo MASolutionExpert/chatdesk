@@ -715,8 +715,13 @@ export function findUserById(id) {
 }
 
 export function listUsers(excludeUsername) {
+  // The synthetic `ai-assistant` account (role 'ai') is infrastructure, not
+  // a person: it must never surface in directories, member pickers or
+  // search (review v1.9.1 — it could be DM'd, added to groups or targeted
+  // by admin mutate tooling otherwise).
   const qb = dbKnex("users")
     .select("id", "username", "nickname", "avatar_url", "color", "role", "verified", "status", "banned")
+    .whereNot("role", "ai")
     .orderBy("username", "asc");
   if (excludeUsername) {
     qb.where("username", "!=", String(excludeUsername).toLowerCase());
@@ -740,6 +745,7 @@ export function searchUsers(query, excludeUsername) {
   const like = `%${term}%`;
   const qb = dbKnex("users")
     .select("id", "username", "nickname", "avatar_url", "color", "role", "verified", "status", "banned")
+    .whereNot("role", "ai")
     .where((builder) => {
       builder
         .whereRaw("lower(username) like ?", [like])
@@ -2456,7 +2462,6 @@ export function listChatsForUser(userId) {
       // ticket row — 1 while the assistant answers, 0 once a human took
       // over. Drives the client's "AI assistant is answering" strip.
       "t.ai_active as ticket_ai_active",
-      "ticket_operator_user.role as ticket_operator_role",
       "mc.muted",
       dbKnex.raw("COALESCE(rcs.enabled, 0) AS remote_channel_enabled"),
       "last_vm.id as last_message_id",
@@ -2482,7 +2487,6 @@ export function listChatsForUser(userId) {
     .leftJoin("chat_messages as outgoing_vm", "outgoing_vm.id", outgoingMessageIdSubquery)
     .leftJoin("departments as d", "d.id", "mc.department_id")
     .leftJoin("tickets as t", "t.chat_id", "mc.id")
-    .leftJoin("users as ticket_operator_user", "ticket_operator_user.id", "t.operator_id")
     .leftJoin("remote_channel_sources as rcs", function () {
       this.on("rcs.chat_id", "=", "mc.id").andOn("rcs.enabled", "=", dbKnex.raw("1"));
     })
@@ -4385,7 +4389,15 @@ export function adminListChats({
       // Last activity = the newest message timestamp in the conversation
       // (NULL when the chat has no messages yet) — lets the admin panel
       // order the list "newest activity first".
-      dbKnex.raw("(SELECT MAX(created_at) FROM chat_messages WHERE chat_id = c.id) AS last_message_at"),
+      // Last activity = the newest message timestamp in the conversation
+      // (NULL when the chat has no messages yet). `created_at` is TEXT and
+      // rows exist in both "YYYY-MM-DD HH:MM:SS" and ISO "…T…Z" shapes —
+      // a lexicographic MAX across the two formats is wrong by up to a day
+      // ('T' sorts after ' '), so the cast runs before MAX. Messages hidden
+      // for everyone are not activity and must not sort a chat upward.
+      dbKnex.raw(
+        "(SELECT MAX(created_at::timestamptz) FROM chat_messages WHERE chat_id = c.id AND hidden_everyone_at IS NULL) AS last_message_at",
+      ),
       "owner.id as owner_id", "owner.username as owner_username", "owner.nickname as owner_nickname",
       "owner.avatar_url as owner_avatar_url", "owner.color as owner_color",
       "owner.verified as owner_verified", "owner.role as owner_role",
@@ -4468,8 +4480,10 @@ export function adminListChats({
     qb = qb.orderByRaw(sortExpr);
   } else if (safeSortBy === "last_message_at") {
     // Newest activity first on DESC — a conversation that just received a
-    // message rises to the top. Messageless chats sink to the bottom
-    // regardless of direction (NULLS LAST), and id is the stable tiebreak.
+    // message rises to the top. last_message_at is a timestamptz (cast in
+    // the SELECT above), so the ordering is temporal, not lexicographic.
+    // Messageless chats sink to the bottom regardless of direction
+    // (NULLS LAST), and id is the stable tiebreak.
     qb = qb.orderByRaw(`last_message_at ${safeSortDir} NULLS LAST`)
       .orderBy("c.id", safeSortDir === "ASC" ? "ASC" : "DESC");
   } else {
@@ -4891,12 +4905,22 @@ const CLEANUP_FILE_BATCH = 20_000;
 
 // Validates { from, to } (both date-only "YYYY-MM-DD") and returns the
 // half-open range bounds, or null when invalid (bad shape / from > to).
+// REVIEW A5: the regex accepted impossible dates ("2030-13-45",
+// "9999-99-99") whose `new Date(...)` is Invalid — the computed exclusive
+// bound became "NaN-NaN-NaN", and since every real timestamp string-sorts
+// BELOW "NaN…", the upper bound matched EVERYTHING: a typo'd cleanup range
+// purged the whole table. Calendar-validity is now enforced via a
+// round-trip check (Date rolls 13/45 over instead of throwing).
 export function normalizeCleanupRange({ from, to } = {}) {
   const fromStr = String(from || "").trim();
   const toStr = String(to || "").trim();
   if (!CLEANUP_DATE_RE.test(fromStr) || !CLEANUP_DATE_RE.test(toStr)) return null;
   if (fromStr > toStr) return null;
+  const fromDate = new Date(`${fromStr}T00:00:00.000Z`);
   const toExclusive = new Date(`${toStr}T00:00:00.000Z`);
+  if (Number.isNaN(fromDate.getTime()) || Number.isNaN(toExclusive.getTime())) return null;
+  if (fromDate.toISOString().slice(0, 10) !== fromStr) return null;
+  if (toExclusive.toISOString().slice(0, 10) !== toStr) return null;
   toExclusive.setUTCDate(toExclusive.getUTCDate() + 1);
   const pad = (n) => String(n).padStart(2, "0");
   const toBound = `${toExclusive.getUTCFullYear()}-${pad(toExclusive.getUTCMonth() + 1)}-${pad(toExclusive.getUTCDate())}`;
@@ -5469,6 +5493,12 @@ export function getTicketByChatId(chatId) {
           // session is open, and how many AI replies the session consumed.
           aiActive: Boolean(r.ai_active),
           aiReplies: Number(r.ai_replies || 0),
+          // Daily AI cap state (migration 053): the last calendar day the
+          // counter was touched and how many real LLM answers it has seen.
+          // Unlike ai_replies this survives close/reopen — the reopen-abuse
+          // guard reads it live.
+          aiDayDate: r.ai_day_date || null,
+          aiDayCount: Number(r.ai_day_count || 0),
           createdAt: r.created_at || null,
           closedAt: r.closed_at || null,
         }
@@ -5553,6 +5583,107 @@ export function incrementTicketAiReplies(chatId) {
   );
   if (res && typeof res.then === "function") return res.then(() => true);
   return true;
+}
+
+// ─── Atomic AI session primitives (review v1.9.1: quota/hand-off races) ─────
+//
+// The AI pipeline is asynchronous (retrieval + an LLM round-trip that can
+// take seconds), so any "read the state, act later" sequence can race with
+// a second customer message, an operator reply or another escalation
+// trigger. The primitives below move every check INTO the UPDATE statement,
+// so the database arbitrates: the statement only touches rows that still
+// satisfy the condition, and the affected-row count tells the caller
+// whether it won the race.
+
+// Atomically RESERVE one per-session reply slot BEFORE the LLM call.
+// Increments ai_replies only while the session is still active, the ticket
+// is still open, and (when quota > 0) the counter is still below the quota.
+// Resolves true when the slot was reserved; false means the quota is used
+// up or the session ended — the caller must not answer.
+export function reserveAiReplySlot(chatId, quota) {
+  if (!chatId) return Promise.resolve(false);
+  const q = Number(quota) || 0;
+  const res = run(
+    dbKnex.raw(
+      "UPDATE tickets SET ai_replies = ai_replies + 1 WHERE chat_id = ? AND ai_active = 1 AND status <> 'closed' AND (? = 0 OR ai_replies < ?)",
+      [String(chatId), q, q],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then((n) => Number(n) > 0);
+  return Number(res) > 0;
+}
+
+// Give a reserved slot back (a KB_MISS or a dropped answer must not consume
+// the per-session quota). Never goes below zero.
+export function releaseAiReplySlot(chatId) {
+  if (!chatId) return Promise.resolve(false);
+  const res = run(
+    dbKnex.raw(
+      "UPDATE tickets SET ai_replies = CASE WHEN ai_replies > 0 THEN ai_replies - 1 ELSE 0 END WHERE chat_id = ?",
+      [String(chatId)],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then(() => true);
+  return true;
+}
+
+// Atomically CLAIM the hand-off: flips ai_active 1 → 0 and resolves true
+// only for the FIRST concurrent trigger. Every other concurrent caller
+// (a second button tap, a parallel message at quota, a model escalation
+// racing the quota) sees false and must not post a second hand-off note.
+export function claimAiSessionDeactivation(chatId) {
+  if (!chatId) return Promise.resolve(false);
+  const res = run(
+    dbKnex.raw(
+      "UPDATE tickets SET ai_active = 0 WHERE chat_id = ? AND ai_active = 1",
+      [String(chatId)],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then((n) => Number(n) > 0);
+  return Number(res) > 0;
+}
+
+// Race-free "is the session still active?" probe with zero side effects.
+// Used right before posting an AI answer: if an operator replied (or the
+// ticket closed/referred) while the LLM call was in flight, the row no
+// longer matches and the reply is dropped instead of landing after the
+// hand-over.
+export function isAiSessionStillActive(chatId) {
+  if (!chatId) return Promise.resolve(false);
+  const res = run(
+    dbKnex.raw(
+      "UPDATE tickets SET ai_replies = ai_replies WHERE chat_id = ? AND ai_active = 1 AND status <> 'closed'",
+      [String(chatId)],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then((n) => Number(n) > 0);
+  return Number(res) > 0;
+}
+
+// Atomically RESERVE one DAILY AI slot for this ticket (migration 053).
+// Unlike the per-session quota (reset on reopen), the daily counter is only
+// reset when the CALENDAR DAY changes, so closing and reopening the ticket
+// cannot farm fresh AI answers. Counts real LLM answers only — the welcome
+// message and the token-free templates never touch it. Resolves true when
+// the slot was reserved; false = today's cap is spent (or the session is
+// no longer active).
+export function reserveDailyAiSlot(chatId, limit, today) {
+  if (!chatId) return Promise.resolve(false);
+  const cap = Number(limit) || 0;
+  const day = String(today || "").slice(0, 10);
+  if (!day) return Promise.resolve(false);
+  const res = run(
+    dbKnex.raw(
+      `UPDATE tickets SET
+         ai_day_count = CASE WHEN ai_day_date = ? THEN ai_day_count + 1 ELSE 1 END,
+         ai_day_date = ?
+       WHERE chat_id = ? AND ai_active = 1 AND status <> 'closed'
+         AND (? = 0 OR CASE WHEN ai_day_date = ? THEN ai_day_count ELSE 0 END < ?)`,
+      [day, day, String(chatId), cap, day, cap],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then((n) => Number(n) > 0);
+  return Number(res) > 0;
 }
 
 // Re-tag which department a ticket entered through (1.7.0-dev.8). The

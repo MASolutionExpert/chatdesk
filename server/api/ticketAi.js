@@ -81,6 +81,7 @@ function registerTicketAiRoutes(app, deps) {
         "welcomeMessage",
         "maxAiMessages",
         "dailyAiLimit",
+        "dailyLimitTimezone",
         "apiBaseUrl",
         "chatModel",
         "embeddingMethod",

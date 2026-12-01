@@ -42,6 +42,27 @@ jobs:
     name: Server tests
     runs-on: ubuntu-latest
 
+    # The server suite is Postgres-only: vitest's globalSetup connects to
+    # 127.0.0.1:5433 (server/vitest.config.js) and exits 1 without it — the
+    # missing service WAS the red "Server tests" job on every build since
+    # v1.8.0-dev.5. ubuntu-latest's pre-installed pg_dump satisfies the one
+    # environment-dependent test (backupDb "missing pg_dump" forces its own
+    # empty PATH, so a real pg_dump on the runner no longer breaks it).
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -114,11 +135,13 @@ jobs:
         run: npm ci --prefix client
 
       - name: Install Playwright browsers
-        run: npx --prefix client playwright install --with-deps chromium firefox
+        # chromium only — firefox is commented out in client/vitest.config.js;
+        # installing it burned CI minutes for a browser no test launches.
+        run: npx --prefix client playwright install --with-deps chromium
 
       - name: Run client browser tests
-        # Two browser engines (chromium + firefox) x 554 tests; 15 min leaves
-        # headroom over the healthy ~6 min runtime.
+        # One browser engine (chromium) x 554 tests; 15 min leaves headroom
+        # over the healthy ~6 min runtime.
         timeout-minutes: 15
         run: npm run test:browser --prefix client
 

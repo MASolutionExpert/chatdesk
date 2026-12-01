@@ -10,14 +10,23 @@
  *
  * HOW IT WORKS (hashing-trick bag of n-grams, the classic "poor man's
  * embedding" that needs no model download and no npm package):
- *   1. Light Persian-aware normalization: lowercase, Arabic→Persian letter
- *      folding (ي→ی, ك→ک), diacritics/tatweel stripped, ZWNJ treated as a
- *      separator (so «می‌شود» matches "می شود").
- *   2. Tokenize on anything that is not a letter/digit (Persian + Latin).
- *   3. Every token contributes its WORD shape (weight 2 — whole-word
+ *   1. Persian-aware normalization: lowercase, Arabic→Persian letter
+ *      folding (ي→ی, ك→ک), alef/hamza variants folded (أ إ آ ٱ → ا,
+ *      ؤ→و, ئ ى→ی, ة→ه), Persian AND Arabic-Indic digits folded to
+ *      ASCII (۰-۹, ٠-٩ → 0-9), diacritics/tatweel stripped, ZWNJ treated
+ *      as a separator (so «می‌شود» matches "می شود").
+ *   2. Tokenize on anything that is not a Unicode letter/number — the old
+ *      ASCII+Arabic class kept Persian punctuation inside tokens (the
+ *      trailing «؟» of almost every customer question broke the word-gram
+ *      match of the last word; field review).
+ *   3. A small Persian/English stop-word list is dropped before hashing —
+ *      function words (چطور, را, کنم, the, is, how) made unrelated
+ *      questions clear the similarity gate (field review: two unrelated
+ *      Persian questions scored 0.266 vs the 0.25 threshold).
+ *   4. Every token contributes its WORD shape (weight 2 — whole-word
  *      matches dominate) plus its character TRIGRAMS (weight 1 — they
  *      capture stems and morphology: «رمز», «رمزها», "reset"/"resetting").
- *   4. Each gram is hashed (FNV-1a) into a fixed 512-dim vector; counts are
+ *   5. Each gram is hashed (FNV-1a) into a fixed 512-dim vector; counts are
  *      sublinear (1 + ln c) and the vector is L2-normalized, so plain
  *      cosine similarity ranks candidates exactly like the provider path.
  *
@@ -36,16 +45,50 @@ export const BUILTIN_EMBED_DIM = 512;
 const WORD_WEIGHT = 2;
 const TRIGRAM_WEIGHT = 1;
 
+// High-frequency function words that carry (almost) no topic signal. Kept
+// deliberately tiny — every stop word removed is a shingle fewer, and a
+// question made ONLY of stop words must still produce a stable (near-zero)
+// vector, never an error.
+const STOP_WORDS = new Set([
+  // Persian
+  "از", "به", "که", "این", "آن", "را", "با", "برای", "و", "در", "است", "هست",
+  "هستم", "هستید", "بود", "شد", "شده", "می", "های", "هایم", "یک", "تا", "هم",
+  "نیز", "یا", "اما", "اگر", "چطور", "چگونه", "چیست", "چه", "کی", "کجا",
+  "چرا", "چند", "مثل", "مثلا", "کنم", "کنید", "کند", "کن", "بکنم", "میخواهم",
+  "می\u200cخواهم", "درباره", "روی", "رو", "خود", "خودم", "شما", "ما", "من", "او",
+  "آنها", "آن\u200cها", "بله", "خیر", "لطفا", "لطفاً", "سلام", "ممنون", "تشکر",
+  // English
+  "the", "a", "an", "is", "are", "was", "were", "be", "been", "to", "of",
+  "in", "on", "for", "with", "and", "or", "but", "if", "how", "what", "when",
+  "where", "why", "which", "who", "do", "does", "did", "can", "could",
+  "should", "would", "i", "you", "we", "they", "it", "my", "your", "our",
+  "please", "hello", "hi", "thanks", "thank", "about", "at", "by", "from",
+]);
+
 function foldPersian(text) {
-  return String(text || "")
-    .toLowerCase()
-    // Arabic Yeh/Kaf → Persian forms, so «كتاب» matches «کتاب».
-    .replace(/\u064A/g, "\u06CC")
-    .replace(/\u0643/g, "\u06A9")
-    // Arabic diacritics (fathatan..sukun), superscript alef and tatweel.
-    .replace(/[\u064B-\u0652\u0670\u0640]/g, "")
-    // ZWNJ/RLM/LRM act as separators, not letters («می‌شود» → "می شود").
-    .replace(/[\u200B-\u200F]/g, " ");
+  return (
+    String(text || "")
+      .toLowerCase()
+      // Arabic Yeh/Kaf → Persian forms, so «كتاب» matches «کتاب».
+      .replace(/\u064A/g, "\u06CC")
+      .replace(/\u0643/g, "\u06A9")
+      // Alef/hamza variants → bare alef («آدرس» matches «ادرس»), alef
+      // maksura → yeh («على» matches «علی»), yeh-shaped hamza carriers,
+      // teh marbuta → heh («مسأله» matches «مسئله»/«مساله»).
+      .replace(/[\u0623\u0625\u0622\u0671]/g, "\u0627")
+      .replace(/\u0649/g, "\u06CC")
+      .replace(/[\u0626\u0621]/g, "\u06CC")
+      .replace(/\u0624/g, "\u0648")
+      .replace(/\u0629/g, "\u0647")
+      // Persian (۰-۹) and Arabic-Indic (٠-٩) digits → ASCII, so
+      // «سفارش ۱۲۳» matches "سفارش 123".
+      .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      // Arabic diacritics (fathatan..sukun), superscript alef and tatweel.
+      .replace(/[\u064B-\u0652\u0670\u0640]/g, "")
+      // ZWNJ/RLM/LRM act as separators, not letters («می‌شود» → "می شود").
+      .replace(/[\u200B-\u200F]/g, " ")
+  );
 }
 
 // FNV-1a, 32-bit — tiny, fast, well-scattered; the modulo of its unsigned
@@ -61,9 +104,17 @@ function hashGram(gram) {
 
 export function builtinEmbed(text) {
   const normalized = foldPersian(text);
+  // Unicode letter/number split: Persian punctuation (؟ ، ؛ ٪) and any
+  // other script's punctuation now ends a token instead of hiding inside
+  // it. Non-Latin/non-Arabic letters (Cyrillic, accented Latin) tokenize
+  // properly too.
   const tokens = normalized
-    .split(/[^a-z0-9\u0600-\u06FF]+/)
-    .filter((t) => t.length >= 2 && t.length <= 64);
+    .split(/[^\p{L}\p{N}]+/u)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2 && t.length <= 64)
+    // Stop-word removal happens AFTER tokenization (the ZWNJ separator can
+    // split a listed multi-char form, so exact matching is what we want).
+    .filter((t) => !STOP_WORDS.has(t));
 
   const counts = new Map();
   const addGram = (gram, weight) => {

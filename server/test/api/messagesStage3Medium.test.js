@@ -278,9 +278,13 @@ describe("F4: /api/messages/forward validates all targets before writing", () =>
     expect(deps.createMessage).not.toHaveBeenCalled();
   });
 
-  test("forwarded body is limited by MESSAGE_MAX_CHARS", async () => {
+  test("a forged client body is ignored — the STORED source body is what gets forwarded (review N5)", async () => {
     const deps = forwardDeps();
     const { app } = makeSessionApp(deps);
+    // The client sends an arbitrary (here: over-limit) body. The route
+    // attributes the forward to the SOURCE author's origin, so the body
+    // must be the server-stored source content — client input is never
+    // forwarded under someone else's name.
     const res = await request(app)
       .post("/api/messages/forward")
       .set("Cookie", "sid=s3-session")
@@ -290,8 +294,16 @@ describe("F4: /api/messages/forward validates all targets before writing", () =>
         targetChatIds: [GROUP_CHAT_ID],
         body: "x".repeat(4001),
       });
-    expect(res.status).toBe(400);
-    expect(deps.createMessage).not.toHaveBeenCalled();
+    expect(res.status).toBe(200);
+    // The forwarded body is the source message's stored body, not the
+    // client's forged one.
+    expect(deps.createMessage).toHaveBeenCalledWith(
+      GROUP_CHAT_ID,
+      ALICE_ID,
+      sourceMessage.body,
+      null,
+      null,
+    );
   });
 
   test("more than 50 targets is rejected outright", async () => {

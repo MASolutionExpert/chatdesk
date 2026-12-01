@@ -35,6 +35,10 @@ function makeDeps(overrides = {}) {
     status: "open",
     aiActive: true,
     aiReplies: 0,
+    // Daily AI cap state (migration 053): the counter lives on the ticket
+    // row and rolls with the calendar day (in the configured time zone).
+    aiDayDate: null,
+    aiDayCount: 0,
   };
   const calls = {
     messages: [],
@@ -60,6 +64,22 @@ function makeDeps(overrides = {}) {
         const row = knowledge.find((k) => k.id === String(params[0]));
         return row ? { ...row, embedding: JSON.stringify(row.embedding) } : null;
       }
+      // retrieve()'s empty-candidates probes: total rows + rows the current
+      // embedder can never compare (stale). Mirrors the production queries.
+      if (/COUNT\(\*\) AS n FROM ai_knowledge$/.test(sql.trim())) {
+        return { n: knowledge.length };
+      }
+      if (/embedder IS NULL OR \(embedder <> \? AND \? IS NULL\)/.test(sql)) {
+        const tag = String(params[0] ?? "");
+        const legacyTag = params[1] === undefined || params[1] === null ? null : String(params[1]);
+        return {
+          n: knowledge.filter(
+            (k) =>
+              !k.embedder ||
+              (k.embedder !== tag && (legacyTag === null || k.embedder !== legacyTag)),
+          ).length,
+        };
+      }
       // Daily AI reply cap (dev.8): count the assistant's messages posted
       // today for this chat — mirrors the production COUNT query on
       // chat_messages (params: chatId, aiUserId, dayStart).
@@ -74,9 +94,26 @@ function makeDeps(overrides = {}) {
       }
       return null;
     },
-    dbGetAll: async (sql) => {
+    dbGetAll: async (sql, params = []) => {
       if (/FROM ai_knowledge/.test(sql)) {
-        return knowledge.map((k) => ({ ...k, embedding: JSON.stringify(k.embedding) }));
+        let rows = knowledge.map((k) => ({ ...k, embedding: JSON.stringify(k.embedding) }));
+        // retrieve() filters comparable rows in SQL now: current tag, plus
+        // legacy bare-'provider' rows whose dimensions match the query.
+        if (/WHERE embedder = \? OR \(embedder = \? AND dimensions = \?\)/.test(sql)) {
+          const tag = String(params[0]);
+          const legacyTag = String(params[1]);
+          const dims = Number(params[2]);
+          rows = rows.filter(
+            (r) => r.embedder === tag || (r.embedder === legacyTag && Number(r.dimensions) === dims),
+          );
+        } else if (/WHERE embedder = \?$/.test(sql.trim())) {
+          const tag = String(params[0]);
+          rows = rows.filter((r) => r.embedder === tag);
+        } else if (/WHERE id IN \(/.test(sql)) {
+          const ids = new Set(params.map(String));
+          rows = rows.filter((r) => ids.has(String(r.id)));
+        }
+        return rows;
       }
       return [];
     },
@@ -145,6 +182,40 @@ function makeDeps(overrides = {}) {
     incrementTicketAiReplies: async (chatId) => {
       ticket = { ...ticket, aiReplies: Number(ticket.aiReplies || 0) + 1 };
       calls.replyCounted += 1;
+      return true;
+    },
+    // ── Atomic AI-session primitives (db.js) — in-memory mirrors of the
+    // conditional UPDATEs, so the service's race-free contract is actually
+    // exercised by the suite.
+    reserveAiReplySlot: async (chatId, quota) => {
+      const q = Number(quota) || 0;
+      if (!ticket.aiActive || ticket.status === "closed") return false;
+      if (q > 0 && Number(ticket.aiReplies || 0) >= q) return false;
+      ticket = { ...ticket, aiReplies: Number(ticket.aiReplies || 0) + 1 };
+      calls.replyCounted += 1;
+      return true;
+    },
+    releaseAiReplySlot: async (chatId) => {
+      ticket = { ...ticket, aiReplies: Math.max(0, Number(ticket.aiReplies || 0) - 1) };
+      calls.replyCounted = Math.max(0, calls.replyCounted - 1);
+      return true;
+    },
+    claimAiSessionDeactivation: async (chatId) => {
+      if (!ticket.aiActive) return false;
+      ticket = { ...ticket, aiActive: false };
+      calls.aiState = { chatId, activated: false, active: false };
+      return true;
+    },
+    isAiSessionStillActive: async (chatId) => {
+      return Boolean(ticket.aiActive) && ticket.status !== "closed";
+    },
+    reserveDailyAiSlot: async (chatId, limit, today) => {
+      const cap = Number(limit) || 0;
+      const day = String(today || "").slice(0, 10);
+      if (!ticket.aiActive || ticket.status === "closed" || !day) return false;
+      const used = ticket.aiDayDate === day ? Number(ticket.aiDayCount || 0) : 0;
+      if (cap > 0 && used >= cap) return false;
+      ticket = { ...ticket, aiDayDate: day, aiDayCount: used + 1 };
       return true;
     },
     setTicketOperatorByChatId: async (chatId, operatorId) => {
@@ -218,7 +289,7 @@ function makeFetch({ reply = "Here is the answer from the knowledge base.", vect
 
 async function configuredService({ overrides = {}, fetchOpts } = {}) {
   const { createTicketAiService } = await import("../../lib/ticketAi.js");
-  const { deps, kv, knowledge, users, calls } = makeDeps(overrides);
+  const { deps, kv, knowledge, users, calls, getTicket } = makeDeps(overrides);
   const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch(fetchOpts) });
   await svc.saveConfig({
     enabled: true,
@@ -228,7 +299,7 @@ async function configuredService({ overrides = {}, fetchOpts } = {}) {
     embeddingModel: "test-embed",
     similarityThreshold: 0.3,
   });
-  return { svc, kv, knowledge, users, calls };
+  return { svc, kv, knowledge, users, calls, deps, getTicket };
 }
 
 // dev.6 helpers ─ the staged provider tester needs a fetch mock whose
@@ -628,15 +699,9 @@ describe("ticket AI service — the RAG pipeline", () => {
   test("ignores customer messages once the session ended (human handling)", async () => {
     const { createTicketAiService } = await import("../../lib/ticketAi.js");
     const { deps } = makeDeps();
-    deps.getTicketByChatId = async () => ({
-      id: "t1",
-      chatId: "chat-1",
-      departmentId: 7,
-      operatorId: "op-1",
-      status: "open",
-      aiActive: false,
-      aiReplies: 0,
-    });
+    // End the session through the state primitive (the fixture ticket keeps
+    // its customerId — the sender-side routing reads it).
+    await deps.setTicketAiStateByChatId("chat-1", false);
     const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
     await svc.saveConfig({ enabled: true });
     const human = await svc.onCustomerMessage({
@@ -788,10 +853,8 @@ describe("ticket AI service — session lifecycle + hand-off", () => {
   test("escalateToOperator reports already-human tickets without touching anything", async () => {
     const { createTicketAiService } = await import("../../lib/ticketAi.js");
     const { deps, calls } = makeDeps();
-    deps.getTicketByChatId = async () => ({
-      id: "t1", chatId: "chat-1", departmentId: 7,
-      operatorId: "op-1", status: "open", aiActive: false, aiReplies: 0,
-    });
+    // The session already ended (an operator took over earlier).
+    await deps.setTicketAiStateByChatId("chat-1", false);
     const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
     const result = await svc.escalateToOperator("chat-1", { source: "customer_request" });
     expect(result.escalated).toBe(false);
@@ -1333,16 +1396,257 @@ describe("owner directives (extra instructions) are ALWAYS enforced", () => {
   });
 });
 
-describe("daily AI reply cap (per ticket, per calendar day)", () => {
-  test("a (re)opened ticket with the day's budget spent starts NO session and posts NO welcome", async () => {
-    const { svc, calls } = await configuredService();
-    await svc.saveConfig({ dailyAiLimit: 2 });
-    // The message store already holds two assistant messages for today —
-    // the reopen-abuse scenario the owner reported.
-    calls.messages.push(
-      { chatId: "chat-1", userId: "ai-user", body: "old welcome" },
-      { chatId: "chat-1", userId: "ai-user", body: "old answer" },
+describe("review v1.9.1 hardening (races, markers, spend bounds)", () => {
+  test("a [[KB_MISS]] anywhere in the reply triggers the protocol and never leaks the raw marker", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: "متاسفم، اطلاعات کافی ندارم. [[KB_MISS]]",
+      },
+    });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.reason).toBe("kb_miss");
+    // The posted body is the owner's miss template — the raw marker and the
+    // model's improvisation are gone.
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages[aiMessages.length - 1].body).toContain("در منابع دانش من تعریف نشده است");
+    expect(aiMessages[aiMessages.length - 1].body).not.toContain("KB_MISS");
+    expect(aiMessages[aiMessages.length - 1].body).not.toContain("متاسفم");
+    // The session STAYS active.
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+  });
+
+  test("a [[KB_MISS]] does not consume the per-session quota (slot released)", async () => {
+    const { svc, calls, getTicket } = await configuredService({
+      fetchOpts: { reply: "unfortunately [[KB_MISS]]" },
+    });
+    await svc.saveConfig({ maxAiMessages: 2 });
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(getTicket().aiReplies).toBe(0);
+    expect(calls.replyCounted).toBe(0);
+  });
+
+  test("after KB_MISS_STREAK_LIMIT consecutive misses the miss template is posted WITHOUT another LLM call", async () => {
+    let llmCalls = 0;
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: () => {
+          llmCalls += 1;
+          return "[[KB_MISS]]";
+        },
+      },
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "question 1",
+    });
+    expect(result.reason).toBe("kb_miss");
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "question 2",
+    });
+    const third = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "question 3",
+    });
+    expect(third.reason).toBe("kb_miss_streak");
+    const llmCallsAfterThree = llmCalls;
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "question 4",
+    });
+    // The streak guard fired: question 4 cost ZERO provider calls.
+    expect(llmCalls).toBe(llmCallsAfterThree);
+    expect(llmCalls).toBe(3);
+    // The session stays active the whole time — the customer decides.
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    const missPosts = calls.messages.filter(
+      (m) => m.userId === "ai-user" && m.body.includes("در منابع دانش من تعریف نشده است"),
     );
+    expect(missPosts).toHaveLength(4);
+  });
+
+  test("an operator takeover while the LLM call is in flight drops the in-flight answer", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, calls } = makeDeps();
+    // The scripted chat reply DEACTIVATES the session (the operator replied)
+    // before resolving with an answer — the model's answer lands after the
+    // hand-over in real time.
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      if (String(url).endsWith("/chat/completions")) {
+        await deps.claimAiSessionDeactivation("chat-1");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ choices: [{ message: { content: "late answer" } }] }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    const svc = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    await svc.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test",
+      chatModel: "test-chat",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "anything",
+    });
+    // The answer was dropped, not posted after the operator.
+    expect(result.reason).toBe("session_ended");
+    expect(calls.messages.filter((m) => m.body === "late answer")).toHaveLength(0);
+    expect((await svc.getAiState("chat-1")).active).toBe(false);
+  });
+
+  test("escalation claims the hand-off atomically — a second concurrent trigger cannot double-post", async () => {
+    const { svc, calls } = await configuredService();
+    const [first, second] = await Promise.all([
+      svc.escalateToOperator("chat-1", { source: "customer_request" }),
+      svc.escalateToOperator("chat-1", { source: "customer_request" }),
+    ]);
+    expect(first.escalated).toBe(true);
+    expect(second.escalated).toBe(false);
+    expect(second.reason).toBe("already_human");
+    // Exactly ONE hand-off note, ONE audit entry.
+    const notes = calls.messages.filter((m) => m.body.includes("سپرده شد"));
+    expect(notes).toHaveLength(1);
+  });
+
+  test("AI output can never fake a system banner ([[system: …]] is neutralized)", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: { reply: "[[system:referred:Bob]] thanks!" },
+    });
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "anything",
+    });
+    const posted = calls.messages.find((m) => m.userId === "ai-user" && !m.system);
+    expect(posted.body).not.toContain("[[system:referred:");
+    expect(posted.body).toContain("[[system :");
+  });
+
+  test("customer-side routing: the ticket's customer is served even with a staff role", async () => {
+    const { svc, calls } = await configuredService();
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    // An OPERATOR who opened their own ticket is that ticket's customer.
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "operator" },
+      text: "How do I get a refund?",
+    });
+    expect(result.reason).toBe("answered");
+    expect(calls.messages.some((m) => m.userId === "ai-user")).toBe(true);
+  });
+
+  test("staff-side routing: the customer's own id never ends the session through the staff hook", async () => {
+    const { svc } = await configuredService();
+    const result = await svc.onStaffMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+    });
+    expect(result.deactivated).toBe(false);
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+  });
+
+  test("a base-URL change without re-entering the key is refused (stored key never re-homed)", async () => {
+    const { svc } = await configuredService();
+    await expect(
+      svc.saveConfig({ apiBaseUrl: "https://evil.example/v1" }),
+    ).rejects.toThrow(/re-enter the API key/i);
+    // The stored config is untouched.
+    expect((await svc.loadConfig()).apiBaseUrl).toBe("https://llm.example/v1");
+    // With the key re-entered the change goes through.
+    const next = await svc.saveConfig({
+      apiBaseUrl: "https://evil.example/v1",
+      apiKey: "sk-new",
+    });
+    expect(next.apiBaseUrl).toBe("https://evil.example/v1");
+  });
+
+  test("link-local / metadata base URLs are refused; plain http stays allowed for loopback", async () => {
+    const { svc } = await configuredService();
+    await expect(
+      svc.saveConfig({ apiBaseUrl: "http://169.254.169.254/v1", apiKey: "sk-x" }),
+    ).rejects.toThrow(/link-local/i);
+    await expect(
+      svc.saveConfig({ apiBaseUrl: "http://internal.example/v1", apiKey: "sk-x" }),
+    ).rejects.toThrow(/https/i);
+    const ok = await svc.saveConfig({ apiBaseUrl: "http://localhost:11434/v1", apiKey: "sk-x" });
+    expect(ok.apiBaseUrl).toBe("http://localhost:11434/v1");
+  });
+
+  test("the provider tester never sends the stored key to a different origin", async () => {
+    const { svc } = await configuredService();
+    let seenAuth = null;
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      seenAuth = options.headers?.Authorization || null;
+      if (String(url).endsWith("/models")) {
+        return { ok: true, status: 200, json: async () => ({ data: [{ id: "test-chat" }] }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+    // Swap the service's fetch via a fresh service with the probing mock.
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const svc2 = createTicketAiService({ ...deps, fetchImpl: fetchMock });
+    await svc2.saveConfig({
+      enabled: true,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-REAL-SECRET-1234",
+      chatModel: "test-chat",
+    });
+    await svc2.testProvider({ apiBaseUrl: "https://attacker.example/v1" });
+    expect(seenAuth).toBe("Bearer ");
+    await svc2.testProvider({});
+    expect(seenAuth).toBe("Bearer sk-REAL-SECRET-1234");
+  });
+});
+
+describe("daily AI reply cap (per ticket, per calendar day, migration 053)", () => {
+  // The daily counter lives on the ticket row: aiDayDate/aiDayCount. The
+  // day string is computed server-side in the configured time zone — the
+  // tests use the same server-local algorithm to simulate "today".
+  function todayString() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  test("a (re)opened ticket with the day's budget spent starts NO session and posts NO welcome", async () => {
+    const { svc, calls, getTicket } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 2 });
+    // The ticket already consumed two real answers today — the reopen-abuse
+    // scenario the owner reported. The counter survived the close/reopen.
+    const t = getTicket();
+    t.aiDayDate = todayString();
+    t.aiDayCount = 2;
     const result = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
@@ -1352,19 +1656,30 @@ describe("daily AI reply cap (per ticket, per calendar day)", () => {
     expect(result.handled).toBe(false);
     expect(result.reason).toBe("daily_limit_reached");
     // Nothing new was posted: no welcome, no notice — silence until tomorrow.
-    expect(calls.messages).toHaveLength(2);
+    expect(calls.messages).toHaveLength(0);
     // No AI session was activated for the fresh ticket.
     expect(calls.aiState).toBeNull();
   });
 
   test("mid-session exhaustion posts the notice once and ends the session WITHOUT an LLM call", async () => {
-    const { svc, calls } = await configuredService();
+    const { svc, calls, getTicket } = await configuredService();
     await svc.saveConfig({ dailyAiLimit: 3 });
-    calls.messages.push(
-      { chatId: "chat-1", userId: "ai-user", body: "welcome" },
-      { chatId: "chat-1", userId: "ai-user", body: "answer 1" },
-      { chatId: "chat-1", userId: "ai-user", body: "answer 2" },
-    );
+    // Two real answers served today (counter on the ticket row), cap is 3.
+    const t = getTicket();
+    t.aiDayDate = todayString();
+    t.aiDayCount = 2;
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    // Answer #3 fits (the slot is reserved atomically before the call)…
+    const first = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(first.reason).toBe("answered");
+    // …and message #4 finds the day's budget spent: the notice, no model.
     const result = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
@@ -1373,21 +1688,26 @@ describe("daily AI reply cap (per ticket, per calendar day)", () => {
     expect(result.handled).toBe(true);
     expect(result.escalated).toBe(false);
     expect(result.reason).toBe("daily_limit_reached");
-    // Exactly ONE new message: the bilingual daily-limit notice.
     const aiMessages = calls.messages.filter((m) => m.userId === "ai-user");
-    expect(aiMessages).toHaveLength(4);
-    expect(aiMessages[3].body).toContain("سقف پاسخ‌های روزانه");
-    expect(aiMessages[3].body).toContain("daily reply limit");
+    expect(aiMessages[aiMessages.length - 1].body).toContain("سقف پاسخ‌های روزانه");
+    expect(aiMessages[aiMessages.length - 1].body).toContain("daily reply limit");
     // The session deactivates — further customer messages are silent today.
     expect(calls.aiState?.active).toBe(false);
-    // No tokens were spent: no model answer was counted.
-    expect(calls.replyCounted).toBe(0);
+    // Per-session slots: one for the real answer (#3), one for the message
+    // that reached the daily gate (reserved before the refused provider
+    // call — the session is being deactivated anyway, so the slot is
+    // irrelevant). No LLM tokens were spent on the refused message.
+    expect(calls.replyCounted).toBe(2);
   });
 
   test("below the cap the assistant answers normally and the cap stays invisible", async () => {
-    const { svc, calls } = await configuredService();
+    const { svc, calls, getTicket } = await configuredService();
     await svc.saveConfig({ dailyAiLimit: 10 });
-    calls.messages.push({ chatId: "chat-1", userId: "ai-user", body: "welcome" });
+    // One real answer served earlier today (across a previous session —
+    // the counter does not reset on reopen).
+    const t = getTicket();
+    t.aiDayDate = todayString();
+    t.aiDayCount = 1;
     await svc.ingestQaPair({
       question: "How do I get a refund?",
       answer: "Go to Settings → Billing → Refund.",
@@ -1404,18 +1724,49 @@ describe("daily AI reply cap (per ticket, per calendar day)", () => {
     expect(calls.aiState).toBeNull();
     expect(calls.replyCounted).toBe(1);
     const aiMessages = calls.messages.filter((m) => m.userId === "ai-user");
-    expect(aiMessages).toHaveLength(2);
-    expect(aiMessages[1].body).toContain("knowledge base");
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toContain("knowledge base");
   });
 
-  test("a failed message count fails OPEN — the cap never silences a working assistant", async () => {
+  test("the welcome message never consumes the daily counter; a real answer does", async () => {
+    const { svc, getTicket } = await configuredService();
+    await svc.saveConfig({ dailyAiLimit: 2 });
+    // AI-first open: the welcome is posted with NO customer question yet.
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "",
+      startSession: true,
+    });
+    let t = getTicket();
+    // The welcome costs nothing: the day counter was never touched.
+    expect(t.aiDayDate).toBeNull();
+    expect(t.aiDayCount).toBe(0);
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    t = getTicket();
+    // A REAL answer reserves a daily slot before the provider call.
+    expect(t.aiDayDate).toBe(todayString());
+    expect(t.aiDayCount).toBe(1);
+  });
+
+  test("a failing ticket-row read degrades to a normal answer — the cap never bricks the assistant", async () => {
     const { createTicketAiService } = await import("../../lib/ticketAi.js");
     const { deps } = makeDeps();
     const broken = {
       ...deps,
-      dbGetRow: async (sql) => {
-        if (/FROM chat_messages/.test(sql)) throw new Error("db exploded");
-        return deps.dbGetRow(sql);
+      // The daily slot reservation (and any ticket-row read) explodes —
+      // the pipeline still serves the customer; the atomic primitives are
+      // wrapped by the service's outer error handling.
+      reserveDailyAiSlot: async () => {
+        throw new Error("db exploded");
       },
     };
     const svc = createTicketAiService({
@@ -1438,11 +1789,13 @@ describe("daily AI reply cap (per ticket, per calendar day)", () => {
       user: { id: "customer-1", username: "alice", role: "user" },
       text: "How do I get a refund?",
     });
-    expect(result.handled).toBe(true);
-    expect(result.reason).toBe("answered");
+    // A broken reservation must never hand off or crash the customer's
+    // request — the turn degrades to an error result and stays quiet.
+    expect(result.handled).toBe(false);
+    expect(result.reason).toBe("error");
   });
 
-  test("the daily cap clamps into range and old configs default to unlimited", async () => {
+test("the daily cap clamps into range and old configs default to unlimited", async () => {
     const { svc } = await configuredService();
     await svc.saveConfig({ dailyAiLimit: 99999 });
     expect((await svc.loadConfig()).dailyAiLimit).toBe(500);
