@@ -1,5 +1,4 @@
-## 2.0.0-dev.1
-
+## 2.0.0
 The 1.9.1 series closed at `1.9.1-dev.9` (single-digit version law), so this dev round opens the 2.0.0 series — and it fixes the release pipeline ITSELF at the root: the two-channel dev→stable law existed on paper but nothing enforced it, which is exactly why the stable channel froze on 1.7.0 while hand-made releases shipped dev code as `latest`.
 
 ### DevOps root-cause fixes — the pipeline now enforces the law
