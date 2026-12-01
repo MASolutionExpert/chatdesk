@@ -106,6 +106,18 @@ function createTestApp(serviceOverrides = {}) {
       embeddingMethod: "builtin",
     })),
     dryRun: vi.fn(async ({}) => ({ escalated: false, reply: "ok", sources: [], latencyMs: 12, reason: "answered" })),
+    recentAiTurns: vi.fn(async (limit) => [
+      {
+        at: "2026-01-01T00:00:00Z",
+        chatId: "chat-1",
+        kind: "customer_message",
+        handled: true,
+        reason: "answered",
+        tier: "threshold",
+        contextHits: 2,
+        latencyMs: 840,
+      },
+    ]),
     ...serviceOverrides,
   };
 
@@ -412,6 +424,17 @@ describe("knowledge view/edit + rebuild + provider tester (dev.6)", () => {
     expect(res.body.checks[0].ok).toBe(true);
   });
 
+  test("GET /turns returns the recent assistant activity records (2.0.0-dev.6)", async () => {
+    const { app, ticketAiService } = createTestApp();
+    const res = await request(app)
+      .get("/api/admin/ticket-ai/turns")
+      .set("Cookie", "sid=owner-session");
+    expect(res.status).toBe(200);
+    expect(Array.isArray(res.body.turns)).toBe(true);
+    expect(res.body.turns[0].reason).toBe("answered");
+    expect(ticketAiService.recentAiTurns).toHaveBeenCalled();
+  });
+
   test("new admin endpoints stay owner-gated", async () => {
     const { app } = createTestApp();
     const anonTest = await request(app)
@@ -422,5 +445,9 @@ describe("knowledge view/edit + rebuild + provider tester (dev.6)", () => {
       .post("/api/admin/ticket-ai/rebuild-embeddings")
       .set("Cookie", "sid=user-session");
     expect([401, 403]).toContain(nonOwnerRebuild.status);
+    const nonOwnerTurns = await request(app)
+      .get("/api/admin/ticket-ai/turns")
+      .set("Cookie", "sid=user-session");
+    expect([401, 403]).toContain(nonOwnerTurns.status);
   });
 });

@@ -109,6 +109,20 @@ function registerTicketAiRoutes(app, deps) {
     }
   });
 
+  // Recent assistant-activity records (in-memory ring): the FINAL reason of
+  // every customer turn, session start and staff takeover — the panel
+  // renders these so a silent deployment ("panel test answers, real tickets
+  // never do") can be diagnosed without reading the server logs.
+  app.get("/api/admin/ticket-ai/turns", async (req, res) => {
+    try {
+      const limit = Number(req.query.limit || 60);
+      const turns = await ticketAiService.recentAiTurns(limit);
+      return res.json({ turns });
+    } catch (e) {
+      return respondError(res, e);
+    }
+  });
+
   // ── Admin: knowledge base ────────────────────────────────────────────────
 
   app.get("/api/admin/ticket-ai/knowledge", async (req, res) => {

@@ -830,6 +830,7 @@ export function createTicketAiService(deps) {
         nearCandidates: [],
         alwaysCandidates: [],
         emptyKnowledgeBase: Number(totalRow?.n || 0) === 0,
+        totalRows: Number(totalRow?.n || 0),
         staleRows: Number(staleRow?.n || 0),
       };
     }
@@ -874,6 +875,7 @@ export function createTicketAiService(deps) {
         nearCandidates: [],
         alwaysCandidates: [],
         bestScore: scored.length ? scored[0].score : 0,
+        totalRows: candidates.length,
         staleRows: 0,
       };
     }
@@ -907,6 +909,7 @@ export function createTicketAiService(deps) {
       nearCandidates: near.map(buildHit).filter(Boolean),
       alwaysCandidates: always.map(buildHit).filter(Boolean),
       bestScore: scored.length ? scored[0].score : 0,
+      totalRows: candidates.length,
       staleRows: 0,
     };
   }
@@ -1338,6 +1341,19 @@ export function createTicketAiService(deps) {
    */
   async function dryRun(question) {
     const cfg = await loadConfig();
+    if (!cfg.enabled) {
+      // The panel test must NEVER fake a green verdict while the layer is
+      // off — the test bypasses every real-ticket gate (session state,
+      // quota, routing) and would otherwise report "working" while not a
+      // single real ticket ever gets an answer (field report: "the panel
+      // test answers but real tickets stay silent").
+      const e = new Error(
+        "The AI assistant is DISABLED — turn on the Enable toggle above. The panel test bypasses the real-ticket gates, so it can answer even while real tickets get nothing.",
+      );
+      e.status = 400;
+      e.code = "ai_disabled";
+      throw e;
+    }
     if (!isConfigured(cfg)) {
       const e = new Error("AI provider is not configured (base URL, API key and models are required).");
       e.status = 400;
@@ -1466,6 +1482,26 @@ export function createTicketAiService(deps) {
    * quota, which only counts real answers (tickets.ai_replies).
    */
   async function startAiSession({ chatId, postWelcome = true } = {}) {
+    const startedAt = Date.now();
+    let result = null;
+    try {
+      result = await doStartAiSession({ chatId, postWelcome });
+      return result;
+    } finally {
+      recordAiTurn({
+        chatId: String(chatId || ""),
+        kind: "session_start",
+        reason: result?.reason || "error",
+        error: result?.error || null,
+        latencyMs: Date.now() - startedAt,
+      });
+      if (!result?.started) {
+        info(`ticket ${chatId}: AI session not started (${result?.reason || "error"})`);
+      }
+    }
+  }
+
+  async function doStartAiSession({ chatId, postWelcome = true } = {}) {
     try {
       const cfg = await loadConfig();
       if (!cfg.enabled) return { started: false, reason: "disabled" };
@@ -1521,7 +1557,25 @@ export function createTicketAiService(deps) {
    * the operator took the mic, so the assistant steps down immediately.
    * Never throws into the caller.
    */
-  async function onStaffMessage({ chatId, user }) {
+  async function onStaffMessage(args) {
+    const chatId = String(args?.chatId || "");
+    let result = null;
+    try {
+      result = await doStaffMessage(args);
+      return result;
+    } finally {
+      if (result && result.reason !== "sender_not_staff" && result.reason !== "sender_is_customer") {
+        recordAiTurn({
+          chatId,
+          kind: "staff_message",
+          reason: result.reason || "error",
+          error: result?.error || null,
+        });
+      }
+    }
+  }
+
+  async function doStaffMessage({ chatId, user }) {
     try {
       const cfg = await loadConfig();
       if (!cfg.enabled) return { deactivated: false, reason: "disabled" };
@@ -1600,6 +1654,31 @@ export function createTicketAiService(deps) {
     missStreaks.delete(chatId);
   }
 
+  // ── Turn diagnostics (field demand: "the panel test answers, real tickets
+  // stay silent") ────────────────────────────────────────────────────────────
+  // Every customer turn ends at ONE of a handful of gates, and until now a
+  // skipped gate was INVISIBLE — the message hooks are fire-and-forget and
+  // each gate just early-returns. Meanwhile the panel test and the provider
+  // test bypass every gate, so a deployment could look perfectly healthy in
+  // the panel while no real ticket ever got an answer. This in-memory ring
+  // records the FINAL reason of every turn (and every session start/stop),
+  // and the admin panel renders it EN/FA — the owner sees exactly WHY the
+  // assistant stayed silent without touching the server logs.
+  const AI_TURN_LOG_LIMIT = 200;
+  const aiTurnLog = [];
+  function recordAiTurn(entry) {
+    try {
+      aiTurnLog.unshift({ at: new Date().toISOString(), ...entry });
+      if (aiTurnLog.length > AI_TURN_LOG_LIMIT) aiTurnLog.length = AI_TURN_LOG_LIMIT;
+    } catch {
+      // diagnostics must never break the turn itself
+    }
+  }
+  function recentAiTurns(limit = 60) {
+    const n = Math.max(1, Math.min(AI_TURN_LOG_LIMIT, Number(limit) || 60));
+    return aiTurnLog.slice(0, n);
+  }
+
   /**
    * The single hook called by BOTH message entry points after a CUSTOMER
    * message is persisted and broadcast. `startSession` is passed by the
@@ -1628,9 +1707,46 @@ export function createTicketAiService(deps) {
 
   const aiTurnChains = new Map();
 
-  async function runCustomerTurn({ chatId, user, text, startSession = false, messageId = null }) {
+  // Diagnostic wrapper: EVERY customer turn lands here exactly once and its
+  // FINAL reason (gate skipped, answered, miss, escalation, error) goes into
+  // the panel-readable activity log. executeCustomerTurn annotates the trace
+  // object with the retrieval tier and outcome so the panel can show WHY an
+  // answer was (or was not) produced.
+  async function runCustomerTurn(args) {
+    const chatId = String(args?.chatId || "");
+    const startedAt = Date.now();
+    const trace = {};
+    let result = null;
+    try {
+      result = await executeCustomerTurn(args, trace);
+      return result;
+    } finally {
+      recordAiTurn({
+        chatId,
+        kind: "customer_message",
+        startSession: Boolean(args?.startSession),
+        handled: Boolean(result?.handled),
+        reason: result?.reason || "error",
+        error: result?.error || trace.error || null,
+        tier: trace.tier || null,
+        contextHits: typeof trace.contextHits === "number" ? trace.contextHits : null,
+        groundingMode: trace.groundingMode || null,
+        embeddingMethod: trace.embeddingMethod || null,
+        latencyMs: Date.now() - startedAt,
+      });
+      if (!result?.handled) {
+        info(
+          `ticket ${chatId}: turn skipped (${result?.reason || "error"})${trace.error ? ` — ${trace.error}` : ""}`,
+        );
+      }
+    }
+  }
+
+  async function executeCustomerTurn({ chatId, user, text, startSession = false, messageId = null }, trace = {}) {
     try {
       const cfg = await loadConfig();
+      trace.groundingMode = cfg.groundingMode;
+      trace.embeddingMethod = cfg.embeddingMethod;
       if (!cfg.enabled) return { handled: false, reason: "disabled" };
 
       const state = await getAiState(chatId);
@@ -1793,6 +1909,11 @@ export function createTicketAiService(deps) {
             : alwaysOffered
               ? "always"
               : "none";
+        trace.tier = contextTier;
+        trace.contextHits = contextHits.length;
+        trace.bestScore = Number(retrieval.bestScore || 0);
+        trace.staleRows = Number(retrieval.staleRows || 0);
+        trace.kbRows = Number(retrieval.totalRows || 0);
 
         // FREE knowledge-miss fast path (strict mode only): when retrieval
         // found NOTHING and small talk is off, the model could only ever
@@ -1855,6 +1976,7 @@ export function createTicketAiService(deps) {
           );
           usedModel = true;
         } catch (e) {
+          trace.error = e?.message || String(e);
           err("LLM call failed — handing off", e?.message || e);
         }
 
@@ -2530,6 +2652,8 @@ export function createTicketAiService(deps) {
     testProvider,
     escalateToOperator,
     shouldHandleNewTickets,
+    // diagnostics
+    recentAiTurns,
   };
 }
 

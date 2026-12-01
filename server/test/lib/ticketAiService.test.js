@@ -2058,3 +2058,103 @@ test("the daily cap clamps into range and old configs default to unlimited", asy
     expect((await svc.loadConfig()).dailyAiLimit).toBe(20);
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// dev.6 — turn diagnostics: the panel test bypasses every real-ticket gate,
+// so a deployment could look perfectly green in the panel while NO real
+// ticket ever gets an answer. Every turn now lands in an in-memory activity
+// log with its FINAL reason, the admin panel renders it, and dryRun refuses
+// to fake a green verdict while the layer is disabled.
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("ticket AI service — turn diagnostics (dev.6)", () => {
+  test("every skipped gate lands in the activity log with its final reason", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    // Layer off: the very first gate.
+    await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "hello",
+    });
+    const started = await svc.startAiSession({ chatId: "chat-1" });
+    expect(started.started).toBe(false);
+    expect(started.reason).toBe("disabled");
+
+    const turns = svc.recentAiTurns(20);
+    const customerTurn = turns.find(
+      (t) => t.kind === "customer_message" && t.reason === "disabled",
+    );
+    expect(customerTurn).toBeTruthy();
+    expect(customerTurn.handled).toBe(false);
+    expect(customerTurn.chatId).toBe("chat-1");
+    expect(typeof customerTurn.latencyMs).toBe("number");
+    const sessionTurn = turns.find(
+      (t) => t.kind === "session_start" && t.reason === "disabled",
+    );
+    expect(sessionTurn).toBeTruthy();
+  });
+
+  test("an answered turn records the retrieval tier, context size and grounding mode", async () => {
+    const { svc } = await configuredService();
+    await svc.ingestQaPair({
+      question: "How do I get a refund?",
+      answer: "Go to Settings → Billing → Refund.",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "How do I get a refund?",
+    });
+    expect(result.reason).toBe("answered");
+    const turn = svc
+      .recentAiTurns(10)
+      .find((t) => t.kind === "customer_message" && t.reason === "answered");
+    expect(turn).toBeTruthy();
+    expect(turn.handled).toBe(true);
+    expect(turn.tier).toBe("threshold");
+    expect(turn.contextHits).toBeGreaterThan(0);
+    expect(turn.groundingMode).toBe("strict");
+    expect(turn.embeddingMethod).toBe("builtin");
+  });
+
+  test("dryRun refuses to fake a green verdict while the layer is disabled", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    // Fully configured BUT the enable toggle is off — exactly the field
+    // report: connection test green, panel test green, real tickets silent.
+    await svc.saveConfig({
+      enabled: false,
+      apiBaseUrl: "https://llm.example/v1",
+      apiKey: "sk-test-1234",
+      chatModel: "test-chat",
+    });
+    expect(await svc.shouldHandleNewTickets()).toBe(false);
+    let caught = null;
+    try {
+      await svc.dryRun("hello");
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeTruthy();
+    expect(caught.code).toBe("ai_disabled");
+    expect(caught.status).toBe(400);
+    expect(String(caught.message)).toContain("DISABLED");
+  });
+
+  test("a staff takeover is recorded so 'the AI stopped answering' is explainable", async () => {
+    const { svc } = await configuredService();
+    const result = await svc.onStaffMessage({
+      chatId: "chat-1",
+      user: { id: "op-1", username: "bob", role: "operator" },
+    });
+    expect(result.deactivated).toBe(true);
+    const turn = svc
+      .recentAiTurns(10)
+      .find((t) => t.kind === "staff_message" && t.reason === "operator_replied");
+    expect(turn).toBeTruthy();
+    expect(turn.chatId).toBe("chat-1");
+  });
+});

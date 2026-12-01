@@ -1,3 +1,24 @@
+## 2.0.0-dev.6
+
+Field report: «تست اتصال وصل است و تست پنل ادمین هم جواب می‌دهد، ولی در تست واقعی وقتی کاربر پیام می‌دهد در تیکت — چه بار اول و چه بازگشایی — هوش مصنوعی هیچ جوابی نمی‌دهد». Diagnosis: the panel test and the provider test BYPASS every real-ticket gate (enable toggle, session state, quota, routing), so a deployment can look perfectly green in the panel while every real turn is silently dropped at one of those gates — and until now a skipped gate was INVISIBLE (the message hooks are fire-and-forget and each gate just early-returns). This release makes the whole layer self-diagnosing so the silent case can never hide again.
+
+### The AI layer is now self-diagnosing — silence can no longer hide
+
+- **Honest panel test** — the pipeline test now REFUSES to run (clear bilingual error) while the assistant's Enable toggle is off. It used to answer happily with the layer disabled, which is exactly the "panel green, tickets silent" trap; the connection test was never affected (it tests the provider, not the layer).
+- **Recent-activity log in the panel** — every customer turn, session start and operator takeover is recorded with its FINAL reason (`disabled`, `not_ai_active`, `daily_limit_reached`, `quota_reached`, `kb_miss`, `answered`, `error`, …), the retrieval tier and context size, the grounding mode, latency and any error text. The new «فعالیت اخیر دستیار» section (Admin → AI Assistant) renders the last records EN/FA with a Refresh button — the owner sees exactly WHY a ticket got no answer without touching the server logs. Every skipped gate also lands in the server log as `ticket <id>: turn skipped (<reason>)`.
+- **The enable toggle is the first suspect** — with the layer off, `shouldHandleNewTickets()` returns false, so new/reopened tickets never even reach the assistant while the panel test still answers. The disabled reason now appears in the activity log and the panel test fails loudly with «دستیار غیرفعال است».
+- Retrieval now reports `totalRows` (rows visible to the current embedder) in its result, surfaced through the turn trace — an empty/stranded knowledge base is visible at a glance.
+
+TESTS: new turn-diagnostics suite (skipped gates land in the log with their final reason, answered turns record tier/contextHits/groundingMode/embeddingMethod, dryRun throws `ai_disabled` 400 while disabled and `shouldHandleNewTickets` agrees, staff takeovers are recorded so "the AI stopped answering" is explainable); admin-route coverage for GET `/api/admin/ticket-ai/turns` + owner gating. Full server suite 193 files / 1908 green on Postgres 16.2; client lint clean (2 pre-existing warnings); client production build green.
+
+**خلاصهٔ فارسی:**
+
+### لایهٔ هوش مصنوعی حالا خودتشخیصی است — سکوت دیگر نمی‌تواند پنهان بماند
+
+- **تست پنل صادق شد** — تا وقتی کلید Enable دستیار خاموش است، تست پنل با پیام خطای روشن اجرا نمی‌شود. قبلاً با لایهٔ غیرفعال هم «سبز» جواب می‌داد — دقیقاً دامِ «تست سبز، تیکت‌ها بی‌صدا».
+- **گزارش فعالیت اخیر در پنل** — هر پیام مشتری، آغاز نشست و تحویل اپراتور با «دلیل نهایی» ثبت می‌شود (`disabled`، `not_ai_active`، `daily_limit_reached`، `quota_reached`، `kb_miss`، `answered`، `error` و…) به‌همراه لایهٔ بازیابی، تعداد مدخل‌های context، حالت پاسخ‌گویی، تأخیر و متن خطا. بخش جدید «فعالیت اخیر دستیار» در پنل مدیریت → دستیار هوشمند، آخرین رکوردها را با دکمهٔ بازخوانی نشان می‌دهد — دیگر برای فهمیدن «چرا تیکت جواب نگرفت» نیازی به لاگ سرور نیست.
+- **کلید Enable نخستین مظنون است** — با لایهٔ خاموش، تیکت‌های جدید/بازگشایی اصلاً به دستیار نمی‌رسند ولی تست پنل سبز می‌ماند؛ حالا دلیل `disabled` در گزارش فعالیت دیده می‌شود و تست پنل با پیام «دستیار غیرفعال است» شکست می‌خورد.
+
 ## 2.0.0-dev.5
 
 Field report after dev.4: «هوش مصنوعی اصلا مخزن رو نگاه نمی‌کنه — در حالت متعادل از خودش جواب می‌ده، در حالت سخت‌گیرانه فقط جملهٔ بی‌جواب برمی‌گردونه». Root cause: retrieval had HARD score floors — when nothing cleared the similarity threshold (0.35) or the relevance floor (0.12), ZERO knowledge content reached the model, so in balanced mode it answered from its own head and in strict mode the miss template was posted with the knowledge base never read. This release makes the owner's demanded layering literal: layer 1 = the directives (highest priority), layer 2 = the model ALWAYS reads the knowledge base (embedding-ranked) before it speaks.

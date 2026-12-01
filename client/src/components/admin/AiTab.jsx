@@ -79,6 +79,32 @@ function Section({ icon, title, subtitle, children }) {
   );
 }
 
+// Badge color for a turn's final reason: green = the assistant produced or
+// started something, amber/orange = it consciously declined (miss, quota,
+// escalation), rose = an error, slate = a neutral gate skip.
+const TURN_REASON_GOOD = new Set(["answered", "answered_recovered", "started"]);
+const TURN_REASON_WARN = new Set([
+  "answered_general",
+  "kb_miss",
+  "kb_miss_streak",
+  "model_escalated",
+  "no_answer",
+  "quota_reached",
+  "daily_limit_reached",
+]);
+function turnReasonBadgeCls(reason) {
+  if (TURN_REASON_GOOD.has(reason)) {
+    return "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300";
+  }
+  if (TURN_REASON_WARN.has(reason)) {
+    return "bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300";
+  }
+  if (reason === "error") {
+    return "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300";
+  }
+  return "bg-slate-200 text-slate-600 dark:bg-white/10 dark:text-slate-300";
+}
+
 export default function AiTab() {
   const { t } = useI18n();
   const [loading, setLoading] = useState(true);
@@ -117,6 +143,11 @@ export default function AiTab() {
   const [editLoading, setEditLoading] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
+  // Recent assistant activity (turn diagnostics): the final reason of every
+  // real customer turn / session start — the WHY-log for "the panel test
+  // answers but real tickets stay silent" deployments.
+  const [turns, setTurns] = useState([]);
+  const [turnsLoading, setTurnsLoading] = useState(false);
   const fileInputRef = useRef(null);
 
   const flash = useCallback((msg, type = "ok") => {
@@ -124,6 +155,14 @@ export default function AiTab() {
     setToast({ msg, type });
     toastRef.current = setTimeout(() => setToast({ msg: "", type: "ok" }), 4000);
   }, []);
+
+  // translate() returns the KEY itself when the dictionary has no entry —
+  // use that as the unknown-reason fallback instead of showing the raw path.
+  const turnReasonLabel = (reason) => {
+    const key = `admin.ai.turnReason.${reason || "error"}`;
+    const label = t(key);
+    return label === key ? String(reason || "—") : label;
+  };
 
   const applyPayload = useCallback((payload) => {
     if (!payload) return;
@@ -167,13 +206,26 @@ export default function AiTab() {
     }
   }, []);
 
+  const fetchTurns = useCallback(async () => {
+    setTurnsLoading(true);
+    try {
+      const data = await api.get("/api/admin/ticket-ai/turns");
+      setTurns(Array.isArray(data?.turns) ? data.turns : []);
+    } catch {
+      // diagnostics are best-effort — the config fetch surfaces real errors
+    } finally {
+      setTurnsLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     fetchConfig();
     fetchKnowledge();
+    fetchTurns();
     return () => {
       if (toastRef.current) clearTimeout(toastRef.current);
     };
-  }, [fetchConfig, fetchKnowledge]);
+  }, [fetchConfig, fetchKnowledge, fetchTurns]);
 
   const patchConfig = (key, value) => {
     setConfig((prev) => ({ ...prev, [key]: value }));
@@ -1033,6 +1085,83 @@ export default function AiTab() {
               ) : null}
             </div>
           ) : null}
+        </div>
+      </Section>
+
+      {/* Recent assistant activity — the WHY-log for silent deployments */}
+      <Section
+        title={t("admin.ai.activityTitle")}
+        subtitle={t("admin.ai.activitySubtitle")}
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {t("admin.ai.activityHint")}
+            </p>
+            <button
+              type="button"
+              className={btnSecondary}
+              disabled={turnsLoading}
+              onClick={fetchTurns}
+            >
+              {turnsLoading ? (
+                <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Refresh size={14} aria-hidden="true" />
+              )}
+              {t("admin.ai.activityRefresh")}
+            </button>
+          </div>
+          {turns.length === 0 ? (
+            <p className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-500 dark:border-white/10 dark:bg-slate-900/60 dark:text-slate-400">
+              {t("admin.ai.activityEmpty")}
+            </p>
+          ) : (
+            <ul className="app-scroll flex max-h-80 flex-col gap-1.5 overflow-y-auto pr-1">
+              {turns.map((turn, i) => (
+                <li
+                  key={`${turn.at}-${i}`}
+                  className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-white/10 dark:bg-slate-900/60"
+                >
+                  <span className="shrink-0 font-mono text-[10px] text-slate-400 dark:text-slate-500">
+                    {new Date(turn.at).toLocaleTimeString()}
+                  </span>
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">
+                    {t(`admin.ai.turnKind.${turn.kind || "customer_message"}`)}
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 font-semibold ${turnReasonBadgeCls(turn.reason)}`}
+                    dir="auto"
+                  >
+                    {turnReasonLabel(turn.reason)}
+                  </span>
+                  {turn.startSession ? (
+                    <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-white/10 dark:text-slate-300">
+                      {t("admin.ai.turnStartSession")}
+                    </span>
+                  ) : null}
+                  {turn.tier && turn.tier !== "threshold" ? (
+                    <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                      {t("admin.ai.turnTier", { tier: turn.tier })}
+                    </span>
+                  ) : null}
+                  {typeof turn.latencyMs === "number" ? (
+                    <span className="shrink-0 tabular-nums text-slate-400 dark:text-slate-500">
+                      {t("admin.ai.testLatency", { ms: turn.latencyMs })}
+                    </span>
+                  ) : null}
+                  {turn.error ? (
+                    <span
+                      className="w-full truncate text-rose-600 dark:text-rose-300"
+                      title={String(turn.error)}
+                    >
+                      {String(turn.error)}
+                    </span>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       </Section>
 
