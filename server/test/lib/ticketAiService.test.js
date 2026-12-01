@@ -1,4 +1,6 @@
 import { describe, test, expect, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Ticket AI service (lib/ticketAi.js) — the minimal RAG pipeline, unit-tested
@@ -2156,5 +2158,66 @@ describe("ticket AI service — turn diagnostics (dev.6)", () => {
       .find((t) => t.kind === "staff_message" && t.reason === "operator_replied");
     expect(turn).toBeTruthy();
     expect(turn.chatId).toBe("chat-1");
+  });
+});
+describe("real-pipeline wiring — index.js must pass every dep the service needs", () => {
+  // Regression for the 2.0.0-dev.4 incident: the admin-panel dryRun worked
+  // while EVERY real ticket message crashed with
+  // "reserveAiReplySlot is not a function", because server/index.js wired
+  // the service without the atomic AI-session primitives. Tests stub all
+  // deps here, so they could not catch a broken call site — this block
+  // parses the sources and pins the contract instead.
+  const here = path.dirname(new URL(import.meta.url).pathname);
+  const serviceSrc = readFileSync(
+    path.resolve(here, "..", "..", "lib", "ticketAi.js"),
+    "utf8",
+  );
+  const indexSrc = readFileSync(
+    path.resolve(here, "..", "..", "index.js"),
+    "utf8",
+  );
+
+  const blockMatch = serviceSrc.match(
+    /export function createTicketAiService\(deps\) \{\s*const \{([\s\S]*?)\} = deps;/,
+  );
+  test("the service destructure block is discoverable (guard for renames)", () => {
+    expect(blockMatch).toBeTruthy();
+  });
+
+  const OPTIONAL = new Set(["fetchImpl", "logError", "logInfo"]);
+  const requiredDeps = (blockMatch ? blockMatch[1] : "")
+    .split("\n")
+    .map((line) => {
+      const m = line.match(/^\s{4}(\w+),?\s*$/);
+      return m ? m[1] : null;
+    })
+    .filter((name) => name && !OPTIONAL.has(name));
+
+  test("every required dep appears in the index.js wiring", () => {
+    expect(requiredDeps.length).toBeGreaterThan(15);
+    const wiringMatch = indexSrc.match(
+      /const ticketAiService = createTicketAiService\(\{([\s\S]*?)\}\);/,
+    );
+    expect(wiringMatch).toBeTruthy();
+    const wiring = wiringMatch[1];
+    const missing = requiredDeps.filter(
+      (name) => !new RegExp(`\\b${name}\\b`).test(wiring),
+    );
+    expect(missing).toEqual([]);
+  });
+
+  test("the five AI-session primitives are named in the wiring", () => {
+    const wiringMatch = indexSrc.match(
+      /const ticketAiService = createTicketAiService\(\{([\s\S]*?)\}\);/,
+    );
+    for (const name of [
+      "reserveAiReplySlot",
+      "releaseAiReplySlot",
+      "claimAiSessionDeactivation",
+      "isAiSessionStillActive",
+      "reserveDailyAiSlot",
+    ]) {
+      expect(wiringMatch[1]).toContain(name);
+    }
   });
 });

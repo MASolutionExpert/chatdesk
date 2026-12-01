@@ -1,3 +1,23 @@
+## 2.0.0-dev.7
+
+Field report: «ارور فعالیت اخیر: reserveAiReplySlot is not a function». The dev.6 self-diagnosing activity log did exactly its job — it surfaced the real-pipeline crash that dev.5 introduced. Root cause: dev.5's always-read tier added five atomic AI-session primitives (`reserveAiReplySlot`, `releaseAiReplySlot`, `claimAiSessionDeactivation`, `isAiSessionStillActive`, `reserveDailyAiSlot`) to the service contract, but `server/index.js` — the REAL pipeline instantiation — was never updated to pass them. The panel test and the service tests inject every dependency themselves, so everything looked green; on every real ticket message (new or reopened) the service crashed with "reserveAiReplySlot is not a function" before composing anything — precisely the "panel green, tickets silent" case dev.6 was built to expose, and it did.
+
+### Fix: the real ticket pipeline is wired again — AI replies reach real tickets
+
+- **All five AI-session primitives are now imported in `server/index.js` and passed to `createTicketAiService`** — quota-slot reservation, the per-day cap, the operator hand-off claim and the still-active probe all work on real tickets again.
+- **A source-level wiring regression test** — the service test suite stubs every dep, so it could never catch a broken call site. The new block parses `server/index.js` and pins the contract: every required dependency destructured by `createTicketAiService` MUST appear in the real wiring, and the five AI-session primitives are named explicitly.
+
+TESTS: new wiring regression suite (destructure block discoverable, every required dep present in the index.js wiring, the five primitives named); full server suite 193 files / 1911 green on Postgres 16.2; release-sync OK at 2.0.0-dev.7; client production build green.
+
+**خلاصهٔ فارسی:**
+
+### رفع ایراد: پایپ‌لاین واقعی تیکت دوباره وصل است — پاسخ‌ها به تیکت‌های واقعی می‌رسند
+
+گزارش میدانی: «ارور فعالیت اخیر: reserveAiReplySlot is not a function». گزارش خودتشخیصیِ dev.6 کارش را انجام داد — کرشی را آشکار کرد که dev.5 معرفی کرده بود. ریشهٔ ماجرا: پنج تابع اتمیِ نشست هوش مصنوعی به قرارداد سرویس اضافه شده بودند، ولی `server/index.js` — همان محل ساخت سرویس در پایپ‌لاین واقعی — هرگز برای دادن آن‌ها به‌روزرسانی نشد. تست پنل و تست‌های سرویس همهٔ وابستگی‌ها را خودشان تزریق می‌کنند، پس همه‌چیز سبز به نظر می‌رسید؛ اما روی هر پیام واقعی در تیکت (نوبت اول یا بازگشایی) سرویس با خطای «reserveAiReplySlot is not a function» کرش می‌کرد و هرگز پاسخی نمی‌ساخت — دقیقاً همان حالتِ «تست سبز، تیکت‌ها بی‌صدا» که dev.6 برای آشکارسازی‌اش ساخته شده بود، و آشکارش کرد.
+
+- **هر پنج تابع اتمی اکنون در `server/index.js` ایمپورت و به `createTicketAiService` داده می‌شوند** — رزرو سهمیه، سقف روزانه، ادعای تحویل به اپراتور و بررسی فعال‌بودن نشست روی تیکت‌های واقعی دوباره کار می‌کنند.
+- **تست رگرسیون سیم‌کشی در سطح سورس** — تست‌های سرویس همهٔ وابستگی‌ها را می‌سازند و هرگز نمی‌توانستند یک محل فراخوانی معیوب را بگیرند. بلوک جدید `server/index.js` را می‌خواند و قرارداد را قفل می‌کند: هر وابستگیِ لازمِ سرویس باید در سیم‌کشی واقعی حاضر باشد و پنج تابع اتمی صریحاً نام‌برده می‌شوند.
+
 ## 2.0.0-dev.6
 
 Field report: «تست اتصال وصل است و تست پنل ادمین هم جواب می‌دهد، ولی در تست واقعی وقتی کاربر پیام می‌دهد در تیکت — چه بار اول و چه بازگشایی — هوش مصنوعی هیچ جوابی نمی‌دهد». Diagnosis: the panel test and the provider test BYPASS every real-ticket gate (enable toggle, session state, quota, routing), so a deployment can look perfectly green in the panel while every real turn is silently dropped at one of those gates — and until now a skipped gate was INVISIBLE (the message hooks are fire-and-forget and each gate just early-returns). This release makes the whole layer self-diagnosing so the silent case can never hide again.
