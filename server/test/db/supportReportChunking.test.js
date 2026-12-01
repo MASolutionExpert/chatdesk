@@ -84,7 +84,7 @@ describe("getSupportReport — bounded scans, unchanged numbers", () => {
     expect(card.totals.customerMessages).toBe(CHAT_COUNT);
     expect(card.totals.openTickets).toBe(TICKET_COUNT);
     expect(card.operatorCount).toBe(1);
-  });
+  }, 60000); // CI runners seed 600 chats over real TCP Postgres — the default 5s test timeout timed out there while local runs passed.
 
   test("non-staff authors still classify as customers after the roleRows restriction", async () => {
     const dept = await open(createDepartment({ name: "Roles" }));
