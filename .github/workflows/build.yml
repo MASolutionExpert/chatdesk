@@ -7,6 +7,15 @@ on:
   push:
     branches: [main, dev]
   pull_request:
+  # Also reusable: promote-stable.yml calls this workflow as the REQUIRED
+  # full test gate on the exact dev tag it is about to promote. The stable
+  # tag is only cut when every job here is green on that tree.
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to test (defaults to the triggering ref)"
+        required: false
+        type: string
 
 jobs:
   # ── Release-sync gate (DevOps law) ──────────────────────────────────────────
@@ -18,7 +27,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Verify VERSION, installer header and CHANGELOG are in sync
         run: bash scripts/verify-release-sync.sh
@@ -29,7 +40,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Install bats and openssl
         run: sudo apt-get install -y bats openssl
@@ -42,16 +55,39 @@ jobs:
     name: Server tests
     runs-on: ubuntu-latest
 
-    steps:
-      - uses: actions/checkout@v7
+    # The server suite is Postgres-only: vitest's globalSetup connects to
+    # 127.0.0.1:5433 (server/vitest.config.js) and exits 1 without it — the
+    # missing service WAS the red "Server tests" job on every build since
+    # v1.8.0-dev.5. ubuntu-latest's pre-installed pg_dump satisfies the one
+    # environment-dependent test (backupDb "missing pg_dump" forces its own
+    # empty PATH, so a real pg_dump on the runner no longer breaks it).
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
 
-      - uses: actions/setup-node@v7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
           cache: npm
 
       - name: Install server dependencies
-        run: npm install --prefix server
+        run: npm ci --prefix server
 
       - name: Run server tests
         run: npm test --prefix server
@@ -62,9 +98,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
           cache: npm
@@ -73,7 +111,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Install worker dependencies
-        run: npm install --prefix worker
+        run: npm ci --prefix worker
 
       - name: Run worker tests
         run: npm test --prefix worker
@@ -84,15 +122,17 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
           cache: npm
 
       - name: Install client dependencies
-        run: npm install --prefix client
+        run: npm ci --prefix client
 
       - name: Run client unit tests
         run: npm run test:unit --prefix client
@@ -103,22 +143,26 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
           cache: npm
 
       - name: Install client dependencies
-        run: npm install --prefix client
+        run: npm ci --prefix client
 
       - name: Install Playwright browsers
-        run: npx --prefix client playwright install --with-deps chromium firefox
+        # chromium only — firefox is commented out in client/vitest.config.js;
+        # installing it burned CI minutes for a browser no test launches.
+        run: npx --prefix client playwright install --with-deps chromium
 
       - name: Run client browser tests
-        # Two browser engines (chromium + firefox) x 554 tests; 15 min leaves
-        # headroom over the healthy ~6 min runtime.
+        # One browser engine (chromium) x 554 tests; 15 min leaves headroom
+        # over the healthy ~6 min runtime.
         timeout-minutes: 15
         run: npm run test:browser --prefix client
 
@@ -129,21 +173,23 @@ jobs:
     needs: [test-scripts, test-server, test-worker, test-client-unit, test-client-browser]
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 24
           cache: npm
 
       - name: Install root dependencies
-        run: npm install
+        run: npm ci
 
       - name: Install server dependencies
-        run: npm install --prefix server
+        run: npm ci --prefix server
 
       - name: Install client dependencies
-        run: npm install --prefix client
+        run: npm ci --prefix client
 
       - name: Build client
         run: npm run build --prefix client
