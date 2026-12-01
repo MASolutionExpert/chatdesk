@@ -1,5 +1,12 @@
 name: Docker
 
+# `latest` image law: the moving `latest` tag is published ONLY for stable
+# releases created against the main branch (i.e. only the releases that
+# promote-stable.yml cuts after its full test gate). Prereleases and any
+# hand-made release targeted at dev build their exact semver tags but never
+# move `latest` — otherwise dev code ships as the "stable" docker image while
+# git-based stable installs stay on main (the exact 1.9.1 incident).
+
 on:
   release:
     types: [published]
@@ -63,7 +70,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}},value=${{ github.event.inputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_branch == 'main' && !github.event.release.prerelease }}
 
       - name: Set lowercase GHCR image name
         run: |
@@ -139,7 +146,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}},value=${{ github.event.inputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_branch == 'main' && !github.event.release.prerelease }}
 
       - name: Set lowercase GHCR image name
         run: |
@@ -217,7 +224,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}},value=${{ github.event.inputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_branch == 'main' && !github.event.release.prerelease }}
 
       - name: Extract metadata (GHCR)
         id: meta-ghcr
@@ -229,7 +236,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}},value=${{ github.event.inputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_branch == 'main' && !github.event.release.prerelease }}
 
       - name: Create manifest list and push
         run: |
@@ -302,7 +309,7 @@ jobs:
             type=semver,pattern={{version}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}},value=${{ github.event.inputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_branch == 'main' && !github.event.release.prerelease }}
 
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7

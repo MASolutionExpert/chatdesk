@@ -1,4 +1,32 @@
-## 1.9.1
+## 2.0.0-dev.1
+
+The 1.9.1 series closed at `1.9.1-dev.9` (single-digit version law), so this dev round opens the 2.0.0 series — and it fixes the release pipeline ITSELF at the root: the two-channel dev→stable law existed on paper but nothing enforced it, which is exactly why the stable channel froze on 1.7.0 while hand-made releases shipped dev code as `latest`.
+
+### DevOps root-cause fixes — the pipeline now enforces the law
+
+- **The stable channel is unstuck by a real promotion** — v1.9.0 and v1.9.1 had been hand-tagged and hand-published against dev, bypassing promote-stable.yml entirely. Git-based stable installs (tracking main) therefore stayed on 1.7.0 forever, while docker `latest` moved to dev code. The hand-made releases and tags are removed, and this very dev round is promoted to stable v2.0.0 through the gated workflow instead.
+- **promote-stable.yml now runs the FULL test suite as a hard gate** — a new `gate` job calls the reusable Build workflow against the EXACT dev tag being promoted (release-sync, shell bats, server on Postgres 16, worker, client unit, client browser, production client build). The stable tag is only cut when every suite is green on that tree; previously promotion ran only the version-sync check, so "stable = tested" was never actually enforced.
+- **Build is reusable** — build.yml gains a `workflow_call` trigger with a `ref` input (every checkout honors it), so promote-stable tests the promoted tree with zero duplicated job definitions, and dev/main pushes still run it as before.
+- **docker `latest` is locked to main** — the moving `latest` tag (all registries, main + worker images) is now published only for releases whose target branch is main, i.e. only the gated promotions. Prereleases and hand-made dev releases build their exact semver tags but can never move `latest` again.
+- **The parallel release path is gone** — .github/workflows/release.yml (semantic-release on main) and its devDependencies are deleted. It was a second, autonomous release mechanism: any conventional commit reaching main would have made semantic-release cut its own tag and release, bypassing the promotion gate and flipping docker `latest`. promote-stable.yml is now the ONLY way to the stable channel, as the DevOps law requires.
+- **Dev prereleases are automated** — a new dev-release.yml publishes the nightly prerelease automatically on every push to dev that carries a fresh dev version (skip logic prevents duplicates on mid-round pushes). Dev releases are no longer hand-made, and it uses RELEASE_TOKEN so the release event reaches docker.yml.
+- **Verified, not assumed** — the Build push trigger (`[main, dev]`) and docs.yml's trigger were checked byte-by-byte and are correct; the real reason the gate never bit was the combination above (no promotion gate + a parallel release path + hand-made releases), all eliminated now.
+
+**خلاصهٔ فارسی:**
+
+### رفع ریشه‌ای زیرساخت انتشار — از این پس قانون دوکاناله واقعاً اجرا می‌شود
+
+- **کانال پایدار با یک پروموشن واقعی باز شد** — نسخه‌های 1.9.0 و 1.9.1 به‌صورت دستی روی dev تگ و منتشر شده بودند و روند promote-stable را دور زده بودند؛ برای همین نصب‌های پایدار (که main را دنبال می‌کنند) برای همیشه روی 1.7.0 گیر کرده بودند و docker `latest` روی کد dev می‌رفت. آن انتشارها و تگ‌های دستی حذف شدند و همین دورِ dev از طریق روندِ گیت‌دار به نسخهٔ پایدار v2.0.0 ارتقا می‌یابد.
+- **promote-stable.yml اکنون کل مجموعهٔ تست‌ها را به‌عنوان گیتِ سخت اجرا می‌کند** — یک جابِ `gate` روند Build را روی دقیقاً همان تگ devِ در حال ارتقا صدا می‌زند (release-sync، تست‌های شل، سرور روی Postgres، worker، تست‌های واحد و مرورگر کلاینت و build تولیدی کلاینت). تگ پایدار فقط وقتی بریده می‌شود که همهٔ مجموعه‌ها روی همان درخت سبز باشند؛ پیش‌تر ارتقا فقط بررسی هم‌نسخی ورژن را اجرا می‌کرد.
+- **Build قابل استفادهٔ مجدد شد** — build.yml تریگر `workflow_call` با ورودی `ref` می‌گیرد تا promote-stable درختِ ارتقا را بدون تکرار تعریف جاب‌ها تست کند.
+- **docker `latest` فقط به main قفل شد** — تگ متحرک `latest` فقط برای release هایی منتشر می‌شود که شاخهٔ هدفشان main است؛ prerelease ها و انتشارهای دستی dev دیگر هرگز `latest` را جابه‌جا نمی‌کنند.
+- **مسیر انتشار موازی حذف شد** — release.yml (semantic-release روی main) و وابستگی‌هایش پاک شد تا «تنها راه رسیدن به کانال پایدار» همان promote-stable باشد.
+- **انتشار خودکار prerelease های dev** — dev-release.yml روی هر push به dev با ورژن تازه به‌طور خودکار پیش‌انتشار شبانه را منتشر می‌کند؛ انتشارهای dev دیگر دستی نیستند.
+
+### Highlights of the 1.9.1 line (carried into the 2.0.0 stable release)
+
+The 1.9.1 series (`1.9.1-dev.1` … `1.9.1-dev.9`) was field-tested round by round; its stable form ships with this promotion. Per-release details live in the sections below.
+
 
 Stable release — the complete 1.9.1 line (`1.9.1-dev.1` … `1.9.1-dev.8`) promoted after field testing. This section summarizes the series; the per-release sections below carry the full details.
 

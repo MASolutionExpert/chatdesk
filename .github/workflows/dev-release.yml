@@ -1,0 +1,94 @@
+name: Dev prerelease
+
+# Test channel automation — the nightly counterpart of promote-stable.yml.
+#
+# Every push to dev that carries a FRESH dev version (VERSION = X.Y.Z-dev.N,
+# with the CHANGELOG section documenting it — both enforced by
+# verify-release-sync.sh) automatically publishes the matching prerelease
+# vX.Y.Z-dev.N targeted at dev. Pushes whose version was already released
+# are no-ops, so ordinary mid-round pushes never create duplicate releases.
+#
+# The release is created with RELEASE_TOKEN (never the default GITHUB_TOKEN)
+# on purpose: events produced by GITHUB_TOKEN do not trigger other workflows,
+# and this release MUST reach docker.yml so the dev semver images get built.
+
+permissions:
+  contents: write
+
+on:
+  push:
+    branches: [dev]
+
+concurrency:
+  group: dev-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prerelease:
+    name: Publish dev prerelease
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN }}
+
+      - name: Verify release-sync gate
+        # VERSION, installer header and CHANGELOG must agree before anything
+        # is registered — same law as the Build workflow.
+        run: bash scripts/verify-release-sync.sh
+
+      - name: Resolve the dev version to publish
+        run: |
+          VERSION="$(head -n 1 VERSION | tr -d '\r\n' | xargs)"
+          # Single-digit version law (see scripts/next-dev-version.sh).
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]\.[0-9]-dev\.[1-9]$ ]]; then
+            echo "VERSION ($VERSION) is not a dev prerelease version — nothing to publish."
+            echo "SKIP=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "DEV_TAG=v$VERSION" >> "$GITHUB_ENV"
+          echo "DEV_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Dev prerelease to publish: v$VERSION"
+
+      - name: Skip if the prerelease already exists
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          if gh release view "$DEV_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $DEV_TAG already exists — nothing to publish."
+            echo "SKIP=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Extract release notes from CHANGELOG
+        if: env.SKIP != 'true'
+        run: |
+          node <<'EOF' > notes.md
+          const fs = require("fs");
+          const version = process.env.DEV_VERSION;
+          const text = fs.readFileSync("CHANGELOG.md", "utf8");
+          const heading = new RegExp(`^## ${version.replace(/\./g, "\\.")}\\s*$`, "m");
+          const start = text.search(heading);
+          if (start === -1) {
+            console.log(`ChatDesk ${version} — dev prerelease.`);
+          } else {
+            const next = text.slice(start + 1).search(/^## /m);
+            const section = next === -1
+              ? text.slice(start)
+              : text.slice(start, start + 1 + next);
+            console.log(section.replace(/^## .*$/m, `ChatDesk ${version} — Test (dev) Release`).trim());
+          }
+          EOF
+
+      - name: Create the dev prerelease
+        if: env.SKIP != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          # Tag the exact triggering commit so the release always matches the
+          # code that was pushed (a later push to dev must not hijack it).
+          gh release create "$DEV_TAG" \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "ChatDesk $DEV_VERSION — Test (dev)" \
+            --notes-file notes.md
