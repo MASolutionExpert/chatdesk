@@ -938,10 +938,16 @@ export function createTicketAiService(deps) {
       );
     }
     if (hasKnowledge) {
+      // Field-reported complaint: the assistant used to PARROT the matched
+      // knowledge entry ("keywords in, the exact KB sentence out"). The
+      // grounding contract therefore distinguishes SOURCE from STYLE: the
+      // entries supply the facts, the model composes the reply — answering
+      // the customer's actual question in natural wording, never reciting
+      // an entry or exposing the knowledge-base machinery.
       parts.push(
         strict
-          ? `Answer ONLY from the SUPPORT KNOWLEDGE section below — every factual claim must come from it. Never use your own general knowledge, never invent facts, never give procedural guesses. If the SUPPORT KNOWLEDGE section does not contain what is needed to answer, reply with exactly ${KB_MISS_MARKER} (and nothing else) instead of improvising an answer.`
-          : "Answer ONLY from the SUPPORT KNOWLEDGE section below — never invent facts, never give procedural guesses.",
+          ? `SUPPORT KNOWLEDGE below is the organization's knowledge — your ONLY factual source. Find the entry that truly answers the user's question, then COMPOSE the reply yourself: answer the user's ACTUAL question directly, conversationally and in your own natural wording (a question about opening hours gets the hours, not the recited entry). Combine several entries when the question spans them. NEVER copy an entry verbatim, never recite it as a document, never quote it, and never mention "knowledge base", "sources", "entries" or "documents" — the user must feel they are talking to a knowledgeable person. If the SUPPORT KNOWLEDGE does not contain what is needed to answer, reply with exactly ${KB_MISS_MARKER} (and nothing else) — never improvise from your own general knowledge.`
+          : "SUPPORT KNOWLEDGE below is the organization's knowledge — ground every factual claim in it, but COMPOSE the reply yourself: answer the user's actual question directly, conversationally and in your own wording; never copy an entry verbatim and never mention the knowledge base or its entries. Never invent facts, never give procedural guesses.",
       );
     } else {
       parts.push(
@@ -1321,7 +1327,7 @@ export function createTicketAiService(deps) {
     const contextHits = hits.length ? hits : semanticRecovered ? nearCandidates : [];
     const systemContent = contextHits.length
       ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${contextHits
-          .map((h, i) => `[[${i + 1}]] (score ${h.score.toFixed(3)}) ${h.text}`)
+          .map((h, i) => `[${i + 1}] ${h.text}`)
           .join("\n\n")}`
       : buildSystemPrompt(cfg, { hasKnowledge: false });
     const reply = await chatCompletion(
@@ -1756,7 +1762,7 @@ export function createTicketAiService(deps) {
           });
           const systemContent = contextHits.length
             ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${contextHits
-                .map((h, i) => `[[${i + 1}]] ${h.text}`)
+                .map((h, i) => `[${i + 1}] ${h.text}`)
                 .join("\n\n")}`
             : buildSystemPrompt(cfg, { hasKnowledge: false });
           reply = await chatCompletion(

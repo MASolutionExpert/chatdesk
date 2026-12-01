@@ -1228,6 +1228,38 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
     expect(dry.sources[0].recovered).toBe(true);
   });
 
+  test("the grounded prompt demands a COMPOSED answer — never a recited knowledge entry", async () => {
+    // Field-reported: the assistant parroted the matched knowledge entry
+    // ("keywords in, the exact KB sentence out"). The grounding contract now
+    // distinguishes SOURCE from STYLE — the entries supply facts, the model
+    // composes the reply in its own natural wording.
+    const seen = [];
+    const { svc } = await configuredService({
+      fetchOpts: {
+        vectorFor: (text) => [String(text).includes("ساعت") ? 1 : 0, 0, 0],
+        reply: (body) => {
+          seen.push(body.messages?.[0]?.content || "");
+          return "ساعت کاری ما از ۸ تا ۱۴ است.";
+        },
+      },
+    });
+    await svc.ingestQaPair({
+      question: "ساعت کاری چیست؟",
+      answer: "ساعت کاری: ۸ تا ۱۴",
+    });
+    const dry = await svc.dryRun("چه ساعاتی هستید؟");
+    const prompt = seen.at(-1);
+    expect(prompt).toContain("SUPPORT KNOWLEDGE");
+    expect(prompt).toContain("COMPOSE");
+    expect(prompt).toContain("NEVER copy an entry verbatim");
+    expect(prompt).toContain("never mention");
+    // Retrieval scores are internal diagnostics — they must never leak into
+    // the model prompt or bias the composition.
+    expect(prompt).not.toMatch(/\(\s*score/);
+    expect(dry.reply).toBe("ساعت کاری ما از ۸ تا ۱۴ است.");
+    expect(dry.reason).toBe("answered");
+  });
+
   test("balanced mode keeps the dev.5/6 general-knowledge fallback (no [[KB_MISS]] in the prompt)", async () => {
     const seen = [];
     const { svc, calls } = await configuredService({

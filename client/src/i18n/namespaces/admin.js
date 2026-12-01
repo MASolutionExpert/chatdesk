@@ -620,7 +620,7 @@ export const admin = {
       saveFailed: "Failed to save AI settings.",
       title: "Ticket AI assistant",
       subtitle:
-        "A lightweight RAG layer that answers customers from your knowledge base first — inside the same ticket page, while the fairly-routed operator watches the thread and can take over at any moment. Powered by your own API key (BYOK).",
+        "Smart answering powered by the AI provider connected in this panel — answers are composed from your knowledge base, inside the ticket, with the operator able to take over at any moment.",
       stateOn: "The assistant answers first in new and reopened tickets",
       stateOff: "The assistant is off — tickets go straight to the fair operator routing",
       providerReady: "Provider configured.",
@@ -641,24 +641,24 @@ export const admin = {
         "IANA zone used for the daily cap's “today” (e.g. Asia/Tehran). Empty = the server's local time zone — on a UTC server the cap would otherwise reset at 03:30 for Tehran users.",
       systemPromptLabel: "Extra instructions (optional)",
       systemPromptHint:
-        "Always enforced, in every chat, with the HIGHEST priority — before any other rule. Use {welcome} to embed the current welcome-message text, e.g. “On greetings, send exactly this welcome message: {welcome}”. Note: directives live inside the AI prompt, so treat them as customer-visible — never put secrets here.",
+        "Always enforced, in every chat, with the highest priority. Directives live inside the AI prompt — treat them as customer-visible and never put secrets here.",
       systemPromptPlaceholder: "e.g. Always mention the return policy link…",
       groundingLabel: "Answering mode",
       groundingStrict: "Knowledge base only (strict RAG)",
       groundingBalanced: "Knowledge base + general AI (balanced)",
       groundingHint:
-        "Strict: the assistant answers ONLY from your knowledge base — anything it doesn't cover gets the knowledge-miss message below, never a general-chatbot improvisation. Balanced: unmatched questions fall back to the model's own general knowledge.",
+        "Strict: the assistant answers only from your knowledge base — anything outside it gets the knowledge-miss message. Balanced: unmatched questions fall back to the model's own general knowledge.",
       smallTalkLabel: "Small-talk replies",
       smallTalkHint:
-        "Strict mode only: greetings and thanks still get a short friendly reply from the assistant instead of the knowledge-miss message.",
+        "Strict mode only: greetings and thanks still get a short friendly reply instead of the knowledge-miss message.",
       kbMissLabel: "Knowledge-miss message",
       kbMissHint:
-        "Sent as a normal assistant message whenever the knowledge base has no answer (strict mode). The session stays open — the customer presses “Request human support” when they want an operator.",
+        "Sent whenever the knowledge base has no answer (strict mode). The session stays open — the customer can request a human operator at any time.",
       providerTitle: "AI provider (BYOK)",
       providerSubtitle:
         "Any OpenAI-compatible endpoint: OpenAI, OpenRouter, Groq, Ollama, LM Studio, vLLM… Requests go directly from this server to the endpoint you configure.",
       baseUrlLabel: "API base URL",
-      baseUrlHint: "The path up to /v1 — the server appends /chat/completions and /embeddings.",
+      baseUrlHint: "The path up to /v1.",
       apiKeyLabel: "API key",
       apiKeyStored: "Key stored ({hint}) — type a new key to replace it",
       apiKeyMissing: "No API key stored",
@@ -668,23 +668,23 @@ export const admin = {
       embeddingMethodBuiltin: "Built-in (local — no external service)",
       embeddingMethodProvider: "Provider (OpenAI-compatible embeddings)",
       embeddingMethodHint:
-        "Built-in embeds everything inside this server with a SEMANTIC engine (Persian light stemming + a curated support-domain concept space — zero cost, zero network, works offline). Provider uses the /embeddings endpoint of your AI provider — only choose it if you specifically want a neural embedding model.",
+        "Built-in embeds everything locally inside this server — no external service, works offline. Provider uses the /embeddings endpoint of your AI provider.",
       embeddingModelLabel: "Embedding model",
       thresholdLabel: "Minimum similarity",
       thresholdHint:
-        "Knowledge hits below this cosine similarity are left out of the context. 0 = use whatever exists. With the built-in semantic embedder, 0.35 is the default — the reported synonym case scores 0.39+ while genuinely unrelated questions stay below ~0.11; with provider embeddings, 0.3+. Rows between the relevance floor and this value are still offered to the model for semantic judging (see below).",
+        "Knowledge rows below this similarity are left out of the context. Rows between the relevance floor and this value are still offered to the model for semantic judging.",
       semanticRecoveryLabel: "Semantic retrieval (real RAG)",
       semanticRecoveryHint:
-        "The built-in embedder already understands MEANING (stemming + concept space), so synonym questions like “what hours are you open?” now match “Working hours: 8–14” directly. This tier stays as the safety net: knowledge rows scoring just below the threshold are still shown to the model, which judges them by MEANING — it answers from whichever genuinely fits and admits a knowledge gap when none does. Off = only rows above the threshold are considered.",
+        "Rows scoring just below the threshold are still shown to the model, which judges them by meaning — it answers from whichever genuinely fits and admits a knowledge gap when none does. Off = only rows above the threshold are considered.",
       relevanceFloorLabel: "Relevance floor",
       relevanceFloorHint:
-        "Lower similarity bound for semantic recovery (0–0.9). Measured on the built-in semantic embedder: rarer paraphrases score ~0.15–0.3 against their answer, unrelated questions ≤ 0.11 — the default 0.12 catches paraphrases without inviting noise. Lower it (e.g. 0.05) for provider embeddings or to widen the search net.",
+        "Lower similarity bound for semantic recovery. Lower it to widen the search net.",
       contextRowsLabel: "Knowledge rows per answer",
       save: "Save settings",
       clearKey: "Remove key",
       providerTestTitle: "Connection test",
       providerTestSubtitle:
-        "Checks the AI server reachability, the API key health, the chat model correctness and (with provider embeddings) the embeddings model — step by step, with the real result of each check. Runs against the values currently in this form.",
+        "Checks server reachability, API-key health and model correctness, step by step, against the values currently in this form.",
       providerTestRun: "Test connection",
       providerTestOk: "All provider checks passed.",
       providerTestFail: "Some provider checks failed — see the details below.",
@@ -694,7 +694,7 @@ export const admin = {
       checkEmbeddingModel: "Embeddings",
       testTitle: "Pipeline test",
       testSubtitle:
-        "Ask a question exactly like a customer would — retrieval, the model and the escalation gate run for real, but nothing is posted to any ticket.",
+        "Ask a question like a customer would — retrieval and the model run for real, but nothing is posted to any ticket.",
       testPlaceholder: "Type a test question…",
       testRun: "Run test",
       testQuestionRequired: "Type a test question first.",
@@ -1374,9 +1374,9 @@ export const admin = {
       loadFailed: "بارگذاری تنظیمات هوش مصنوعی ناموفق بود.",
       saveOk: "تنظیمات هوش مصنوعی ذخیره شد.",
       saveFailed: "ذخیرهٔ تنظیمات هوش مصنوعی ناموفق بود.",
-      title: "دستیار هوشمند تیکت",
+      title: "دستیار هوشمند پاسخ‌گویی",
       subtitle:
-        "لایهٔ RAG کم‌مصرفی که ابتدا و داخل همان صفحهٔ تیکت، با تکیه بر مخزن دانش شما به مشتری پاسخ می‌دهد؛ در همین حین اپراتورِ همان تیکت در چت حضور دارد و هر لحظه می‌تواند کار را دست بگیرد. با کلید API خود شما (BYOK).",
+        "سیستم هوشمند پاسخ‌گویی با استفاده از هوش مصنوعی متصل در پنل",
       stateOn: "دستیار در تیکت‌های جدید و بازگشایی‌شده اول پاسخ می‌دهد",
       stateOff: "دستیار خاموش است — تیکت‌ها مستقیماً به مسیریابی عادلانهٔ اپراتور می‌روند",
       providerReady: "سرویس‌دهنده پیکربندی شده است.",
@@ -1397,24 +1397,24 @@ export const admin = {
         "نام IANA برای محاسبهٔ «امروزِ» سقف روزانه (مثلاً Asia/Tehran). خالی = منطقهٔ زمانی سرور — روی سرور UTC سقف به‌جای نیمه‌شب تهران ساعت ۳:۳۰ صبح صفر می‌شد.",
       systemPromptLabel: "دستورالعمل اضافه (اختیاری)",
       systemPromptHint:
-        "همیشه و در تمام چت‌ها با بالاترین اولویت اعمال می‌شود — حتی اگر با بقیه قوانین تضاد داشته باشد. با {welcome} می‌توانید متن فعلی پیام خوشامد را داخل دستور بیاورید؛ مثلاً «در پاسخ به سلام و احوال‌پرسی دقیقاً همین پیام خوشامد را بفرست: {welcome}». توجه: این دستورها داخل پرامپت هوش مصنوعی قرار می‌گیرند، پس مشتری می‌تواند مدل را وادار به بازگویی آنها کند — هرگز رمز یا اطلاعات محرمانه اینجا ننویسید.",
+        "همیشه و در تمام چت‌ها با بالاترین اولویت اعمال می‌شود. دستورها داخل پرامپت هوش مصنوعی قرار می‌گیرند — هرگز رمز یا اطلاعات محرمانه اینجا ننویسید.",
       systemPromptPlaceholder: "مثلاً همیشه لینک سیاست بازگشت کالا را ذکر کن…",
       groundingLabel: "حالت پاسخ‌گویی",
       groundingStrict: "فقط مخزن دانش (RAG سخت‌گیرانه)",
       groundingBalanced: "مخزن دانش + هوش مصنوعی عمومی (متعادل)",
       groundingHint:
-        "سخت‌گیرانه: دستیار فقط از مخزن دانش شما پاسخ می‌دهد — هر چیزی که در آن نباشد پیام «در منابع دانش نیست» را می‌گیرد، نه جواب عمومی چت‌بات. متعادل: سؤال‌های بدون انطباق از دانش عمومی خودِ مدل پاسخ می‌گیرند.",
+        "سخت‌گیرانه: دستیار فقط از مخزن دانش پاسخ می‌دهد و هرچه خارج از آن باشد پیام «در منابع دانش نیست» می‌گیرد. متعادل: سؤال‌های بدون انطباق از دانش عمومی خود مدل پاسخ می‌گیرند.",
       smallTalkLabel: "پاسخ به سلام و احوال‌پرسی",
       smallTalkHint:
-        "فقط در حالت سخت‌گیرانه: سلام، تشکر و احوال‌پرسی همچنان پاسخ کوتاه و دوستانه از دستیار می‌گیرند، نه پیام «در منابع دانش نیست».",
+        "فقط در حالت سخت‌گیرانه: سلام و تشکر همچنان پاسخ کوتاه و دوستانه می‌گیرند، نه پیام «در منابع دانش نیست».",
       kbMissLabel: "پیام «در منابع دانش نیست»",
       kbMissHint:
-        "هر گاه مخزن دانش پاسخی نداشت (حالت سخت‌گیرانه)، این پیام به‌عنوان یک پیام عادی دستیار ارسال می‌شود. نشست باز می‌ماند — مشتری هر وقت اپراتور خواست «درخواست پشتیبانی انسانی» را می‌زند.",
+        "هر گاه مخزن دانش پاسخی نداشت ارسال می‌شود (حالت سخت‌گیرانه). نشست باز می‌ماند و مشتری هر زمان می‌تواند اپراتور انسانی درخواست کند.",
       providerTitle: "سرویس‌دهنده هوش مصنوعی (BYOK)",
       providerSubtitle:
         "هر نقطهٔ پایانی سازگار با OpenAI: OpenAI، OpenRouter، Groq، Ollama، LM Studio، vLLM… درخواست‌ها مستقیماً از این سرور به نقطهٔ پایانی تنظیم‌شده ارسال می‌شود.",
       baseUrlLabel: "آدرس پایه API",
-      baseUrlHint: "مسیر تا /v1 — سرور خودش /chat/completions و /embeddings را می‌چسباند.",
+      baseUrlHint: "مسیر تا /v1.",
       apiKeyLabel: "کلید API",
       apiKeyStored: "کلید ذخیره شده ({hint}) — برای جایگزینی کلید جدید تایپ کنید",
       apiKeyMissing: "هیچ کلید API ذخیره نشده است",
@@ -1424,23 +1424,23 @@ export const admin = {
       embeddingMethodBuiltin: "داخلی (محلی — بدون سرویس خارجی)",
       embeddingMethodProvider: "سرویس‌دهنده (نقطهٔ پایانی embeddings سازگار با OpenAI)",
       embeddingMethodHint:
-        "روش داخلی همه‌چیز را داخل همین سرور با یک موتور معنایی embed می‌کند (ریشه‌یابی سبک فارسی + فضای مفهومی حوزهٔ پشتیبانی — بدون هزینه، بدون ترافیک شبکه، حتی آفلاین). روش سرویس‌دهنده از نقطهٔ پایانی /embeddings سرویس شما استفاده می‌کند — فقط اگر واقعاً مدل عصبی embedding خاصی می‌خواهید آن را برگزینید.",
+        "داخلی: همه‌چیز روی همین سرور و بدون هیچ سرویس خارجی برداری می‌شود، حتی آفلاین. سرویس‌دهنده: از نقطهٔ پایانی /embeddings هوش مصنوعی شما استفاده می‌کند.",
       embeddingModelLabel: "مدل embedding",
       thresholdLabel: "حداقل شباهت",
       thresholdHint:
-        "مورد دانشی که شباهت کسینوسی‌اش از این مقدار کمتر باشد از بافت پاسخ حذف می‌شود. صفر = استفاده از هر چه موجود است. با embedder معنایی داخلی مقدار پیش‌فرض ۰/۳۵ است — همان سؤال مترادف گزارش‌شده ۰/۳۹ به بالا می‌گیرد و سؤال‌های بی‌ربط زیر ~۰/۱۱ می‌مانند؛ با embedding سرویس‌دهنده ۰/۳ به بالا. ردیف‌های بین «کف ارتباط» و این مقدار همچنان برای داوری معنایی به مدل نشان داده می‌شوند (بخش پایین‌تر).",
+        "ردیف‌های دانشی با شباهت کمتر از این مقدار از زمینهٔ پاسخ حذف می‌شوند. ردیف‌های بین کف ارتباط و این مقدار همچنان برای داوری معنایی به مدل نشان داده می‌شوند.",
       semanticRecoveryLabel: "بازیابی معنایی (RAG واقعی)",
       semanticRecoveryHint:
-        "embedder داخلی حالا خودش معنا را می‌فهمد (ریشه‌یابی + فضای مفهومی) — «چه ساعاتی هستید؟» مستقیم با «ساعت کاری: ۸ تا ۱۴» تطبیق می‌شود. این لایه حکم تور ایمنی را دارد: موارد دانشی که فقط کمی زیر آستانه امتیاز گرفته‌اند هم به مدل نشان داده می‌شوند و مدل با معنا داوری می‌کند — از هر کدام که واقعاً پاسخ می‌دهد جواب می‌گیرد و اگر هیچ‌کدام نباشد صادقانه نبودِ پاسخ را اعلام می‌کند. خاموش = فقط ردیف‌های بالای آستانه لحاظ می‌شوند.",
+        "ردیف‌هایی که امتیازشان کمی زیر آستانه است هم به مدل نشان داده می‌شوند تا از نظر معنایی داوری کند — از هر کدام که واقعاً مناسب بود پاسخ می‌گیرد و اگر هیچ‌کدام مناسب نبود صادقانه نبودِ پاسخ را اعلام می‌کند. خاموش = فقط ردیف‌های بالای آستانه لحاظ می‌شوند.",
       relevanceFloorLabel: "کف ارتباط",
       relevanceFloorHint:
-        "کفِ پایین شباهت برای بازیابی معنایی (۰ تا ۰/۹). اندازه‌گیری روی embedder معنایی داخلی: نقل‌قول‌های کمیاب‌تر حدود ۰/۱۵ تا ۰/۳ امتیاز می‌گیرند و سؤال‌های بی‌ربط ≤ ۰/۱۱ — پیش‌فرض ۰/۱۲ نقل‌قول‌ها را می‌گیرد بدون آن‌که نویز راه بدهد. با embedding سرویس‌دهنده یا برای تور گسترده‌تر می‌توانید پایین‌تر بیاورید (مثلاً ۰/۰۵).",
+        "کفِ شباهت برای بازیابی معنایی. کمترش کنید تا تور جست‌وجو بازتر شود.",
       contextRowsLabel: "تعداد ردیف دانش در هر پاسخ",
       save: "ذخیرهٔ تنظیمات",
       clearKey: "حذف کلید",
       providerTestTitle: "آزمایش اتصال",
       providerTestSubtitle:
-        "ارتباط با سرور هوش مصنوعی، سلامت توکن، درستی مدل گفت‌وگو و (در حالت embedding سرویس‌دهنده) مدل embeddings را گام‌به‌گام و با نتیجهٔ واقعی هر آزمایش بررسی می‌کند. آزمایش روی مقادیری که همین حالا در فرم است اجرا می‌شود.",
+        "ارتباط با سرور، سلامت کلید و درستی مدل‌ها را گام‌به‌گام و روی مقادیر فعلی فرم بررسی می‌کند.",
       providerTestRun: "تست اتصال",
       providerTestOk: "همهٔ آزمایش‌های سرویس‌دهنده موفق بود.",
       providerTestFail: "بعضی از آزمایش‌های سرویس‌دهنده ناموفق بود — جزئیات را پایین ببینید.",
@@ -1450,7 +1450,7 @@ export const admin = {
       checkEmbeddingModel: "Embeddings",
       testTitle: "آزمایش خط پردازش",
       testSubtitle:
-        "دقیقاً مثل یک مشتری سؤال بپرسید — بازیابی، مدل و گیت ارجاع واقعاً اجرا می‌شوند، اما هیچ پیامی در تیکتی ارسال نمی‌شود.",
+        "مثل یک مشتری سؤال بپرسید — بازیابی و مدل واقعاً اجرا می‌شوند، اما هیچ پیامی در تیکتی ارسال نمی‌شود.",
       testPlaceholder: "سؤال آزمایشی را بنویسید…",
       testRun: "اجرای آزمایش",
       testQuestionRequired: "ابتدا سؤال آزمایشی را بنویسید.",

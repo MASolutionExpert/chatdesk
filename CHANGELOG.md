@@ -1,3 +1,35 @@
+## 2.0.0-dev.4
+
+The dev.3 embedder fixed RETRIEVAL (meaning-matching); this round fixes GENERATION — the field complaint "keywords in, the exact knowledge-base sentence out". The assistant now COMPOSES its replies from the knowledge entries instead of parroting them, and the panel's AI settings copy was rewritten (it had grown into a wall of examples and measured numbers).
+
+### Answers are composed, never recited
+
+- **Grounding contract rewritten — source vs style** — the old prompt said "Answer ONLY from the SUPPORT KNOWLEDGE section", which small models obey by reciting the matched entry verbatim. The new contract: the entries remain the ONLY factual source, but the model must answer the customer's ACTUAL question directly, conversationally and in its own natural wording — a question about opening hours gets the hours, not the recited entry; entries may be combined when a question spans them.
+- **The knowledge-base machinery is invisible** — the model is explicitly forbidden from copying an entry verbatim, quoting it as a document, or mentioning "knowledge base"/"sources"/"entries"/"documents" — the customer must feel they are talking to a knowledgeable person, not reading a database dump.
+- **Retrieval scores no longer leak into the prompt** — the pipeline-test system prompt used to carry "(score 0.391)" diagnostics next to each entry: internal noise that biased composition. Entries are now labeled [1], [2]… with no scores (the score stays in the panel's own `sources` readout).
+- **Applies to both grounding modes and both paths** — strict and balanced prompts, the live ticket pipeline and the admin panel's pipeline-test box.
+
+### Panel copy rewritten (EN/FA)
+
+- The AI-tab subtitle in Persian is now exactly the requested one-liner: «سیستم هوشمند پاسخگویی با استفاده از هوش مصنوعی متصل در پنل»; every hint under the AI settings (extra instructions, grounding, small talk, knowledge-miss, base URL, embedding method, threshold, semantic recovery, relevance floor, connection test, pipeline test) was reduced from example-laden paragraphs to clean single sentences — same meaning, no examples, no measured numbers.
+
+TESTS: a new service test pins the synthesis contract — the grounded strict prompt must demand COMPOSE + "NEVER copy an entry verbatim" + "never mention", must contain no "(score" leakage, and the «چه ساعاتی هستید؟» → «ساعت کاری: ۸ تا ۱۴» pipeline still answers (`answered`); full server suite 193 files / 1902 green on Postgres 16.2; client lint clean; client production build green.
+
+**خلاصهٔ فارسی:**
+
+### پاسخ‌ها ساخته می‌شوند، نه از مخزن کپی
+
+- **بازنویسی قرارداد مستندسازی — منبع در برابر سبک**: پرامپت قبلی «فقط از بخش دانش پاسخ بده» بود که مدل‌های کوچک را به بازگویی عینِ ردیف دانش می‌کشاند. قرارداد جدید: ردیف‌ها تنها منبع واقعیت‌اند، اما مدل باید به «سؤال واقعی» مشتری مستقیم، محاوره‌ای و با واژگان خودش پاسخ دهد — سؤال دربارهٔ ساعت کاری، «ساعت» را می‌گیرد نه بازگویی ردیف؛ و می‌تواند چند ردیف را با هم ترکیب کند.
+- **ماشین‌کاری مخزن دانش نامرئی است** — مدل صریحاً از کپی عین ردیف، نقل‌قول سندوار و اشاره به «مخزن دانش/منابع/مدخل‌ها» منع شده — مشتری باید حس کند با یک آدمِ دردانش حرف می‌زند، نه خواندن خروجی پایگاه داده.
+- **امتیازهای بازیابی دیگر به پرامپت نشت نمی‌کنند** — پرامپت آزمایش خط پردازش قبلاً کنار هر مدخل «(score 0.391)» داشت؛ نویز داخلی که ترکیب پاسخ را می‌خدماند. حالا مدخل‌ها [1]، [2]… بدون امتیاز برچسب می‌خورند (امتیاز همچنان در خروجی `sources` پنل می‌آید).
+- **در هر دو حالت پاسخ‌گویی و هر دو مسیر** — پرامپت‌های سخت‌گیرانه و متعادل، خط زندهٔ تیکت و جعبهٔ آزمایش پنل.
+
+### بازنویسی متن‌های پنل (دوزبانه)
+
+- زیرنویس تب هوش مصنوعی در فارسی حالا دقیقاً همان جملهٔ درخواستی است: «سیستم هوشمند پاسخگویی با استفاده از هوش مصنوعی متصل در پنل»؛ همهٔ راهنماهای زیر تنظیمات هوش مصنوعی از پاراگراف‌های پر از مثال و عدد به جمله‌های تمیز تک‌جمله‌ای کوتاه شدند — همان معنا، بدون مثال و بدون اعداد.
+
+TESTS: سوئیت جدید قرارداد ترکیب پاسخ را سنجاق می‌کند — پرامپت مستند سخت‌گیرانه باید COMPOSE + «NEVER copy an entry verbatim» + «never mention» را بخواهد، بدون نشت «(score» باشد و خط «چه ساعاتی هستید؟» → «ساعت کاری: ۸ تا ۱۴» همچنان پاسخ `answered` بدهد؛ کل سوئیت سرور ۱۹۳ فایل / ۱۹۰۲ سبز روی Postgres 16.2؛ لینت کلاینت تمیز؛ build تولیدی کلاینت سبز.
+
 ## 2.0.0-dev.3
 
 The dev.2 two-tier fix kept the lexical embedder and handed near-miss rows to the model for judging. This round removes the ROOT limitation: the built-in embedder itself now understands MEANING — no external embeddings service, no neural model download, a fully in-process semantic engine in the qragy spirit, tuned for Persian.
