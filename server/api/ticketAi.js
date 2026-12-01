@@ -88,6 +88,8 @@ function registerTicketAiRoutes(app, deps) {
         "embeddingModel",
         "similarityThreshold",
         "contextRows",
+        "semanticRetrievalEnabled",
+        "relevanceFloor",
         "systemPrompt",
         "groundingMode",
         "smallTalkEnabled",

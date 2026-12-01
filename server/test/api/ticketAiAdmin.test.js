@@ -225,6 +225,19 @@ describe("PUT /api/admin/ticket-ai", () => {
     expect(res.status).toBe(200);
     expect(ticketAiService.saveConfig).toHaveBeenCalledWith({ dailyAiLimit: 25 });
   });
+
+  test("accepts the two-tier semantic retrieval fields (2.0.0-dev.2)", async () => {
+    const { app, ticketAiService } = createTestApp();
+    const res = await request(app)
+      .put("/api/admin/ticket-ai")
+      .set("Cookie", "sid=owner-session")
+      .send({ semanticRetrievalEnabled: false, relevanceFloor: 0.05 });
+    expect(res.status).toBe(200);
+    expect(ticketAiService.saveConfig).toHaveBeenCalledWith({
+      semanticRetrievalEnabled: false,
+      relevanceFloor: 0.05,
+    });
+  });
 });
 
 describe("knowledge management", () => {

@@ -107,6 +107,20 @@ export const KB_MISS_MARKER = "[[KB_MISS]]";
 const DAILY_LIMIT_NOTICE =
   "سقف پاسخ‌های روزانهٔ دستیار هوشمند در این تیکت تکمیل شده است؛ از فردا می‌توانید دوباره با دستیار گفت‌وگو کنید یا «درخواست پشتیبانی انسانی» را بزنید.\n—\nYou have reached the assistant's daily reply limit for this ticket — you can talk to the assistant again tomorrow, or press \"Request human support\".";
 
+// Two-tier semantic retrieval (the real-RAG fix, 2.0.0-dev.2): lexical
+// similarity proves WORD overlap only — «چه ساعاتی هستید؟» scores 0.156
+// against the knowledge row «ساعت کاری: ۸ تا ۱۴» (measured on the builtin
+// embedder) and a pure threshold gate answers "not in my knowledge" for a
+// semantically identical question. Rows scoring in the recovery band
+// [relevanceFloor, similarityThreshold) carry no lexical "match", yet one of
+// them may still answer the question BY MEANING. They are injected as the
+// SUPPORT KNOWLEDGE context and the MODEL judges them — the strict
+// [[KB_MISS]] contract stays intact (the model must admit a gap instead of
+// improvising), so the embedder provides recall and the model provides
+// precision. Measured builtin noise floor for genuinely unrelated Persian
+// questions is ≤ 0.07, so the default 0.12 floor keeps true noise out.
+const RETRIEVAL_SEMANTIC_CANDIDATES = 4;
+
 export const DEFAULT_TICKET_AI_CONFIG = {
   enabled: false,
   // Default welcome message (owner-editable in the admin panel).
@@ -138,12 +152,25 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   // (0..1). Below it the row is simply left out of the context — the
   // question still reaches the model (dev.5). Defaults are per embedder:
   // the built-in lexical embedder scores unrelated Persian questions up to
-  // ~0.27 because of shared function words (field review: 0.25 let
-  // irrelevant knowledge into the prompt), so its floor is 0.35; provider
-  // semantic embeddings are cleaner and usually want ~0.3+.
+  // ~0.07 (measured after the Unicode-normalized embedder rewrite), so 0.35
+  // keeps them out; provider semantic embeddings are cleaner and usually
+  // want ~0.3+. The band BELOW the threshold is not dead weight anymore —
+  // see semanticRetrievalEnabled / relevanceFloor below.
   similarityThreshold: 0.35,
   // Number of knowledge rows injected into the prompt.
   contextRows: 4,
+  // Two-tier semantic retrieval: when NOTHING passes the lexical threshold,
+  // the rows scoring in [relevanceFloor, similarityThreshold) still go to
+  // the model as SUPPORT KNOWLEDGE — it answers from whichever genuinely
+  // fits (different wording, synonyms, plurals) and signals [[KB_MISS]]
+  // when none does. The model judges by meaning; the embedder only has to
+  // recall. Turn off to restore the pure lexical gate.
+  semanticRetrievalEnabled: true,
+  // Lower similarity bound of the recovery band (0..1). Measured on the
+  // builtin embedder: the reported synonym case («چه ساعاتی هستید؟» ↔
+  // «ساعت کاری») scores 0.156, while genuinely unrelated questions stay
+  // ≤ 0.07 — 0.12 separates them. Provider embeddings can lower it freely.
+  relevanceFloor: 0.12,
   // Extra owner-written instructions appended to the system prompt.
   systemPrompt: "",
   // CRAG answering mode (field-reported: the assistant behaved like a
@@ -272,6 +299,13 @@ function sanitizeConfig(raw) {
   cfg.embeddingModel = String(src.embeddingModel ?? cfg.embeddingModel).trim().slice(0, 200);
   cfg.similarityThreshold = clampNumber(src.similarityThreshold, 0, 0.95, cfg.similarityThreshold);
   cfg.contextRows = clampNumber(src.contextRows, 1, 12, cfg.contextRows);
+  // undefined-aware: configs saved before these keys keep the defaults
+  // (semantic recovery on) instead of flipping it off silently.
+  cfg.semanticRetrievalEnabled =
+    src.semanticRetrievalEnabled === undefined
+      ? cfg.semanticRetrievalEnabled
+      : Boolean(src.semanticRetrievalEnabled);
+  cfg.relevanceFloor = clampNumber(src.relevanceFloor, 0, 0.9, cfg.relevanceFloor);
   cfg.systemPrompt = String(src.systemPrompt ?? "").slice(0, 4000);
   // Daily-cap day boundary. An invalid IANA name would make
   // Intl.DateTimeFormat throw at answer time, so it is validated here and
@@ -787,6 +821,7 @@ export function createTicketAiService(deps) {
       );
       return {
         hits: [],
+        nearCandidates: [],
         emptyKnowledgeBase: Number(totalRow?.n || 0) === 0,
         staleRows: Number(staleRow?.n || 0),
       };
@@ -799,19 +834,32 @@ export function createTicketAiService(deps) {
       scored.push({ id: row.id, score: cosineSimilarity(queryVector, vector) });
     }
     scored.sort((a, b) => b.score - a.score);
-    const top = scored.slice(0, Math.max(1, cfg.contextRows));
+    const top = scored.slice(
+      0,
+      Math.max(1, cfg.contextRows, RETRIEVAL_SEMANTIC_CANDIDATES),
+    );
     const passing = top.filter((h) => h.score >= cfg.similarityThreshold);
-    if (!passing.length) {
+    // Semantic-recovery candidates: below the lexical threshold but above
+    // the low floor — no lexical "match" here, yet one of them may still
+    // answer the question by MEANING. The model judges them in the answer
+    // call ([[KB_MISS]] discipline keeps the CRAG contract). Anything under
+    // the floor is noise and never reaches the prompt.
+    const near = top
+      .filter((h) => h.score < cfg.similarityThreshold && h.score >= cfg.relevanceFloor)
+      .slice(0, RETRIEVAL_SEMANTIC_CANDIDATES);
+    if (!passing.length && !near.length) {
       return {
         emptyKnowledgeBase: false,
         hits: [],
+        nearCandidates: [],
         bestScore: scored.length ? scored[0].score : 0,
         staleRows: 0,
       };
     }
-    // Hydrate the winners' texts by id (chunked IN clause).
+    // Hydrate the winners' texts by id (chunked IN clause) — lexical hits
+    // and semantic candidates hydrate in ONE pass.
     const textById = new Map();
-    const ids = passing.map((h) => h.id);
+    const ids = [...new Set([...passing, ...near].map((h) => h.id))];
     for (let i = 0; i < ids.length; i += 100) {
       const batch = ids.slice(i, i + 100);
       const placeholders = batch.map(() => "?").join(",");
@@ -823,19 +871,19 @@ export function createTicketAiService(deps) {
       );
       for (const r of textRows || []) textById.set(r.id, r);
     }
-    const hits = passing
-      .filter((h) => textById.has(h.id))
-      .map((h) => {
-        const row = textById.get(h.id);
-        const text =
-          row.kind === "qa"
-            ? `${row.question || ""}\n${(row.answer || "").slice(0, 400)}`
-            : `${row.title || ""}\n${row.content || ""}`;
-        return { row, score: h.score, text };
-      });
+    const buildHit = (h) => {
+      const row = textById.get(h.id);
+      if (!row) return null;
+      const text =
+        row.kind === "qa"
+          ? `${row.question || ""}\n${(row.answer || "").slice(0, 400)}`
+          : `${row.title || ""}\n${row.content || ""}`;
+      return { row, score: h.score, text };
+    };
     return {
       emptyKnowledgeBase: false,
-      hits,
+      hits: passing.map(buildHit).filter(Boolean),
+      nearCandidates: near.map(buildHit).filter(Boolean),
       bestScore: scored.length ? scored[0].score : 0,
       staleRows: 0,
     };
@@ -1252,8 +1300,21 @@ export function createTicketAiService(deps) {
     // question goes to the model WITHOUT the knowledge context; only the
     // model's own [[ESCALATE]] judgment reports an escalation here.
     const hits = Array.isArray(retrieval.hits) ? retrieval.hits : [];
-    const systemContent = hits.length
-      ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${hits
+    // Two-tier semantic retrieval, mirrored from the live pipeline: nothing
+    // passed the lexical threshold, but rows in the recovery band exist —
+    // they go to the model as SUPPORT KNOWLEDGE and IT judges them by
+    // meaning ([[KB_MISS]] if none fits). Reported honestly as
+    // semanticRecovered so the panel never fakes a green "matched" state.
+    const nearCandidates = Array.isArray(retrieval.nearCandidates)
+      ? retrieval.nearCandidates
+      : [];
+    const semanticRecovered =
+      !hits.length &&
+      cfg.semanticRetrievalEnabled !== false &&
+      nearCandidates.length > 0;
+    const contextHits = hits.length ? hits : semanticRecovered ? nearCandidates : [];
+    const systemContent = contextHits.length
+      ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${contextHits
           .map((h, i) => `[[${i + 1}]] (score ${h.score.toFixed(3)}) ${h.text}`)
           .join("\n\n")}`
       : buildSystemPrompt(cfg, { hasKnowledge: false });
@@ -1275,17 +1336,21 @@ export function createTicketAiService(deps) {
     return {
       escalated,
       kbMiss,
+      semanticRecovered,
       groundingMode: cfg.groundingMode === "balanced" ? "balanced" : "strict",
       reply: escalated
         ? cleaned
         : kbMiss
           ? missText
           : cleaned,
-      sources: hits.map((h) => ({
+      sources: contextHits.map((h) => ({
         kind: h.row.kind,
         title: h.row.title || null,
         question: h.row.question || null,
         score: Number(h.score.toFixed(4)),
+        // Honest provenance: a recovered source did NOT pass the lexical
+        // threshold — the model judged it relevant by meaning.
+        recovered: !hits.includes(h),
       })),
       bestScore: retrieval.bestScore ?? 0,
       // Embedder provenance for the panel: which engine embedded the query,
@@ -1300,7 +1365,9 @@ export function createTicketAiService(deps) {
           ? "kb_miss"
           : hits.length
             ? "answered"
-            : "answered_general",
+            : semanticRecovered
+              ? "answered_recovered"
+              : "answered_general",
     };
   }
 
@@ -1611,7 +1678,25 @@ export function createTicketAiService(deps) {
 
         const hits =
           !retrieval.error && Array.isArray(retrieval.hits) ? retrieval.hits : [];
+        const nearCandidates =
+          !retrieval.error && Array.isArray(retrieval.nearCandidates)
+            ? retrieval.nearCandidates
+            : [];
         const strict = cfg.groundingMode !== "balanced";
+
+        // Two-tier semantic retrieval: when NOTHING passes the lexical
+        // threshold, the low-floor candidates still go to the model as the
+        // SUPPORT KNOWLEDGE context. The embedder only proves word overlap —
+        // «چه ساعاتی هستید؟» and «ساعت کاری: ۸ تا ۱۴» share almost nothing on
+        // the surface — so the MODEL judges the candidates by MEANING: it
+        // answers from whichever genuinely fits and signals [[KB_MISS]]
+        // (the existing strict contract) when none does. The [[KB_MISS]]
+        // handling below keeps the miss quota-free and bounded either way.
+        const semanticRecovered =
+          !hits.length &&
+          cfg.semanticRetrievalEnabled !== false &&
+          nearCandidates.length > 0;
+        const contextHits = hits.length ? hits : semanticRecovered ? nearCandidates : [];
 
         // FREE knowledge-miss fast path (strict mode only): when retrieval
         // found NOTHING and small talk is off, the model could only ever
@@ -1633,7 +1718,7 @@ export function createTicketAiService(deps) {
           bumpMissStreak(chatId);
           return { handled: true, escalated: false, reason: "kb_miss_streak" };
         }
-        if (strict && !hits.length && !cfg.smallTalkEnabled) {
+        if (strict && !hits.length && !contextHits.length && !cfg.smallTalkEnabled) {
           const stillActive = await awaitMaybe(isAiSessionStillActive(chatId));
           if (!stillActive) return { handled: false, reason: "session_ended" };
           await postAiMessage(chatId, aiUser, kbMissText);
@@ -1663,8 +1748,8 @@ export function createTicketAiService(deps) {
             customerId: state.ticket.customerId,
             excludeMessageId: messageId,
           });
-          const systemContent = hits.length
-            ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${hits
+          const systemContent = contextHits.length
+            ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${contextHits
                 .map((h, i) => `[[${i + 1}]] ${h.text}`)
                 .join("\n\n")}`
             : buildSystemPrompt(cfg, { hasKnowledge: false });
@@ -1731,7 +1816,11 @@ export function createTicketAiService(deps) {
           return {
             handled: true,
             escalated: false,
-            reason: hits.length ? "answered" : "answered_general",
+            reason: hits.length
+              ? "answered"
+              : semanticRecovered
+                ? "answered_recovered"
+                : "answered_general",
           };
         }
 

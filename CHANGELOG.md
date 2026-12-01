@@ -1,3 +1,32 @@
+## 2.0.0-dev.2
+
+The field report that motivated this round: a knowledge entry «ساعت کاری: ۸ تا ۱۴» answered the exact words «ساعت کاری» but a customer asking «چه ساعاتی هستید؟» got «این مورد در منابع دانش من تعریف نشده است» — the assistant behaved like a STATIC knowledge base, not a real RAG. Root cause measured, not guessed: on the built-in embedder the synonym question scores **0.156** against the answer row — below the 0.35 lexical threshold — while genuinely unrelated Persian questions stay ≤ 0.07. The threshold gate was throwing away exactly the band where synonyms live.
+
+### Two-tier semantic retrieval — the embedder recalls, the model judges
+
+- **The recovery band** — when NOTHING passes the lexical threshold, knowledge rows scoring in `[relevanceFloor=0.12, similarityThreshold)` are no longer discarded: they are injected as the SUPPORT KNOWLEDGE context and the MODEL judges them by MEANING. It answers from whichever genuinely fits («ساعت کاری ما از ۸ تا ۱۴ است») and the strict `[[KB_MISS]]` contract stays fully intact — if none of the candidates actually answers, the model must admit the gap instead of improvising. Real RAG semantics with ZERO extra provider calls and zero added latency: the candidates ride the same answer call that previously ran without knowledge.
+- **Measured, documented floor** — the default `relevanceFloor` 0.12 separates synonyms (0.12–0.3) from noise (≤ 0.07) on the builtin embedder; owners can lower it (e.g. 0.05) for provider embeddings or to widen the net. The stale "~0.27 noise" guidance in the panel was corrected to the measured ≤ 0.07.
+- **Honest diagnostics** — the pipeline test reports a new `answered_recovered` verdict, a `semanticRecovered` flag, and per-source `recovered: true` provenance, so the panel never fakes a green "matched" state for a semantically judged answer.
+- **Every existing guard still bounds the path** — the recovery band respects the per-session quota, the daily cap (a recovered answer consumes exactly one daily slot), the miss-streak guard (3 refusals in a row → the token-free miss template, zero provider calls), the atomic takeover probe, and small-talk pass-through (a greeting under the threshold with zero candidates never spends a call).
+- **Owner control** — new panel toggle «بازیابی معنایی (RAG واقعی)» + relevance-floor field (EN/FA); turning the toggle off restores the pure lexical gate. The new config keys (`semanticRetrievalEnabled`, `relevanceFloor`) are accepted by the admin API and default ON, also for configs saved before this round.
+- **A CI flake fixed at the source** — the chunked-report test seeds 600 chats through 2400 sequential TCP round-trips and timed out at the default 5s on CI runners while passing locally; it now carries an explicit 60s timeout.
+
+TESTS: a dedicated two-tier suite on the REAL builtin embedder — the reported synonym question recovers its answer (reason `answered_recovered`, daily slot consumed, session stays active), the model refusing a recovered candidate still posts the owner's miss template quota-free, the toggle-off path restores the pure lexical gate with zero provider calls, sub-floor questions never spend a call, and the streak guard bounds the semantic path; the dry-run pins both prompt shapes (pure lexical miss prompt without knowledge; recovery prompt WITH the band offered and `[[KB_MISS]]` still enforced); the admin route accepts the two new fields. server 192 files / 1890 green on Postgres 16.2; client 117 files / 1151 green (unit + browser); lint clean.
+
+**خلاصهٔ فارسی:**
+
+### بازیابی دو-لایه‌ای — embedder یادآوری می‌کند، مدل داوری می‌کند
+
+- **گزارش میدانی**: مورد دانشی «ساعت کاری: ۸ تا ۱۴» فقط با تایپ دقیق «ساعت کاری» جواب می‌داد و «چه ساعاتی هستید؟» پیام «در منابع دانش من تعریف نشده است» می‌گرفت. اندازه‌گیری واقعی: آن سؤال روی embedder داخلی امتیاز **۰/۱۵۶** می‌گیرد — زیر آستانهٔ ۰/۳۵ — در حالی که سؤال‌های بی‌ربط واقعی ≤ ۰/۰۷ می‌مانند. یعنی آستانه دقیقاً همان باند مترادف‌ها را دور می‌ریخت.
+- **رفع ریشه‌ای**: وقتی هیچ موردی از آستانهٔ لغوی رد نمی‌شود، ردیف‌های داخل باند بازیابی `[کف=۰/۱۲، آستانه)` دور ریخته نمی‌شوند؛ به‌عنوان «منبع دانش» به مدل می‌روند و **مدل با معنا داوری می‌کند** — از هر کدام که واقعاً پاسخ می‌دهد جواب می‌گیرد («ساعت کاری ما از ۸ تا ۱۴ است») و اگر هیچ‌کدام نباشد طبق قرارداد `[[KB_MISS]]` صادقانه اذعان می‌کند. بدون هیچ تماس اضافه به سرویس‌دهنده و بدون تأخیر اضافه.
+- **کف اندازه‌گیری‌شده**: پیش‌فرض `relevanceFloor` روی ۰/۱۲ است که مترادف‌ها (۰/۱۲–۰/۳) را از نویز (≤ ۰/۰۷) جدا می‌کند؛ صاحب سیستم می‌تواند پایین‌تر بیاورد. راهنمای قدیمی «~۰/۲۷ نویز» در پنل با عدد اندازه‌گیری‌شدهٔ جدید اصلاح شد.
+- **تشخیص صادقانه**: آزمایش خط پردازش وضعیت جدید `answered_recovered`، پرچم `semanticRecovered` و برچسب `recovered` برای هر منبع را گزارش می‌کند تا پنل هرگز سبزِ قلابی نشان ندهد.
+- **همهٔ محافظ‌ها سر جایشان**: سقف گفت‌وگو، سقف روزانه (هر پاسخ بازیابی‌شده دقیقاً یک سهمیه روزانه مصرف می‌کند)، گارد نوارِ نبودِ پاسخ (سه رد پشت‌سرهم ← الگوی رایگان بدون تماس)، پروب اتمی تحویل به اپراتور و پاسخ‌گویی به سلام‌واحوال‌پرسی همگی روی مسیر بازیابی اعمال می‌شوند.
+- **کنترل صاحب سیستم**: کلید جدید «بازیابی معنایی (RAG واقعی)» + فیلد «کف ارتباط» در پنل (دوزبانه). خاموش‌کردن آن، گیتِ صرفاً واژه‌ای را برمی‌گرداند. دو کلید جدید پیکربندی در API مدیریت پذیرفته می‌شوند و برای پیکربندی‌های قدیمی هم پیش‌فرض روشن‌اند.
+- **تعمیر یک flake در CI**: تست گزارش chunked با ۶۰۰ گفت‌وگو روی رانر CI از سقف ۵ ثانیه رد می‌شد؛ timeout صریح ۶۰ ثانیه گرفت.
+
+TESTS: یک مجموعهٔ اختصاصی روی embedder واقعی داخلی — سؤال مترادفِ گزارش‌شده پاسخش را بازیابی می‌کند (`answered_recovered`)، ردِ مدل همچنان الگویmiss رایگان و بدون‌سهمیه می‌فرستد، خاموشی بازیابی گیت واژه‌ای را برمی‌گرداند با صفر تماس، سؤال‌های زیر کف هرگز تماس خرج نمی‌کنند و گارد streak مسیر معنایی را محدود می‌کند؛ dry-run هر دو شکل پرامپت را تثبیت می‌کند؛ مسیر مدیریت دو فیلد جدید را می‌پذیرد. سرور ۱۹۲ فایل / ۱۸۹۰ سبز روی Postgres 16.2؛ کلاینت ۱۱۷ فایل / ۱۱۵۱ سبز؛ لینت تمیز.
+
 ## 2.0.0-dev.1
 
 The 1.9.1 series closed at `1.9.1-dev.9` (single-digit version law), so this dev round opens the 2.0.0 series — and it fixes the release pipeline ITSELF at the root: the two-channel dev→stable law existed on paper but nothing enforced it, which is exactly why the stable channel froze on 1.7.0 while hand-made releases shipped dev code as `latest`.

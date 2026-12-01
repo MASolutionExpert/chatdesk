@@ -1197,6 +1197,9 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
       question: "How do I get a refund?",
       answer: "Go to Settings → Billing → Refund.",
     });
+    // Semantic recovery OFF → the pure lexical gate: nothing passes the
+    // threshold, so the strict miss prompt goes out with NO knowledge.
+    await svc.saveConfig({ semanticRetrievalEnabled: false });
     await svc.dryRun("What is the meaning of life?"); // no hit → strict miss prompt
     const missPrompt = seen.at(-1);
     expect(missPrompt).not.toContain("SUPPORT KNOWLEDGE");
@@ -1208,6 +1211,21 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
     expect(groundedPrompt).toContain("SUPPORT KNOWLEDGE");
     expect(groundedPrompt).toContain("[[KB_MISS]]"); // insufficient knowledge still demands the marker
     expect(groundedPrompt).not.toContain("small talk");
+
+    // Semantic recovery ON (default): the unrelated question scores 0.121 —
+    // inside the recovery band [relevanceFloor, similarityThreshold) — so the
+    // refund row IS offered as SUPPORT KNOWLEDGE and the MODEL judges it by
+    // meaning. The strict [[KB_MISS]] contract still governs the reply.
+    await svc.saveConfig({ semanticRetrievalEnabled: true });
+    seen.length = 0;
+    const dry = await svc.dryRun("What is the meaning of life?");
+    const recoveredPrompt = seen.at(-1);
+    expect(recoveredPrompt).toContain("SUPPORT KNOWLEDGE");
+    expect(recoveredPrompt).toContain("[[KB_MISS]]"); // gap admission still enforced
+    expect(dry.semanticRecovered).toBe(true);
+    expect(dry.reason).toBe("answered_recovered"); // the scripted model answered from it
+    expect(dry.sources).toHaveLength(1);
+    expect(dry.sources[0].recovered).toBe(true);
   });
 
   test("balanced mode keeps the dev.5/6 general-knowledge fallback (no [[KB_MISS]] in the prompt)", async () => {
@@ -1626,6 +1644,170 @@ describe("review v1.9.1 hardening (races, markers, spend bounds)", () => {
     expect(seenAuth).toBe("Bearer ");
     await svc2.testProvider({});
     expect(seenAuth).toBe("Bearer sk-REAL-SECRET-1234");
+  });
+});
+
+describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.2)", () => {
+  // The fixture uses the REAL builtin embedder, and the numbers below are
+  // measured, not invented: the knowledge row «ساعت کاری\n۸ تا ۱۴» scores
+  // 0.1557 against «چه ساعاتی هستید؟» — below the 0.35 lexical threshold, so
+  // a pure threshold gate answers "not in my knowledge" for a semantically
+  // identical question (the exact field report). The recovery band
+  // [relevanceFloor=0.12, threshold) hands the row to the model and the
+  // MODEL judges it by meaning.
+
+  test("a synonym question («چه ساعاتی هستید؟») is answered FROM the knowledge row it cannot lexically match", async () => {
+    const { svc, calls, getTicket } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          if (system.includes("ساعت کاری")) return "ساعت کاری ما از ۸ تا ۱۴ است.";
+          return "UNEXPECTED: the knowledge row never reached the prompt";
+        },
+      },
+    });
+    await svc.saveConfig({ dailyAiLimit: 3 });
+    await svc.ingestQaPair({
+      question: "ساعت کاری",
+      answer: "۸ تا ۱۴",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "چه ساعاتی هستید؟", // lexical score 0.156 — below threshold, above floor
+    });
+    expect(result.handled).toBe(true);
+    expect(result.escalated).toBe(false);
+    // Honest provenance: the answer was recovered semantically, not lexically.
+    expect(result.reason).toBe("answered_recovered");
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toContain("۸ تا ۱۴");
+    // The recovery path respected the daily contract: a real provider answer
+    // consumed exactly one daily slot.
+    expect(getTicket().aiDayCount).toBe(1);
+    expect(getTicket().aiDayDate).toBeTruthy();
+    // The session stays active.
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
+  });
+
+  test("the model can still refuse a recovered candidate — [[KB_MISS]] stays the contract", async () => {
+    const { svc, calls, getTicket } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const system = body.messages?.[0]?.content || "";
+          return system.includes("SUPPORT KNOWLEDGE") ? "[[KB_MISS]]" : "fallback";
+        },
+      },
+    });
+    await svc.saveConfig({ kbMissMessage: "در منابع دانش من نیست." });
+    await svc.ingestQaPair({
+      question: "ساعت کاری",
+      answer: "۸ تا ۱۴",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "چه ساعاتی هستید؟",
+    });
+    // The model judged the candidate and refused — the owner's miss template
+    // went out and the miss stayed quota-free.
+    expect(result.reason).toBe("kb_miss");
+    expect(getTicket().aiReplies).toBe(0);
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toBe("در منابع دانش من نیست.");
+  });
+
+  test("turning semantic recovery off restores the pure lexical gate", async () => {
+    let llmCalls = 0;
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: () => {
+          llmCalls += 1;
+          return "UNEXPECTED";
+        },
+      },
+    });
+    await svc.saveConfig({ semanticRetrievalEnabled: false, smallTalkEnabled: false });
+    await svc.ingestQaPair({
+      question: "ساعت کاری",
+      answer: "۸ تا ۱۴",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "چه ساعاتی هستید؟",
+    });
+    // Below the lexical threshold and recovery off → the token-free miss
+    // template, zero provider calls.
+    expect(result.reason).toBe("kb_miss");
+    expect(llmCalls).toBe(0);
+    const aiMessages = calls.messages.filter((m) => m.userId === "ai-user" && !m.system);
+    expect(aiMessages).toHaveLength(1);
+    expect(aiMessages[0].body).toContain("در منابع دانش من تعریف نشده است");
+  });
+
+  test("questions under the relevance floor never spend a provider call", async () => {
+    let llmCalls = 0;
+    const { svc } = await configuredService({
+      fetchOpts: {
+        reply: () => {
+          llmCalls += 1;
+          return "[[KB_MISS]]";
+        },
+      },
+    });
+    await svc.saveConfig({ smallTalkEnabled: false });
+    await svc.ingestQaPair({
+      question: "ساعت کاری",
+      answer: "۸ تا ۱۴",
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "قیمت‌ها چقدر است؟", // measured cosine 0.00 — below the 0.12 floor
+    });
+    expect(result.reason).toBe("kb_miss");
+    expect(llmCalls).toBe(0); // free fast path
+  });
+
+  test("the miss-streak guard still bounds the semantic path", async () => {
+    let llmCalls = 0;
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: () => {
+          llmCalls += 1;
+          return "[[KB_MISS]]";
+        },
+      },
+    });
+    await svc.ingestQaPair({
+      question: "ساعت کاری",
+      answer: "۸ تا ۱۴",
+    });
+    for (const round of [1, 2, 3]) {
+      const r = await svc.onCustomerMessage({
+        chatId: "chat-1",
+        user: { id: "customer-1", username: "alice", role: "user" },
+        text: "چه ساعاتی هستید؟",
+      });
+      // The first two turns spend a real call (a recovery candidate exists);
+      // the third one crosses the streak limit.
+      expect(llmCalls).toBe(Math.min(round, 3));
+      if (round === 3) expect(r.reason).toBe("kb_miss_streak");
+    }
+    const llmAfterStreak = llmCalls;
+    const fourth = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "چه ساعاتی هستید؟",
+    });
+    // The streak guard fires BEFORE any provider spend — even though a
+    // recovery candidate exists.
+    expect(fourth.reason).toBe("kb_miss_streak");
+    expect(llmCalls).toBe(llmAfterStreak);
+    expect((await svc.getAiState("chat-1")).active).toBe(true);
   });
 });
 

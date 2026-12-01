@@ -210,9 +210,11 @@ export default function AiTab() {
     "embeddingMethod",
     "embeddingModel",
     "similarityThreshold",
+    "semanticRetrievalEnabled",
+    "relevanceFloor",
     "contextRows",
   ];
-  const NUMBER_KEYS = new Set(["maxAiMessages", "dailyAiLimit", "similarityThreshold", "contextRows"]);
+  const NUMBER_KEYS = new Set(["maxAiMessages", "dailyAiLimit", "similarityThreshold", "contextRows", "relevanceFloor"]);
 
   const saveConfig = useCallback(
     async (extraPatch, sectionKeys = null) => {
@@ -805,6 +807,39 @@ export default function AiTab() {
               />
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 {t("admin.ai.thresholdHint")}
+              </p>
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="ai-semantic-recovery">
+                {t("admin.ai.semanticRecoveryLabel")}
+              </label>
+              <div className="mt-1.5 flex h-[38px] items-center">
+                <Toggle
+                  checked={config?.semanticRetrievalEnabled === undefined ? true : Boolean(config.semanticRetrievalEnabled)}
+                  onChange={(next) => patchConfig("semanticRetrievalEnabled", next)}
+                  disabled={saving}
+                />
+              </div>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {t("admin.ai.semanticRecoveryHint")}
+              </p>
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="ai-relevance-floor">
+                {t("admin.ai.relevanceFloorLabel")}
+              </label>
+              <input
+                id="ai-relevance-floor"
+                type="number"
+                min={0}
+                max={0.9}
+                step={0.01}
+                className={`${inputCls} mt-1.5`}
+                value={config?.relevanceFloor ?? 0.12}
+                onChange={(e) => patchConfig("relevanceFloor", e.target.value)}
+              />
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {t("admin.ai.relevanceFloorHint")}
               </p>
             </div>
             <div>
