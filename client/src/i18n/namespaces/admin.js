@@ -672,10 +672,10 @@ export const admin = {
       embeddingModelLabel: "Embedding model",
       thresholdLabel: "Minimum similarity",
       thresholdHint:
-        "Knowledge rows below this similarity are left out of the context. Rows between the relevance floor and this value are still offered to the model for semantic judging.",
+        "The similarity above which a knowledge row counts as a direct match. Rows below it can still reach the model through semantic judging — this mainly controls the matched/unmatched reporting.",
       semanticRecoveryLabel: "Semantic retrieval (real RAG)",
       semanticRecoveryHint:
-        "Rows scoring just below the threshold are still shown to the model, which judges them by meaning — it answers from whichever genuinely fits and admits a knowledge gap when none does. Off = only rows above the threshold are considered.",
+        "The closest knowledge entries are always shown to the model — it judges them by meaning, answers from whichever genuinely fits and admits a gap (strict) or falls back to general knowledge (balanced) when none does. Off = only rows above the threshold are considered.",
       relevanceFloorLabel: "Relevance floor",
       relevanceFloorHint:
         "Lower similarity bound for semantic recovery. Lower it to widen the search net.",
@@ -701,6 +701,7 @@ export const admin = {
       testFailed: "The test run failed.",
       testEscalated: "Escalates to operator",
       testAnswered: "Answers (grounded in knowledge)",
+      testAnsweredRecovered: "Answers (semantic judging on the nearest entries)",
       testAnsweredGeneral: "Answers (no knowledge matched — model improvised)",
       testKbMiss: "Not in the knowledge base",
       testStaleRows:
@@ -709,6 +710,7 @@ export const admin = {
       testBestScore: "best similarity {score}",
       testReason: {
         answered: "A grounded answer was produced from the knowledge base.",
+        answered_recovered: "No row cleared the lexical gate — the nearest knowledge rows were offered to the model and it judged them by meaning.",
         answered_general: "No knowledge row matched — the model answered from its own general knowledge.",
         model_escalated: "The model decided a human operator should take over.",
         kb_miss: "The knowledge base has no matching answer — the customer would receive the knowledge-miss message configured above.",
@@ -1428,10 +1430,10 @@ export const admin = {
       embeddingModelLabel: "مدل embedding",
       thresholdLabel: "حداقل شباهت",
       thresholdHint:
-        "ردیف‌های دانشی با شباهت کمتر از این مقدار از زمینهٔ پاسخ حذف می‌شوند. ردیف‌های بین کف ارتباط و این مقدار همچنان برای داوری معنایی به مدل نشان داده می‌شوند.",
+        "سطح شباهتی که بالای آن یک ردیف دانش انطباق مستقیم شمرده می‌شود. ردیف‌های زیر آن همچنان می‌توانند از مسیر داوری معنایی به مدل برسند — این مقدار عمدتاً گزارش «منطبق/نامنطبق» را کنترل می‌کند.",
       semanticRecoveryLabel: "بازیابی معنایی (RAG واقعی)",
       semanticRecoveryHint:
-        "ردیف‌هایی که امتیازشان کمی زیر آستانه است هم به مدل نشان داده می‌شوند تا از نظر معنایی داوری کند — از هر کدام که واقعاً مناسب بود پاسخ می‌گیرد و اگر هیچ‌کدام مناسب نبود صادقانه نبودِ پاسخ را اعلام می‌کند. خاموش = فقط ردیف‌های بالای آستانه لحاظ می‌شوند.",
+        "نزدیک‌ترین ردیف‌های دانش همیشه به مدل نشان داده می‌شوند — مدل از نظر معنایی داوری می‌کند، از هر کدام که واقعاً مناسب بود پاسخ می‌گیرد و اگر هیچ‌کدام مناسب نبود نبودِ پاسخ را اعلام می‌کند (سخت‌گیرانه) یا از دانش عمومی‌اش می‌گوید (متعادل). خاموش = فقط ردیف‌های بالای آستانه لحاظ می‌شوند.",
       relevanceFloorLabel: "کف ارتباط",
       relevanceFloorHint:
         "کفِ شباهت برای بازیابی معنایی. کمترش کنید تا تور جست‌وجو بازتر شود.",
@@ -1457,6 +1459,7 @@ export const admin = {
       testFailed: "اجرای آزمایش ناموفق بود.",
       testEscalated: "ارجاع به اپراتور",
       testAnswered: "پاسخ می‌دهد (مستند به مخزن دانش)",
+      testAnsweredRecovered: "پاسخ می‌دهد (داوری معنایی روی نزدیک‌ترین ردیف‌ها)",
       testAnsweredGeneral: "پاسخ می‌دهد (هیچ دانشی منطبق نبود — مدل از خودش گفته)",
       testKbMiss: "در مخزن دانش نیست",
       testStaleRows:
@@ -1465,6 +1468,7 @@ export const admin = {
       testBestScore: "بیشترین شباهت {score}",
       testReason: {
         answered: "پاسخ مستند از مخزن دانش تولید شد.",
+        answered_recovered: "هیچ ردیفی آستانهٔ واژگانی را رد نکرد — نزدیک‌ترین ردیف‌های دانش به مدل داده شدند و مدل از نظر معنایی داوری کرد.",
         answered_general: "هیچ ردیف دانشی منطبق نبود — مدل از دانش عمومی خودش پاسخ داد.",
         model_escalated: "مدل تشخیص داد که اپراتور انسانی باید پاسخ‌گو باشد.",
         kb_miss: "مخزن دانش پاسخ منطبقی نداشت — مشتری همان «پیام در منابع دانش نیست» تنظیم‌شده در بالا را می‌گیرد.",

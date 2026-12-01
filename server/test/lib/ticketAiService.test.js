@@ -541,14 +541,14 @@ describe("ticket AI service — the RAG pipeline", () => {
     expect(second.escalated).toBe(true);
   });
 
-  test("below-threshold question still goes to the model WITHOUT knowledge context (assistant answers)", async () => {
+  test("a below-threshold question still reaches the model — the closest KB entries are ALWAYS offered (always-read tier)", async () => {
+    const seen = [];
     const { svc, calls } = await configuredService({
       fetchOpts: {
         reply: (body) => {
           const system = body.messages?.[0]?.content || "";
-          return system.includes("SUPPORT KNOWLEDGE")
-            ? "UNEXPECTED: knowledge context leaked"
-            : "Answered from general knowledge.";
+          seen.push(system);
+          return "Answered from general knowledge.";
         },
       },
     });
@@ -559,12 +559,16 @@ describe("ticket AI service — the RAG pipeline", () => {
     const result = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
-      text: "My account is locked and I need help with login", // 'login' vector mismatch vs refund=1 → below threshold
+      text: "My account is locked and I need help with login", // no similarity to the refund row
     });
-    // Field report fixed: no knowledge hit does NOT escalate — the model is
-    // consulted without the knowledge section and its answer is posted.
+    // Field demand (dev.5): the assistant READS the knowledge base on every
+    // question — nothing cleared the gates, so the closest entries still go
+    // out with the judge-by-meaning note; the model never answers blind.
+    expect(seen.at(-1)).toContain("SUPPORT KNOWLEDGE");
+    expect(seen.at(-1)).toContain("closest matches found in the knowledge base");
+    expect(seen.at(-1)).toContain("refund");
     expect(result.escalated).toBe(false);
-    expect(result.reason).toBe("answered_general");
+    expect(result.reason).toBe("answered_recovered");
     // the session STAYS active — the assistant handled it (no state flip happened)
     expect(calls.aiState).toBeNull();
     expect((await svc.getAiState("chat-1")).active).toBe(true);
@@ -1146,12 +1150,10 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
   test("strict mode: a [[KB_MISS]] reply posts the owner's knowledge-miss message and the session STAYS active", async () => {
     const { svc, calls } = await configuredService({
       fetchOpts: {
-        reply: (body) => {
-          const system = body.messages?.[0]?.content || "";
-          return system.includes("SUPPORT KNOWLEDGE")
-            ? "UNEXPECTED: knowledge context leaked"
-            : "[[KB_MISS]]";
-        },
+        // The always-read tier offers the closest entries; the model judged
+        // them by MEANING and refused — the strict contract. The owner's
+        // template is what the customer must see.
+        reply: () => "[[KB_MISS]]",
       },
     });
     await svc.saveConfig({ kbMissMessage: "این سؤال در مخزن دانش من نیست؛ «درخواست پشتیبانی انسانی» را بزنید." });
@@ -1258,6 +1260,37 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
     expect(prompt).not.toMatch(/\(\s*score/);
     expect(dry.reply).toBe("ساعت کاری ما از ۸ تا ۱۴ است.");
     expect(dry.reason).toBe("answered");
+  });
+
+  test("dryRun reports the always-read tier honestly: closest entries offered, model judged", async () => {
+    const seen = [];
+    const { svc } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          seen.push(body.messages?.[0]?.content || "");
+          return "از دانش عمومی خودم پاسخ می‌دهم."; // balanced-style scripted answer
+        },
+      },
+    });
+    await svc.saveConfig({ groundingMode: "balanced" });
+    await svc.ingestQaPair({
+      question: "ساعت کاری",
+      answer: "۸ تا ۱۴",
+    });
+    // «قیمت بسته بندی چقدر است؟» shares no concept with the hours row —
+    // nothing clears threshold nor floor — yet the closest entry is STILL
+    // offered (always-read tier) and the panel reports it honestly.
+    const dry = await svc.dryRun("قیمت بسته‌بندی چقدر است؟");
+    const prompt = seen.at(-1);
+    expect(prompt).toContain("SUPPORT KNOWLEDGE");
+    expect(prompt).toContain("closest matches found in the knowledge base");
+    expect(prompt).toContain("answer from your own general support knowledge");
+    expect(prompt).toContain("۸ تا ۱۴");
+    expect(dry.retrievalTier).toBe("always");
+    expect(dry.semanticRecovered).toBe(false);
+    expect(dry.sources).toHaveLength(1);
+    expect(dry.sources[0].recovered).toBe(true);
+    expect(dry.reason).toBe("answered_recovered");
   });
 
   test("balanced mode keeps the dev.5/6 general-knowledge fallback (no [[KB_MISS]] in the prompt)", async () => {
@@ -1781,7 +1814,7 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.3)", () =>
     expect(aiMessages[0].body).toContain("در منابع دانش من تعریف نشده است");
   });
 
-  test("questions under the relevance floor never spend a provider call", async () => {
+  test("questions under the relevance floor still reach the model (always-read tier) — the spend is real but bounded", async () => {
     let llmCalls = 0;
     const { svc } = await configuredService({
       fetchOpts: {
@@ -1801,8 +1834,11 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.3)", () =>
       user: { id: "customer-1", username: "alice", role: "user" },
       text: "قیمت‌ها چقدر است؟", // measured cosine 0.00 — below the 0.12 floor
     });
+    // The always-read tier (dev.5): the model READ the closest entries,
+    // judged them unfit by meaning and refused — a real call, not a blind
+    // template. The spend is bounded by the miss-streak guard afterwards.
     expect(result.reason).toBe("kb_miss");
-    expect(llmCalls).toBe(0); // free fast path
+    expect(llmCalls).toBe(1);
   });
 
   test("the miss-streak guard still bounds the semantic path", async () => {

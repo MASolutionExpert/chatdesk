@@ -492,13 +492,15 @@ export default function AiTab() {
     chat_model: t("admin.ai.checkChatModel"),
     embedding_model: t("admin.ai.checkEmbeddingModel"),
   };
-  // Honest badges: "answered" is green ONLY when knowledge grounded it.
-  // answered_general (the model improvised from its own knowledge) and
-  // kb_miss (the knowledge base has no answer) are orange — both mean the
-  // answer did NOT come from the knowledge content.
+  // Honest badges: "answered" is green ONLY when a knowledge row cleared
+  // the lexical gate. answered_recovered (the model read the nearest
+  // entries and judged them by meaning), answered_general (the model
+  // improvised from its own knowledge) and kb_miss (the knowledge base has
+  // no answer) are orange — none of them cleared the retrieval gate.
   const testBadge =
     testResult?.escalated ||
     testResult?.reason === "answered_general" ||
+    testResult?.reason === "answered_recovered" ||
     testResult?.reason === "kb_miss"
       ? "orange"
       : "green";
@@ -978,7 +980,9 @@ export default function AiTab() {
                       ? t("admin.ai.testKbMiss")
                       : testResult.reason === "answered_general"
                         ? t("admin.ai.testAnsweredGeneral")
-                        : t("admin.ai.testAnswered")}
+                        : testResult.reason === "answered_recovered"
+                          ? t("admin.ai.testAnsweredRecovered")
+                          : t("admin.ai.testAnswered")}
                 </span>
                 <span className="text-slate-500 dark:text-slate-400">
                   {t("admin.ai.testLatency", { ms: testResult.latencyMs ?? 0 })}

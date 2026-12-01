@@ -828,6 +828,7 @@ export function createTicketAiService(deps) {
       return {
         hits: [],
         nearCandidates: [],
+        alwaysCandidates: [],
         emptyKnowledgeBase: Number(totalRow?.n || 0) === 0,
         staleRows: Number(staleRow?.n || 0),
       };
@@ -853,19 +854,33 @@ export function createTicketAiService(deps) {
     const near = top
       .filter((h) => h.score < cfg.similarityThreshold && h.score >= cfg.relevanceFloor)
       .slice(0, RETRIEVAL_SEMANTIC_CANDIDATES);
-    if (!passing.length && !near.length) {
+    // ALWAYS-READ tier (field demand, 2.0.0-dev.5): the assistant must
+    // actually READ the knowledge base — never post the miss template (or
+    // answer from its own head) WITHOUT looking. When nothing clears the
+    // lexical gate or the recovery band, the closest entries the embedder
+    // could still find go out as SUPPORT KNOWLEDGE with an explicit
+    // "judge by meaning" note: the model answers from whichever genuinely
+    // fits, and refuses ([[KB_MISS]] strict / own knowledge balanced) when
+    // none does. Gated by the same semantic-retrieval toggle as the
+    // recovery band (off = the owner wants the pure lexical gate back).
+    const always =
+      cfg.semanticRetrievalEnabled === false
+        ? []
+        : top.slice(0, RETRIEVAL_SEMANTIC_CANDIDATES);
+    if (!passing.length && !near.length && !always.length) {
       return {
         emptyKnowledgeBase: false,
         hits: [],
         nearCandidates: [],
+        alwaysCandidates: [],
         bestScore: scored.length ? scored[0].score : 0,
         staleRows: 0,
       };
     }
-    // Hydrate the winners' texts by id (chunked IN clause) — lexical hits
-    // and semantic candidates hydrate in ONE pass.
+    // Hydrate the winners' texts by id (chunked IN clause) — lexical hits,
+    // semantic candidates and the always-read tier hydrate in ONE pass.
     const textById = new Map();
-    const ids = [...new Set([...passing, ...near].map((h) => h.id))];
+    const ids = [...new Set([...passing, ...near, ...always].map((h) => h.id))];
     for (let i = 0; i < ids.length; i += 100) {
       const batch = ids.slice(i, i + 100);
       const placeholders = batch.map(() => "?").join(",");
@@ -890,6 +905,7 @@ export function createTicketAiService(deps) {
       emptyKnowledgeBase: false,
       hits: passing.map(buildHit).filter(Boolean),
       nearCandidates: near.map(buildHit).filter(Boolean),
+      alwaysCandidates: always.map(buildHit).filter(Boolean),
       bestScore: scored.length ? scored[0].score : 0,
       staleRows: 0,
     };
@@ -981,6 +997,27 @@ export function createTicketAiService(deps) {
       );
     }
     return parts.join("\n").trim();
+  }
+
+  // The SUPPORT KNOWLEDGE system block — shared by the live pipeline and the
+  // panel's dry-run box so both speak the same prompt contract. `tier`
+  // reports how the entries were selected: "threshold" (cleared the lexical
+  // gate), "recovery" (inside the semantic-recovery band) or "always" (the
+  // always-read tier — nothing cleared any gate, so the closest entries go
+  // out with an explicit judge-by-meaning note; the refusal contract stays
+  // per grounding mode: [[KB_MISS]] strict, own knowledge balanced).
+  function buildKnowledgePrompt(cfg, contextHits, tier = "threshold") {
+    if (!contextHits.length) return buildSystemPrompt(cfg, { hasKnowledge: false });
+    const base = buildSystemPrompt(cfg);
+    const block = `SUPPORT KNOWLEDGE:\n${contextHits
+      .map((h, i) => `[${i + 1}] ${h.text}`)
+      .join("\n\n")}`;
+    if (tier !== "always") return `${base}\n\n${block}`;
+    const note =
+      cfg.groundingMode === "balanced"
+        ? "NOTE: No knowledge entry clearly matched this message. The entries below are the closest matches found in the knowledge base — judge them by MEANING: answer from whichever genuinely fits, composed in your own wording; if none fits, answer from your own general support knowledge."
+        : `NOTE: No knowledge entry clearly matched this message. The entries below are the closest matches found in the knowledge base — judge them by MEANING. If one truly answers the user's question, answer from it, composed in your own wording; if none genuinely fits, do NOT stretch them — reply with exactly ${KB_MISS_MARKER} and nothing else.`;
+    return `${base}\n\n${note}\n\n${block}`;
   }
 
   async function chatCompletion(messages, cfg) {
@@ -1320,16 +1357,33 @@ export function createTicketAiService(deps) {
     const nearCandidates = Array.isArray(retrieval.nearCandidates)
       ? retrieval.nearCandidates
       : [];
+    const alwaysCandidates = Array.isArray(retrieval.alwaysCandidates)
+      ? retrieval.alwaysCandidates
+      : [];
     const semanticRecovered =
       !hits.length &&
       cfg.semanticRetrievalEnabled !== false &&
       nearCandidates.length > 0;
-    const contextHits = hits.length ? hits : semanticRecovered ? nearCandidates : [];
-    const systemContent = contextHits.length
-      ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${contextHits
-          .map((h, i) => `[${i + 1}] ${h.text}`)
-          .join("\n\n")}`
-      : buildSystemPrompt(cfg, { hasKnowledge: false });
+    // ALWAYS-READ tier: nothing cleared any gate, but comparable rows exist —
+    // the closest ones still go to the model so it READS the knowledge base
+    // and judges by meaning instead of answering blind.
+    const alwaysOffered =
+      !hits.length && !semanticRecovered && alwaysCandidates.length > 0;
+    const contextHits = hits.length
+      ? hits
+      : semanticRecovered
+        ? nearCandidates
+        : alwaysOffered
+          ? alwaysCandidates
+          : [];
+    const retrievalTier = hits.length
+      ? "threshold"
+      : semanticRecovered
+        ? "recovery"
+        : alwaysOffered
+          ? "always"
+          : "none";
+    const systemContent = buildKnowledgePrompt(cfg, contextHits, retrievalTier);
     const reply = await chatCompletion(
       [
         { role: "system", content: systemContent },
@@ -1349,6 +1403,10 @@ export function createTicketAiService(deps) {
       escalated,
       kbMiss,
       semanticRecovered,
+      // Panel provenance: how the offered entries were selected —
+      // "threshold" (lexical gate), "recovery" (semantic band) or "always"
+      // (the always-read tier: the model READ the closest entries).
+      retrievalTier,
       groundingMode: cfg.groundingMode === "balanced" ? "balanced" : "strict",
       reply: escalated
         ? cleaned
@@ -1377,7 +1435,7 @@ export function createTicketAiService(deps) {
           ? "kb_miss"
           : hits.length
             ? "answered"
-            : semanticRecovered
+            : semanticRecovered || alwaysOffered
               ? "answered_recovered"
               : "answered_general",
     };
@@ -1694,6 +1752,10 @@ export function createTicketAiService(deps) {
           !retrieval.error && Array.isArray(retrieval.nearCandidates)
             ? retrieval.nearCandidates
             : [];
+        const alwaysCandidates =
+          !retrieval.error && Array.isArray(retrieval.alwaysCandidates)
+            ? retrieval.alwaysCandidates
+            : [];
         const strict = cfg.groundingMode !== "balanced";
 
         // Two-tier semantic retrieval: when NOTHING passes the lexical
@@ -1708,7 +1770,29 @@ export function createTicketAiService(deps) {
           !hits.length &&
           cfg.semanticRetrievalEnabled !== false &&
           nearCandidates.length > 0;
-        const contextHits = hits.length ? hits : semanticRecovered ? nearCandidates : [];
+        // ALWAYS-READ tier (field demand): the assistant must READ the
+        // knowledge base on every question — when nothing clears any gate
+        // but comparable rows exist, the closest entries still go to the
+        // model with a judge-by-meaning note, so it never answers blind.
+        const alwaysOffered =
+          !hits.length &&
+          !semanticRecovered &&
+          cfg.semanticRetrievalEnabled !== false &&
+          alwaysCandidates.length > 0;
+        const contextHits = hits.length
+          ? hits
+          : semanticRecovered
+            ? nearCandidates
+            : alwaysOffered
+              ? alwaysCandidates
+              : [];
+        const contextTier = hits.length
+          ? "threshold"
+          : semanticRecovered
+            ? "recovery"
+            : alwaysOffered
+              ? "always"
+              : "none";
 
         // FREE knowledge-miss fast path (strict mode only): when retrieval
         // found NOTHING and small talk is off, the model could only ever
@@ -1760,11 +1844,7 @@ export function createTicketAiService(deps) {
             customerId: state.ticket.customerId,
             excludeMessageId: messageId,
           });
-          const systemContent = contextHits.length
-            ? `${buildSystemPrompt(cfg)}\n\nSUPPORT KNOWLEDGE:\n${contextHits
-                .map((h, i) => `[${i + 1}] ${h.text}`)
-                .join("\n\n")}`
-            : buildSystemPrompt(cfg, { hasKnowledge: false });
+          const systemContent = buildKnowledgePrompt(cfg, contextHits, contextTier);
           reply = await chatCompletion(
             [
               { role: "system", content: systemContent },
@@ -1830,7 +1910,7 @@ export function createTicketAiService(deps) {
             escalated: false,
             reason: hits.length
               ? "answered"
-              : semanticRecovered
+              : semanticRecovered || alwaysOffered
                 ? "answered_recovered"
                 : "answered_general",
           };
