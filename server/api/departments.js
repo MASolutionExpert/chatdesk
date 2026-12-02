@@ -52,7 +52,6 @@ function registerDepartmentRoutes(app, deps) {
     convertSupportChatToGroup,
     setTicketOperatorByChatId,
     listStaffReferCandidates,
-    getUserLanguage,
     writeAdminAuditLog,
     // Configurable permission system (1.7.0): registry-driven role checks.
     hasPermission,
@@ -710,40 +709,32 @@ function registerDepartmentRoutes(app, deps) {
       // which keeps the standard group settings (member management, invite,
       // avatar) in staff hands, exactly like any messenger group.
       //
-      // Group naming: the group is named after the referral itself —
-      // «ارجاع (creator-username)» in Persian / "Refer (creator-username)" in
-      // English — localized by the referring staff member's UI language, so
-      // every member instantly sees whose ticket landed in the group (instead
-      // of a generic department name). Falls back to the department name when
-      // the ticket's customer can no longer be resolved.
+      // Group naming (2.0.1-dev.3 field review): the group is named after the
+      // CUSTOMER — their nickname when set, otherwise their username (the
+      // national ID for regular accounts) — so the sidebar reads
+      // «[group badge] <customer name> [SUPPORT]» and every member instantly
+      // sees whose ticket landed in the group. No "Refer (…)" prefix: the
+      // red SUPPORT channel badge already marks the thread as a referred
+      // support group. Falls back to the department name when the ticket's
+      // customer can no longer be resolved.
       let converted = false;
       if (String(chat.type || "").toLowerCase() === "dm") {
         const department = await awaitMaybe(getDepartmentById(chat.department_id));
-        let referralLabel = "ارجاع";
-        try {
-          const actorLang =
-            typeof getUserLanguage === "function"
-              ? await awaitMaybe(getUserLanguage(actor.id))
-              : "fa";
-          if (String(actorLang || "").toLowerCase() === "en") {
-            referralLabel = "Refer";
-          }
-        } catch {
-          // language lookup is cosmetic — keep the Persian default
-        }
         let creatorName = null;
         try {
           const creator = ticket?.customerId
             ? await awaitMaybe(findUserById(ticket.customerId))
             : null;
-          creatorName = creator?.username
-            ? String(creator.username)
-            : null;
+          creatorName = creator?.nickname
+            ? String(creator.nickname)
+            : creator?.username
+              ? String(creator.username)
+              : null;
         } catch {
           // creator lookup is cosmetic — fall back below
         }
         const groupName = creatorName
-          ? `${referralLabel} (${creatorName})`
+          ? creatorName
           : department?.name || "Support";
         await awaitMaybe(
           convertSupportChatToGroup(req.params.chatId, {

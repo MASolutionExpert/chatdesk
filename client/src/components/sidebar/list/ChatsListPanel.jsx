@@ -660,10 +660,13 @@ export default function ChatsListPanel({
                     {conv.type === "dm" && !isDeletedDm && other ? (
                       <UserRoleBadge role={other.user_role} size={16} />
                     ) : null}
-                    {/* Channel badge on DM rows: SUPPORT = helpdesk ticket
-                        opened through the department picker, MESSENGER =
-                        messenger-style direct chat. */}
-                    {conv.type === "dm" && !isDeletedDm ? (
+                    {/* Channel badge: SUPPORT = helpdesk ticket opened
+                        through the department picker (DM) or a referred
+                        support GROUP (dev.8 referral) — the red pill is what
+                        marks a referred group as a support thread. MESSENGER
+                        = messenger-style direct chat. */}
+                    {(conv.type === "dm" && !isDeletedDm) ||
+                    (conv.type !== "dm" && conv.channel === "support") ? (
                       <ChannelBadge
                         channel={conv.channel === "support" ? "support" : "direct"}
                         departmentName={conv.department_name}

@@ -181,6 +181,13 @@ import {
   setTicketOperatorByChatId,
   setTicketAiStateByChatId,
   incrementTicketAiReplies,
+  // Atomic AI-session primitives (ticket AI layer): quota slot reservation,
+  // the hand-off claim, the still-active probe and the daily-cap slot.
+  reserveAiReplySlot,
+  releaseAiReplySlot,
+  claimAiSessionDeactivation,
+  isAiSessionStillActive,
+  reserveDailyAiSlot,
   setTicketDepartmentByChatId,
   listStaffReferCandidates,
   isUserOwner,
@@ -1469,6 +1476,13 @@ const ticketAiService = createTicketAiService({
   getTicketByChatId,
   setTicketAiStateByChatId,
   incrementTicketAiReplies,
+  // Atomic AI-session primitives (db.js): quota slot reservation, the
+  // hand-off claim, the still-active probe and the daily-cap slot.
+  reserveAiReplySlot,
+  releaseAiReplySlot,
+  claimAiSessionDeactivation,
+  isAiSessionStillActive,
+  reserveDailyAiSlot,
   setTicketOperatorByChatId,
   pickOperatorForDepartment,
   getDepartmentById,

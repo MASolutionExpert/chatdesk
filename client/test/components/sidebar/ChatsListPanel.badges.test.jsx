@@ -315,6 +315,50 @@ describe("ChatsListPanel — group/channel chat card badges", () => {
   });
 });
 
+// ─── Referred support groups (2.0.1-dev.3 field review) ───────────────────────
+// A dev.8 referral converts the DM ticket into a support-identity GROUP. The
+// sidebar row must read «[group badge] <customer name> [SUPPORT]» — the red
+// SUPPORT pill is what marks the thread as a referred support group, while
+// regular messenger groups never carry it.
+
+describe("ChatsListPanel — referred support group badges", () => {
+  test("shows the SUPPORT pill on a referred support group", async () => {
+    render(
+      <ChatsListPanel
+        {...BASE_PROPS}
+        visibleChats={[
+          makeGroupChat({
+            name: "Alice",
+            channel: "support",
+            department_name: "Billing",
+          }),
+        ]}
+      />,
+    );
+    await expect
+      .element(page.getByRole("button", { name: "Alice" }))
+      .toBeInTheDocument();
+    await expect
+      .element(page.getByLabelText("Support ticket — Billing"))
+      .toBeInTheDocument();
+  });
+
+  test("shows no SUPPORT pill on a regular messenger group", async () => {
+    render(
+      <ChatsListPanel
+        {...BASE_PROPS}
+        visibleChats={[makeGroupChat({ channel: "direct" })]}
+      />,
+    );
+    await expect
+      .element(page.getByRole("button", { name: "Test Group" }))
+      .toBeInTheDocument();
+    await expect
+      .element(page.getByLabelText(/Support ticket/))
+      .not.toBeInTheDocument();
+  });
+});
+
 // ─── Discover users (search results) ─────────────────────────────────────────
 
 describe("ChatsListPanel — discover user search badges", () => {

@@ -378,10 +378,10 @@ describe("ticket referral at the API layer", () => {
     expect(res.body.referredTo.username).toBe("carol");
     expect(res.body.ticket.operatorId).toBe(carolId);
 
-    // DM → private support group named after the referral: the referring
-    // staff member's UI language decides the label (makeApp defaults to fa).
+    // DM → private support GROUP named after the CUSTOMER (2.0.1-dev.3):
+    // nickname first — the sidebar reads «[group badge] Alice [SUPPORT]».
     expect(calls.convert).toEqual([
-      { chatId: ticketChatId, opts: { name: "ارجاع (alice)" } },
+      { chatId: ticketChatId, opts: { name: "Alice" } },
     ]);
     expect(chatState.type).toBe("group");
     expect(chatState.group_visibility).toBe("private");
@@ -421,13 +421,18 @@ describe("ticket referral at the API layer", () => {
     expect(ticketUpdate.payload.toUsername).toBe("carol");
   });
 
-  test("the referral group name localizes by the referring staff's UI language (en → 'Refer (creator)')", async () => {
+  test("the referral group name falls back to the customer's username (the national ID) when no nickname is set", async () => {
     const { app, calls } = createTestApp({
       chat: dmTicketChat,
       members: defaultMembers,
       memberRoles: defaultMemberRoles,
       ticket: openTicket,
-      deps: { getUserLanguage: () => "en" },
+      deps: {
+        findUserById: (id) =>
+          id === customerId
+            ? { id: customerId, username: "0012345678", nickname: null }
+            : null,
+      },
     });
     const cookie = await loginCookie(app, "bob");
 
@@ -438,7 +443,7 @@ describe("ticket referral at the API layer", () => {
 
     expect(res.status).toBe(200);
     expect(calls.convert).toEqual([
-      { chatId: ticketChatId, opts: { name: "Refer (alice)" } },
+      { chatId: ticketChatId, opts: { name: "0012345678" } },
     ]);
   });
 

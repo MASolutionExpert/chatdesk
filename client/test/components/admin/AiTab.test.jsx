@@ -21,12 +21,9 @@ function mockFetch({ staleRows = 0 } = {}) {
       apiBaseUrl: "https://llm.example/v1",
       apiKey: "",
       chatModel: "gpt-4o-mini",
-      embeddingMethod: "builtin",
-      embeddingModel: "text-embedding-3-small",
       similarityThreshold: 0.25,
       contextRows: 4,
       systemPrompt: "",
-      groundingMode: "strict",
       smallTalkEnabled: true,
       kbMissMessage: "Not covered by my knowledge base — press human support.",
       hasApiKey: true,
@@ -75,7 +72,6 @@ function mockFetch({ staleRows = 0 } = {}) {
               { id: "embedding_model", ok: true, detail: "Built-in local embedder — no external endpoint needed.", latencyMs: 0, skipped: true },
             ],
             allOk: true,
-            embeddingMethod: "builtin",
           }),
       });
     }
@@ -161,24 +157,19 @@ describe("AiTab", () => {
     await expect.element(toggle).toHaveAttribute("aria-checked", "true");
   });
 
-  test("the CRAG answering mode shows the knowledge-miss message in strict mode and saves the grounding fields", async () => {
+  test("the knowledge-miss message is always editable and the removed selector keys are never sent (2.0.0-dev.9)", async () => {
     const fetchMock = mockFetch();
     vi.stubGlobal("fetch", fetchMock);
     render(<AiTab />);
 
     await expect.element(page.getByText("Knowledge entries (2)")).toBeInTheDocument();
 
-    // Strict (default): the KB-miss template is editable.
-    const modeSelect = page.getByLabelText("Answering mode");
-    await expect.element(modeSelect).toHaveValue("strict");
+    // The mode selector is GONE; the KB-miss template is ALWAYS editable.
+    expect(page.getByLabelText("Answering mode")).toHaveLength(0);
     const missBox = page.getByLabelText("Knowledge-miss message");
     await expect.element(missBox).toHaveValue("Not covered by my knowledge base — press human support.");
 
-    // Balanced hides the KB-miss template (general answers are allowed).
-    await modeSelect.selectOptions("balanced");
-    await expect.element(page.getByLabelText("Knowledge-miss message")).not.toBeInTheDocument();
-
-    // Two "Save settings" buttons now exist (behavior + BYOK sections); the
+    // Two "Save settings" buttons exist (behavior + BYOK sections); the
     // CRAG fields live in the behavior section — click THAT one.
     await page.getByRole("button", { name: "Save settings" }).first().click();
     const putCall = fetchMock.mock.calls.find(
@@ -187,7 +178,9 @@ describe("AiTab", () => {
     );
     expect(putCall).toBeTruthy();
     const body = JSON.parse(putCall[1].body);
-    expect(body.groundingMode).toBe("balanced");
+    expect(body).not.toHaveProperty("groundingMode");
+    expect(body).not.toHaveProperty("embeddingMethod");
+    expect(body).not.toHaveProperty("embeddingModel");
     expect(typeof body.smallTalkEnabled).toBe("boolean");
     expect(body.kbMissMessage).toBe("Not covered by my knowledge base — press human support.");
   });
