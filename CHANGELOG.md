@@ -1,5 +1,4 @@
-## 2.0.1-dev.3
-
+## 2.0.1
 Field-review fixes for the support referral flow (both from operator feedback):
 
 - **"Request human support" is now a customer-only affordance.** The button sitting next to Refer/Close in the ticket strip was visible to operators and the owner too — staff already run the ticket through refer/close and never need to hand the AI thread back to routing. The escalate button now renders only when a CUSTOMER views an AI-handled ticket (`isStaffViewer` gate on the viewer's account role); refer/close stay permission-gated so the owner can still extend or revoke them per role. A new unit test pins the gate at the source level.
