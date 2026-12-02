@@ -1,3 +1,15 @@
+## 2.0.1-dev.3
+
+Field-review fixes for the support referral flow (both from operator feedback):
+
+- **"Request human support" is now a customer-only affordance.** The button sitting next to Refer/Close in the ticket strip was visible to operators and the owner too — staff already run the ticket through refer/close and never need to hand the AI thread back to routing. The escalate button now renders only when a CUSTOMER views an AI-handled ticket (`isStaffViewer` gate on the viewer's account role); refer/close stay permission-gated so the owner can still extend or revoke them per role. A new unit test pins the gate at the source level.
+- **Referred support groups are named after the customer.** The referral group title used to be «ارجاع (username)» / "Refer (username)" — it is now the customer's nickname, falling back to their username (the national ID for regular accounts), then the department name when the customer can no longer be resolved. Combined with the existing group badge and the red SUPPORT channel pill, the sidebar row reads «[group badge] <customer name> [SUPPORT]» — at a glance it is clear this is a referral group created for that customer. The language-dependent «ارجاع/Refer» prefix and its tests are gone.
+- **The SUPPORT pill now shows on referred groups in the chat list.** The red channel badge used to render on DM-shaped tickets only; support-identity GROUP chats (referrals) now carry it too — a regular messenger group never does, so the red pill is exactly what marks a referred thread as a support group.
+
+Server suite **196 files / 1978 tests green**; client suite **118 files / 1156 tests green** (browser mode incl.); client production build green; release-sync OK at 2.0.1-dev.3.
+
+**خلاصهٔ فارسی:** اصلاحات بازبینی میدانی جریان ارجاع در نسخهٔ ۲.۰.۱-dev.3 — (۱) دکمهٔ «درخواست پشتیبانی انسانی» دیگر به اپراتور و مالک نشان داده نمی‌شود؛ فقط کاربران (مشتری‌ها) این دکمه را کنار ارجاع و بستن می‌بینند — ارجاع و بستن همچنان با سیستم دسترسی‌ها کنترل می‌شوند. (۲) گروه ارجاعی دیگر «ارجاع (…)» نامیده نمی‌شود — نام گروه همان نام مستعار یا کد ملی کاربر است (در نبود نام مستعار)، پس در فهرست چت‌ها به شکل «[بج گروه] نام کاربر [تیکت پشتیبانی]» دیده می‌شود و با یک نگاه مشخص است این گروه ارجاعی برای کدام کاربر ساخته شده. (۳) بج قرمز «تیکت پشتیبانی» حالا در فهرست چت‌ها روی گروه‌های ارجاعی هم نشان داده می‌شود؛ گروه‌های معمولی پیام‌رسان این بج را ندارند. هر دو مجموعهٔ تست سرور (۱۹۶ فایل / ۱۹۷۸ تست) و کلاینت (۱۱۸ فایل / ۱۱۵۶ تست) سبز هستند و بیلد تولیدی کلاینت هم سبز است.
+
 ## 2.0.1-dev.2
 
 Security hardening of the AI assistant (field demand: a single customer message could make the assistant dump the whole knowledge base, recite its system prompt, or be steered by planted instructions — the model could also be attacked or abused as an attack surface). New module `server/lib/aiSecurity.js`, wired into the ticket pipeline at all four trust boundaries. The assistant contract is unchanged: same answers, same markers, same quotas — only malicious traffic is intercepted.

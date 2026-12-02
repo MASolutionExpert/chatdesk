@@ -1128,6 +1128,13 @@ export default function ChatWindowPanel({
   // server enforces the same gate.
   const canReferTickets = hasPermission(user, "ticket.refer");
   const canChangeTicketStatus = hasPermission(user, "ticket.close");
+  // Field review (2.0.1-dev.3): the "request human support" affordance is a
+  // CUSTOMER-only escape hatch — staff (owner/operator) already run the
+  // ticket through refer/close and must never see the escalate button next
+  // to them. Purely a display gate; the server keeps its own authority.
+  const isStaffViewer = ["owner", "operator"].includes(
+    String(user?.role || "").toLowerCase(),
+  );
   const [referOpen, setReferOpen] = useState(false);
   const [referCandidates, setReferCandidates] = useState([]);
   const [referDepartments, setReferDepartments] = useState([]);
@@ -1862,9 +1869,10 @@ export default function ChatWindowPanel({
                   : t("common.ticketStatusOpen")}
               </span>
               <span className="flex shrink-0 items-center gap-1.5">
-                {/* Ticket AI layer: any member (typically the customer) can
-                    hand an AI-handled ticket to the fair operator routing. */}
-                {isAiHandledTicket ? (
+                {/* Ticket AI layer: the "request human support" button is
+                    shown to CUSTOMERS only — staff run the ticket via
+                    refer/close and never escalate the AI thread back. */}
+                {isAiHandledTicket && !isStaffViewer ? (
                   <button
                     type="button"
                     onClick={handleEscalateToHuman}
