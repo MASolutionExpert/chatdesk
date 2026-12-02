@@ -4393,10 +4393,14 @@ export function adminListChats({
       // (NULL when the chat has no messages yet). `created_at` is TEXT and
       // rows exist in both "YYYY-MM-DD HH:MM:SS" and ISO "…T…Z" shapes —
       // a lexicographic MAX across the two formats is wrong by up to a day
-      // ('T' sorts after ' '), so the cast runs before MAX. Messages hidden
-      // for everyone are not activity and must not sort a chat upward.
+      // ('T' sorts after ' '), so the cast runs before MAX. The cast is
+      // guarded by a CASE: a single legacy/imported row whose created_at is
+      // not a timestamp at all (e.g. '') must not 500 the whole admin chats
+      // list (review NR2) — such a row just contributes no activity.
+      // Messages hidden for everyone are not activity and must not sort a
+      // chat upward.
       dbKnex.raw(
-        "(SELECT MAX(created_at::timestamptz) FROM chat_messages WHERE chat_id = c.id AND hidden_everyone_at IS NULL) AS last_message_at",
+        "(SELECT MAX(CASE WHEN created_at ~ '^\\d{4}-\\d{2}-\\d{2}' THEN created_at::timestamptz END) FROM chat_messages WHERE chat_id = c.id AND hidden_everyone_at IS NULL) AS last_message_at",
       ),
       "owner.id as owner_id", "owner.username as owner_username", "owner.nickname as owner_nickname",
       "owner.avatar_url as owner_avatar_url", "owner.color as owner_color",
@@ -5678,12 +5682,32 @@ export function reserveDailyAiSlot(chatId, limit, today) {
          ai_day_count = CASE WHEN ai_day_date = ? THEN ai_day_count + 1 ELSE 1 END,
          ai_day_date = ?
        WHERE chat_id = ? AND ai_active = 1 AND status <> 'closed'
-         AND (? = 0 OR CASE WHEN ai_day_date = ? THEN ai_day_count ELSE 0 END < ?)`,
-      [day, day, String(chatId), cap, day, cap],
+         AND (? = 0 OR CASE WHEN ai_day_date = ? THEN ai_day_count ELSE 0 END < ?)
+         AND (ai_day_date IS NULL OR ai_day_date <= ?)`,
+      [day, day, String(chatId), cap, day, cap, day],
     ),
   );
   if (res && typeof res.then === "function") return res.then((n) => Number(n) > 0);
   return Number(res) > 0;
+}
+
+// Give a reserved DAILY slot back (review N9): the KB_MISS template, a
+// guard refusal or an output-guard hand-off promised "quota-free" but the
+// reservation was never returned — free templates were silently spending
+// the daily budget. Only rolls back a slot reserved TODAY (the row's
+// ai_day_date must match), never below zero.
+export function releaseDailyAiSlot(chatId, today) {
+  if (!chatId) return Promise.resolve(false);
+  const day = String(today || "").slice(0, 10);
+  if (!day) return Promise.resolve(false);
+  const res = run(
+    dbKnex.raw(
+      "UPDATE tickets SET ai_day_count = CASE WHEN ai_day_count > 0 THEN ai_day_count - 1 ELSE 0 END WHERE chat_id = ? AND ai_day_date = ?",
+      [String(chatId), day],
+    ),
+  );
+  if (res && typeof res.then === "function") return res.then(() => true);
+  return true;
 }
 
 // Re-tag which department a ticket entered through (1.7.0-dev.8). The

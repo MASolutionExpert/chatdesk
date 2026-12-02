@@ -299,6 +299,7 @@ export async function runCragLoop({
   rewrite,
   more = null,
   maxRewrites = CRAG_MAX_REWRITES,
+  deadline = null,
   log = () => {},
 }) {
   const rounds = [];
@@ -307,6 +308,15 @@ export async function runCragLoop({
   let currentQuery = String(question || "");
 
   for (let round = 0; round <= maxRewrites; round++) {
+    // Per-turn deadline (review N10): a slow provider must not turn one
+    // customer message into minutes of queued judge/rewrite calls. Rounds
+    // past the deadline stop the loop — what earlier rounds already
+    // verified is kept; round 0 (the minimum viable quality check) always
+    // runs so a just-over-deadline retrieval never degrades to blind cosine.
+    if (deadline && round > 0 && Date.now() > deadline) {
+      log("crag: per-turn deadline reached — stopping the corrective loop");
+      break;
+    }
     let candidates;
     try {
       candidates = await search(currentQuery, round === 0 ? rejectedIds : rejectedIds);

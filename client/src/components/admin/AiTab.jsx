@@ -261,6 +261,9 @@ export default function AiTab() {
     "chatModel",
     "similarityThreshold",
     "semanticRetrievalEnabled",
+    // Review N15: the owner can turn the CRAG corrective loop off — the
+    // server allow-list accepted it, the panel had no switch.
+    "cragEnabled",
     "relevanceFloor",
     "contextRows",
   ];
@@ -820,6 +823,21 @@ export default function AiTab() {
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                 {t("admin.ai.semanticRecoveryHint")}
+              </p>
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="ai-crag-toggle">
+                {t("admin.ai.cragToggleLabel")}
+              </label>
+              <div className="mt-1.5 flex h-[38px] items-center">
+                <Toggle
+                  checked={config?.cragEnabled === undefined ? true : Boolean(config.cragEnabled)}
+                  onChange={(next) => patchConfig("cragEnabled", next)}
+                  disabled={saving}
+                />
+              </div>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {t("admin.ai.cragToggleHint")}
               </p>
             </div>
             <div>

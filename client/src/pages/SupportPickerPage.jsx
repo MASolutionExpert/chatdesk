@@ -28,7 +28,14 @@ export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
   useEffect(() => {
     let isMounted = true;
     listDepartments()
-      .then((res) => res.json())
+      .then((res) => {
+        // A failed load (network error, 5xx) must surface as the picker's
+        // error banner instead of silently defaulting aiHandled=false
+        // (review C-L3) — a stale flag hides the message box the server
+        // may actually require.
+        if (!res.ok) throw new Error(`departments ${res.status}`);
+        return res.json();
+      })
       .then((data) => {
         if (!isMounted) return;
         setDepartments(Array.isArray(data?.departments) ? data.departments : []);
@@ -108,7 +115,7 @@ export default function SupportPickerPage({ user, onNavigateChat, onSkip }) {
                   setSelectedDept(dept);
                   setError("");
                 }}
-                className={`w-full rounded-2xl border px-4 py-3 text-left text-sm transition ${
+                className={`w-full rounded-2xl border px-4 py-3 text-start text-sm transition ${
                   selectedDept?.id === dept.id
                     ? "border-emerald-500 border-2 bg-emerald-50 text-emerald-900 shadow-md dark:border-emerald-400 dark:bg-emerald-500/20 dark:text-emerald-100"
                     : "border-emerald-100/70 bg-white/80 text-slate-700 hover:border-emerald-300 dark:border-emerald-500/30 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-900/50"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# chatdesk-deploy-version: 2.0.1-dev.3
+# chatdesk-deploy-version: 2.0.2-dev.1
 
 set -uo pipefail
 
@@ -494,6 +494,18 @@ show_deployment_success_frame() {
 
 have_cmd() {
   command -v "$1" >/dev/null 2>&1
+}
+
+# dpkg sorts `X.Y.Z-dev.N` ABOVE `X.Y.Z`: it reads `-dev.N` as a Debian
+# revision, and Debian revisions always sort after the bare upstream version.
+# That inverts the intended SemVer order in which a stable release outranks
+# its own prereleases (dpkg says 2.0.1-dev.3 > 2.0.1). dpkg's `~` sorts
+# BEFORE the release, so rewriting `-dev.` into `~dev.` restores the intended
+# order (2.0.1~dev.3 < 2.0.1). EVERY `dpkg --compare-versions` call whose
+# operands may be a ChatDesk X.Y.Z-dev.N version must compare the
+# chatdesk_dpkg_key() forms of both sides.
+chatdesk_dpkg_key() {
+  printf '%s' "$1" | sed 's/-dev\./~dev./'
 }
 
 press_enter_to_continue() {
@@ -1672,7 +1684,12 @@ lego_supports_shortlived_profile() {
   [[ -x "$LEGO_BIN" ]] || return 1
   local help_text=""
   help_text="$("$LEGO_BIN" run --help 2>&1 || true)"
-  [[ "$help_text" == *"--profile"* ]]
+  # Both flags are lego v5-only: `--profile` selects the shortlived profile
+  # and `--renew-days` is the v5 renewal flag the timer uses (`lego run
+  # --renew-days N ...`). lego v4 has neither in `run --help`, and lego v5
+  # has no `renew` subcommand at all — so requiring BOTH in `run --help`
+  # guarantees a v4 binary can never pass this check.
+  [[ "$help_text" == *"--profile"* && "$help_text" == *"--renew-days"* ]]
 }
 
 get_installed_lego_version() {
@@ -1696,6 +1713,25 @@ lego_version_ge() {
   fi
 }
 
+# ChatDesk's lego integration (shortlived profile + `run --renew-days`
+# renewal timer) requires lego v5 or newer: lego v4 has no `--profile` and
+# no `--renew-days` flag on `run`, and lego v5 has no `renew` subcommand —
+# so a v4 binary can only produce broken units. Fail loudly instead.
+require_lego_v5_or_newer() {
+  local version=""
+  version="$(get_installed_lego_version || true)"
+  if [[ -z "$version" ]]; then
+    warn "Unable to determine the lego version reported by ${LEGO_BIN}. ChatDesk requires lego v5 or newer."
+    return 1
+  fi
+  local major="${version%%.*}"
+  if (( major < 5 )); then
+    warn "lego v${version} at ${LEGO_BIN} is too old: ChatDesk requires lego v5 or newer (v4 cannot issue shortlived certificates or renew them). Upgrade lego and re-run the TLS setup."
+    return 1
+  fi
+  return 0
+}
+
 ensure_lego_installed() {
   local installed_version=""
   local has_installed_lego="no"
@@ -1704,13 +1740,13 @@ ensure_lego_installed() {
     has_installed_lego="yes"
     installed_version="$(get_installed_lego_version || true)"
     if ! lego_supports_shortlived_profile; then
-      warn "Existing lego binary at ${LEGO_BIN} does not support --profile; upgrading."
+      warn "Existing lego binary at ${LEGO_BIN} does not support the v5 'run --profile/--renew-days' interface; upgrading."
     fi
   fi
 
   local latest_url=""
   latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/go-acme/lego/releases/latest)" || {
-    if [[ "$has_installed_lego" == "yes" && $(lego_supports_shortlived_profile; echo $?) -eq 0 ]]; then
+    if [[ "$has_installed_lego" == "yes" ]] && lego_supports_shortlived_profile && require_lego_v5_or_newer; then
       log "Unable to check latest lego release from GitHub; using existing lego binary at ${LEGO_BIN}."
       return 0
     fi
@@ -1719,7 +1755,7 @@ ensure_lego_installed() {
   }
   local latest_tag="${latest_url##*/}"
   if [[ -z "$latest_tag" ]]; then
-    if [[ "$has_installed_lego" == "yes" && $(lego_supports_shortlived_profile; echo $?) -eq 0 ]]; then
+    if [[ "$has_installed_lego" == "yes" ]] && lego_supports_shortlived_profile && require_lego_v5_or_newer; then
       log "Unable to determine latest lego release tag; using existing lego binary at ${LEGO_BIN}."
       return 0
     fi
@@ -1730,7 +1766,7 @@ ensure_lego_installed() {
   local clean_latest_tag="${latest_tag#v}"
 
   if [[ "$has_installed_lego" == "yes" && -n "$installed_version" ]]; then
-    if lego_supports_shortlived_profile && lego_version_ge "$installed_version" "$clean_latest_tag"; then
+    if lego_supports_shortlived_profile && require_lego_v5_or_newer && lego_version_ge "$installed_version" "$clean_latest_tag"; then
       log "lego binary is already up to date (${installed_version} >= ${clean_latest_tag}) at ${LEGO_BIN}."
       return 0
     fi
@@ -1763,9 +1799,10 @@ ensure_lego_installed() {
   log "Installed lego at ${LEGO_BIN}."
 
   if ! lego_supports_shortlived_profile; then
-    warn "Installed lego at ${LEGO_BIN} does not support --profile. Please verify the binary and try again."
+    warn "Installed lego at ${LEGO_BIN} does not support the v5 'run --profile/--renew-days' interface. Please verify the binary and try again."
     return 1
   fi
+  require_lego_v5_or_newer || return 1
 }
 
 read_install_config_value() {
@@ -1859,6 +1896,11 @@ finalize_chatdesk_source_change() {
     log "Refreshing systemd services..."
     configure_systemd_service || true
   fi
+
+  # Rewrites the lego renewal unit with the current (lego v5) ExecStart on
+  # every update — units written by older installers used the broken
+  # `lego renew --days` form and would fail on every timer run.
+  refresh_lego_renewal_units_on_update || true
 
   log "Restarting ChatDesk service..."
   run_as_root systemctl restart chatdesk.service || return 1
@@ -2096,13 +2138,19 @@ compare_offline_source_version() {
   fi
 
   local __cosv_relation=""
-  if dpkg --compare-versions "$__cosv_source_version" gt "$__cosv_install_version"; then
+  # Normalize through chatdesk_dpkg_key(): raw dpkg comparison of
+  # X.Y.Z-dev.N vs X.Y.Z is inverted (finding: dpkg treats `-dev.N` as a
+  # Debian revision that sorts ABOVE the release). A dev source must lose
+  # against its own stable, so compare the ~dev keys.
+  local __cosv_source_key="$(chatdesk_dpkg_key "$__cosv_source_version")"
+  local __cosv_install_key="$(chatdesk_dpkg_key "$__cosv_install_version")"
+  if dpkg --compare-versions "$__cosv_source_key" gt "$__cosv_install_key"; then
     log "Offline source version ${__cosv_source_version} is newer than installed version ${__cosv_install_version}."
     __cosv_relation="newer"
-  elif dpkg --compare-versions "$__cosv_source_version" lt "$__cosv_install_version"; then
+  elif dpkg --compare-versions "$__cosv_source_key" lt "$__cosv_install_key"; then
     log "Offline source version ${__cosv_source_version} is lower than installed version ${__cosv_install_version}."
     __cosv_relation="lower"
-  elif dpkg --compare-versions "$__cosv_source_version" eq "$__cosv_install_version"; then
+  elif dpkg --compare-versions "$__cosv_source_key" eq "$__cosv_install_key"; then
     log "Offline source version ${__cosv_source_version} is the same as installed version ${__cosv_install_version}."
     __cosv_relation="same"
   else
@@ -3693,7 +3741,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 Group=root
-ExecStart=${LEGO_BIN} renew --days 3 --accept-tos --email ${CERTBOT_EMAIL} --path ${LEGO_STATE_DIR} --http --http.webroot ${ACME_WEBROOT} --domains ${CERTBOT_IP_ADDRESS} --profile shortlived
+ExecStart=${LEGO_BIN} run --renew-days 3 --accept-tos --email ${CERTBOT_EMAIL} --path ${LEGO_STATE_DIR} --http --http.webroot ${ACME_WEBROOT} --domains ${CERTBOT_IP_ADDRESS} --profile shortlived
 ExecStartPost=/bin/bash -lc 'cat "${LEGO_STATE_DIR}/certificates/${CERTBOT_IP_ADDRESS}.crt" > "${CERT_INSTALL_DIR}/fullchain.pem" && if [[ -f "${LEGO_STATE_DIR}/certificates/${CERTBOT_IP_ADDRESS}.issuer.crt" ]]; then cat "${LEGO_STATE_DIR}/certificates/${CERTBOT_IP_ADDRESS}.issuer.crt" >> "${CERT_INSTALL_DIR}/fullchain.pem"; fi && cp -Lf "${LEGO_STATE_DIR}/certificates/${CERTBOT_IP_ADDRESS}.key" "${CERT_INSTALL_DIR}/privkey.pem" && chmod 644 "${CERT_INSTALL_DIR}/fullchain.pem" && chmod 600 "${CERT_INSTALL_DIR}/privkey.pem" && systemctl reload nginx'
 
 [Install]
@@ -3723,6 +3771,35 @@ EOF
 
   run_as_root systemctl daemon-reload || return 1
   run_as_root systemctl enable --now chatdesk-lego-renew.timer || return 1
+}
+
+# Rewrites the lego renewal service/timer on UPDATE runs (finalize pipeline),
+# so units written by older installers — which used the broken lego v4
+# `renew --days 3` invocation (lego v5 has no `renew` subcommand and no
+# `--days` flag) — get rewritten with the correct v5
+# `run --renew-days 3 ... --profile shortlived` ExecStart. The email and
+# domain are recovered from the existing unit, because the update flow never
+# prompts for TLS parameters. Failure is non-fatal: the update still
+# completes, the operator gets a loud warning.
+refresh_lego_renewal_units_on_update() {
+  [[ -f "$LEGO_RENEW_SERVICE_FILE" ]] || return 0
+  local exec_line=""
+  exec_line="$(run_as_root_output grep -E '^ExecStart=' "$LEGO_RENEW_SERVICE_FILE" 2>/dev/null | head -n 1 || true)"
+  [[ -n "$exec_line" ]] || return 0
+  local email="" domain=""
+  email="$(printf '%s' "$exec_line" | sed -n 's/.*--email \([^ ]*\).*/\1/p')"
+  domain="$(printf '%s' "$exec_line" | sed -n 's/.*--domains \([^ ]*\).*/\1/p')"
+  if [[ -z "$email" || -z "$domain" ]]; then
+    warn "Existing lego renewal unit at ${LEGO_RENEW_SERVICE_FILE} is missing --email/--domains; leaving it untouched. Re-run the TLS setup to regenerate it."
+    return 0
+  fi
+  CERTBOT_EMAIL="$email"
+  CERTBOT_IP_ADDRESS="$domain"
+  log "Refreshing lego renewal units for ${domain} (lego v5 renewal command)..."
+  if ! configure_lego_renewal_timer; then
+    warn "Failed to refresh the lego renewal units; certificate renewal may not run. Re-run the TLS setup to fix it."
+  fi
+  return 0
 }
 
 configure_selfsigned_ssl() {
@@ -5135,7 +5212,9 @@ update_menu() {
     return 0
   fi
 
-  if dpkg --compare-versions "$remote_version" gt "$SCRIPT_VERSION"; then
+  # chatdesk_dpkg_key(): raw dpkg ordering of X.Y.Z-dev.N vs X.Y.Z is
+  # inverted; a dev menu version must lose against its own stable.
+  if dpkg --compare-versions "$(chatdesk_dpkg_key "$remote_version")" gt "$(chatdesk_dpkg_key "$SCRIPT_VERSION")"; then
     log "Newer version available (${remote_version} > ${SCRIPT_VERSION}). Updating menu..."
     if ! run_silent run_as_root install -m 755 "$temp_remote" "$GLOBAL_COMMAND_PATH"; then
       rm -f "$temp_remote"
@@ -5200,7 +5279,10 @@ ensure_global_command_on_first_run() {
     return 0
   fi
 
-  if dpkg --compare-versions "$installed_version" lt "$SCRIPT_VERSION"; then
+  # chatdesk_dpkg_key(): raw dpkg ordering of X.Y.Z-dev.N vs X.Y.Z is
+  # inverted; a dev global command must not be considered older than its
+  # own stable script version.
+  if dpkg --compare-versions "$(chatdesk_dpkg_key "$installed_version")" lt "$(chatdesk_dpkg_key "$SCRIPT_VERSION")"; then
     log "Global command version ${installed_version} is older than script version ${SCRIPT_VERSION}. Updating it automatically..."
     if ! install_global_command_core "$CURRENT_SCRIPT_PATH"; then
       warn "Automatic global command update failed. You can retry from the menu."

@@ -2,11 +2,29 @@ name: Dev prerelease
 
 # Test channel automation — the nightly counterpart of promote-stable.yml.
 #
+# BUILD GATE: this workflow no longer runs on `push`. It runs on
+# `workflow_run` AFTER the Build workflow completes, and only publishes when
+# that Build run was GREEN on a push to dev. This is the fix for the race
+# where dev-release ran in parallel with Build and published images from a
+# red tree (e.g. 2.0.0-dev.9, published while Build was failing). docker.yml
+# fires on the release this workflow creates, so dev images are therefore
+# always built from a tree that passed the full Build suite.
+#
+# workflow_run mechanics (why the SHA plumbing looks the way it does):
+#   - workflow_run always evaluates the version of THIS file on the repo's
+#     default branch, and the triggering event is the Build run started by
+#     the dev push. `github.event.workflow_run.head_sha` is the SHA of that
+#     dev push. `github.sha` in a workflow_run context is NOT the dev head
+#     (it points at the default branch), so every step must use DEV_SHA.
+#   - Build also runs on main and on PRs, so jobs additionally require
+#     `head_branch == 'dev'`.
+#
 # Every push to dev that carries a FRESH dev version (VERSION = X.Y.Z-dev.N,
 # with the CHANGELOG section documenting it — both enforced by
 # verify-release-sync.sh) automatically publishes the matching prerelease
-# vX.Y.Z-dev.N targeted at dev. Pushes whose version was already released
-# are no-ops, so ordinary mid-round pushes never create duplicate releases.
+# vX.Y.Z-dev.N targeted at the exact dev commit (DEV_SHA). Pushes whose
+# version was already released are no-ops, so ordinary mid-round pushes
+# never create duplicate releases.
 #
 # The release is created with RELEASE_TOKEN (never the default GITHUB_TOKEN)
 # on purpose: events produced by GITHUB_TOKEN do not trigger other workflows,
@@ -16,20 +34,29 @@ permissions:
   contents: write
 
 on:
-  push:
-    branches: [dev]
+  workflow_run:
+    workflows: [Build]
+    types: [completed]
 
 concurrency:
-  group: dev-release-${{ github.ref }}
+  group: dev-release-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: false
 
 jobs:
   prerelease:
     name: Publish dev prerelease
     runs-on: ubuntu-latest
+    # Only publish after a green Build run of a push to dev (Build also runs
+    # on main and PRs — those must never publish dev prereleases).
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'dev'
+    env:
+      DEV_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # Check out the exact dev commit that triggered Build — NOT
+          # github.sha, which in a workflow_run event is the default branch.
+          ref: ${{ env.DEV_SHA }}
           fetch-depth: 0
           token: ${{ secrets.RELEASE_TOKEN }}
 
@@ -49,7 +76,7 @@ jobs:
           fi
           echo "DEV_TAG=v$VERSION" >> "$GITHUB_ENV"
           echo "DEV_VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Dev prerelease to publish: v$VERSION"
+          echo "Dev prerelease to publish: v$VERSION (commit $DEV_SHA)"
 
       - name: Skip if the prerelease already exists
         env:
@@ -85,10 +112,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
-          # Tag the exact triggering commit so the release always matches the
-          # code that was pushed (a later push to dev must not hijack it).
+          # Tag the exact triggering commit (the dev push that Build ran on)
+          # so the release always matches the code that was pushed and
+          # tested — a later push to dev must not hijack it.
           gh release create "$DEV_TAG" \
-            --target "$GITHUB_SHA" \
+            --target "$DEV_SHA" \
             --prerelease \
             --title "ChatDesk $DEV_VERSION — Test (dev)" \
             --notes-file notes.md

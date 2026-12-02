@@ -23,9 +23,21 @@
 #     exists (a second promotion inside one dev series), the promote workflow
 #     bumps the stable base with the same carry law (1.2.1 -> 1.2.2,
 #     1.2.9 -> 1.3.0, 1.9.9 -> 2.0.0) before tagging.
+#   - Post-promotion carry: once stable v{major}.{minor}.{patch} exists on
+#     origin, this dev series has been promoted. Publishing further
+#     X.Y.Z-dev.N releases would put them BEFORE the stable X.Y.Z in SemVer
+#     order (and they are ALREADY OUT in time). When the script detects the
+#     stable tag, it bumps the base with the same carry law
+#     (2.0.1 -> 2.0.2, 2.0.9 -> 2.1.0, 2.9.9 -> 3.0.0) and restarts the
+#     counter: 2.0.1-dev.3 with v2.0.1 on origin -> 2.0.2-dev.1.
 #   - dpkg --compare-versions (used by the chatdesk-deploy CLI for
-#     self-update) compares numeric segments numerically, so every pair of
-#     versions produced by this scheme compares correctly.
+#     self-update) does NOT order this scheme correctly on its own: dpkg
+#     reads `-dev.N` as a Debian revision, which sorts ABOVE the bare
+#     release, so raw dpkg says 2.0.1-dev.3 > 2.0.1 — the inverse of SemVer.
+#     EVERY comparison site must therefore normalize both operands through
+#     chatdesk_dpkg_key() in scripts/install.sh, which rewrites `-dev.` to
+#     `~dev.` (dpkg's `~` sorts before the release, restoring the intended
+#     SemVer-like order).
 
 set -euo pipefail
 
@@ -67,11 +79,35 @@ if [[ "${1:-}" == "--validate" ]]; then
   exit 0
 fi
 
+# True when the stable tag `refs/tags/vX.Y.Z` exists on origin.
+# git ls-remote queries the remote directly, so it works in CI runners and
+# bare worktrees without any local fetch. A FAILED query (no network, no
+# origin) is treated as "tag absent" so the script keeps its offline
+# behavior instead of failing.
+chatdesk_stable_tag_exists() {
+  local out=""
+  if ! out="$(git ls-remote --tags origin "refs/tags/$1" 2>/dev/null)"; then
+    return 1
+  fi
+  [[ -n "$out" ]]
+}
+
 # Stable version -> first dev prerelease of the same base.
 if [[ -z "$dev_n" ]]; then
   printf "%s-dev.1\n" "$version"
   exit 0
 fi
+
+# Post-promotion carry: if the stable tag for the current dev base already
+# exists on origin, the series was promoted — restart on the next base with
+# the single-digit carry law and reset the counter to dev.1 (see the
+# versioning law above).
+while chatdesk_stable_tag_exists "v${major}.${minor}.${patch}"; do
+  patch=$(( patch + 1 ))
+  if (( patch >= 10 )); then patch=0; minor=$(( minor + 1 )); fi
+  if (( minor >= 10 )); then minor=0; major=$(( major + 1 )); fi
+  dev_n=0
+done
 
 # Single-digit counter: plain increment while N < 9 ...
 if (( dev_n < 9 )); then

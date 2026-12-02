@@ -88,6 +88,10 @@ function registerTicketAiRoutes(app, deps) {
         "contextRows",
         "semanticRetrievalEnabled",
         "relevanceFloor",
+        // Review N15: the owner can turn the CRAG corrective loop off —
+        // sanitizeConfig supported it, the PUT allow-list silently dropped
+        // it.
+        "cragEnabled",
         "systemPrompt",
         "smallTalkEnabled",
         "kbMissMessage",

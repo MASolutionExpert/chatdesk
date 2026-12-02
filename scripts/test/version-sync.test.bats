@@ -5,6 +5,21 @@
 
 setup() {
   ROOT_DIR="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
+  # Hermetic git stub for next-dev-version.sh's stable-tag lookup
+  # (`git ls-remote --tags origin ...`): the stub succeeds with NO output,
+  # i.e. the stable tag never exists, so the post-promotion carry never
+  # fires in these tests. Scenarios where the tag DOES exist are covered in
+  # scripts/test/next-dev-version.test.bats.
+  STUB_BIN="$(mktemp -d)"
+  printf '#!/usr/bin/env bash\nif [[ "$1" == "ls-remote" ]]; then exit 0; fi\nexit 0\n' > "$STUB_BIN/git"
+  chmod +x "$STUB_BIN/git"
+  export PATH="$STUB_BIN:$PATH"
+}
+
+teardown() {
+  if [[ -n "${STUB_BIN:-}" ]]; then
+    rm -rf "$STUB_BIN"
+  fi
 }
 
 @test "verify-release-sync passes on a synced tree" {

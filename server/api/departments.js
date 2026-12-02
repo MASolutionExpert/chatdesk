@@ -175,14 +175,10 @@ function registerDepartmentRoutes(app, deps) {
         typeof ticketAiService?.shouldHandleNewTickets === "function"
           ? await awaitMaybe(ticketAiService.shouldHandleNewTickets())
           : false;
-      // An EMPTY ticket is never acceptable when no assistant will greet:
-      // without this guard, every install without a configured AI provider
-      // produced empty open tickets — no prompt for the customer, no push
-      // for the operator, and repeated clicks farmed empty tickets across
-      // every operator's fair-routing workload (field review R1).
-      if (!text && !aiWanted) {
-        return res.status(400).json({ error: "Message is required.", code: "message_required" });
-      }
+      // NOTE: the empty-ticket guard below (field review R1) deliberately
+      // runs AFTER the open-thread reuse check — a customer re-entering an
+      // existing open ticket through the picker must get the thread back
+      // even without typing a new message (review NR4).
       const operator = await awaitMaybe(
         pickOperatorForDepartment(department.id)
       );
@@ -213,6 +209,19 @@ function registerDepartmentRoutes(app, deps) {
           await awaitMaybe(markChatDepartment(chatId, department.id));
           await awaitMaybe(setTicketDepartmentByChatId(chatId, department.id));
         }
+      }
+
+      // An EMPTY ticket is never acceptable when no assistant will greet and
+      // there is NO thread to continue: without this guard, every install
+      // without a configured AI provider produced empty open tickets — no
+      // prompt for the customer, no push for the operator, and repeated
+      // clicks farmed empty tickets across every operator's fair-routing
+      // workload (field review R1). Re-entering an open thread with no
+      // message is still allowed (review NR4): the reuse block above already
+      // resolved it. pickOperatorForDepartment is read-only, so returning 400
+      // here leaves no state behind.
+      if (!reused && !text && !aiWanted) {
+        return res.status(400).json({ error: "Message is required.", code: "message_required" });
       }
 
       if (!reused) {
@@ -325,11 +334,18 @@ function registerDepartmentRoutes(app, deps) {
             // push is best-effort
           }
         })();
-      } else if (!text && typeof sendPushNotificationToUsers === "function") {
+      } else if (
+        !text &&
+        (!reused || aiStartSession) &&
+        typeof sendPushNotificationToUsers === "function"
+      ) {
         // AI-first ticket without a first message: the operator still gets
         // a push — an empty open ticket used to arrive silently (field
         // review) and an offline operator learned nothing until the
-        // customer wrote.
+        // customer wrote. The push fires ONLY when this request actually
+        // created the thread or reopened its closed ticket — a customer
+        // merely re-entering an already-open thread (no ticket change) must
+        // not push-spam the operator (review NR1).
         void (async () => {
           try {
             await awaitMaybe(

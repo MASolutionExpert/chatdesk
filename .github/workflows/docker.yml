@@ -6,6 +6,12 @@ name: Docker
 # hand-made release targeted at dev build their exact semver tags but never
 # move `latest` — otherwise dev code ships as the "stable" docker image while
 # git-based stable installs stay on main (the exact 1.9.1 incident).
+#
+# Build gate: docker.yml fires ONLY on releases published by dev-release.yml
+# and promote-stable.yml, and both of those workflows are themselves gated on
+# a green Build run (dev-release via `workflow_run` on Build, promote-stable
+# via its `gate` job calling build.yml) — so images are never pushed from a
+# red tree.
 
 on:
   release:
@@ -66,11 +72,16 @@ jobs:
           images: |
             ${{ secrets.DOCKERHUB_USERNAME }}/chatdesk
             ghcr.io/${{ github.repository }}
+          # latest=auto (the metadata-action default) would tag `latest` on
+          # every non-prerelease semver build regardless of branch — disable
+          # it and keep `latest` exclusively behind the explicit raw rule
+          # below (release targeted at main).
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}},value=${{ github.event.inputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_branch == 'main' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_commitish == 'main' && !github.event.release.prerelease }}
 
       - name: Set lowercase GHCR image name
         run: |
@@ -142,11 +153,12 @@ jobs:
           images: |
             ${{ secrets.DOCKERHUB_USERNAME }}/chatdesk
             ghcr.io/${{ github.repository }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}},value=${{ github.event.inputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_branch == 'main' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_commitish == 'main' && !github.event.release.prerelease }}
 
       - name: Set lowercase GHCR image name
         run: |
@@ -220,11 +232,12 @@ jobs:
         with:
           images: |
             ${{ secrets.DOCKERHUB_USERNAME }}/chatdesk
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}},value=${{ github.event.inputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_branch == 'main' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_commitish == 'main' && !github.event.release.prerelease }}
 
       - name: Extract metadata (GHCR)
         id: meta-ghcr
@@ -232,11 +245,12 @@ jobs:
         with:
           images: |
             ghcr.io/${{ github.repository }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}},value=${{ github.event.inputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_branch == 'main' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_commitish == 'main' && !github.event.release.prerelease }}
 
       - name: Create manifest list and push
         run: |
@@ -305,11 +319,12 @@ jobs:
           images: |
             ${{ secrets.DOCKERHUB_USERNAME }}/chatdesk-worker
             ghcr.io/${{ github.repository }}-worker
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ github.event.inputs.tag }}
             type=semver,pattern={{major}},value=${{ github.event.inputs.tag }}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_branch == 'main' && !github.event.release.prerelease }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && github.event.release.target_commitish == 'main' && !github.event.release.prerelease }}
 
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7

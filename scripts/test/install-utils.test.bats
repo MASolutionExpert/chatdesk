@@ -501,6 +501,33 @@ setup_version_dirs() {
 }
 
 # ===========================================================================
+# chatdesk_dpkg_key  (dpkg dev-version ordering fix)
+# ===========================================================================
+
+@test "chatdesk_dpkg_key: rewrites -dev. into ~dev." {
+  result="$(chatdesk_dpkg_key "2.0.1-dev.3")"
+  [ "$result" = "2.0.1~dev.3" ]
+  result="$(chatdesk_dpkg_key "2.0.1")"
+  [ "$result" = "2.0.1" ]
+}
+
+@test "compare_offline_source_version: stable 2.0.1 is NEWER than its own dev prerelease 2.0.1-dev.3" {
+  # dpkg raw comparison says 2.0.1-dev.3 > 2.0.1 (the `-dev.N` Debian
+  # revision sorts above the bare release). The chatdesk_dpkg_key
+  # normalization must invert that back into SemVer order.
+  setup_version_dirs "2.0.1" "2.0.1-dev.3"
+  run compare_offline_source_version "$SOURCE_ROOT" "$INSTALL_ROOT"
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ "newer" ]]
+}
+
+@test "compare_offline_source_version: dev prerelease reports 'lower' against its own stable" {
+  setup_version_dirs "2.0.1-dev.3" "2.0.1"
+  run compare_offline_source_version "$SOURCE_ROOT" "$INSTALL_ROOT" "lt"
+  [ "$status" -eq 0 ]
+}
+
+# ===========================================================================
 # offline_source_is_newer  (uses dpkg --compare-versions)
 # ===========================================================================
 
@@ -858,7 +885,7 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 if [ "$1" = "run" ] && [ "$2" = "--help" ]; then
-  echo "--profile shortlived"
+  echo "--renew-days --profile shortlived"
   exit 0
 fi
 EOF
@@ -882,7 +909,7 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 if [ "$1" = "run" ] && [ "$2" = "--help" ]; then
-  echo "--profile shortlived"
+  echo "--renew-days --profile shortlived"
   exit 0
 fi
 DUMMY_EOF
@@ -910,7 +937,7 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 if [ "$1" = "run" ] && [ "$2" = "--help" ]; then
-  echo "--profile shortlived"
+  echo "--renew-days --profile shortlived"
   exit 0
 fi
 EOF
@@ -1898,7 +1925,7 @@ setup_test_git_repo() {
   [[ "$args" =~ "--profile shortlived" ]]
 }
 
-@test "configure_lego_renewal_timer: writes ExecStart with the lego v4 renew command and valid flags" {
+@test "configure_lego_renewal_timer: writes ExecStart with the lego v5 run --renew-days command and valid flags" {
   LEGO_BIN="$TEST_DIR/fake_lego"
   touch "$LEGO_BIN"
   chmod +x "$LEGO_BIN"
@@ -1913,11 +1940,189 @@ setup_test_git_repo() {
   run configure_lego_renewal_timer
   [ "$status" -eq 0 ]
   [ -f "$LEGO_RENEW_SERVICE_FILE" ]
-  # lego v4 syntax (the latest released lego is v4.35.x — there is no v5):
-  # `renew --days N` is the supported renewal invocation. An earlier draft
-  # of this test expected a hypothetical v5 `run` subcommand and failed
-  # every CI run since v1.9.0 without any real bug behind it.
-  grep -Fq "ExecStart=$LEGO_BIN renew --days 3 --accept-tos --email test@example.com --path $TEST_DIR/lego --http --http.webroot $TEST_DIR/acme --domains 1.2.3.4 --profile shortlived" "$LEGO_RENEW_SERVICE_FILE"
+  # lego v5 syntax: the only released lego is v5.x (latest 5.8.2). lego v5
+  # has NO `renew` subcommand and NO `--days` flag — the renewal invocation
+  # is `run --renew-days N`. A previous commit (f3bf739) flipped this test
+  # to assert the broken `renew --days 3` v4 form; it protected the bug
+  # instead of the code.
+  grep -Fq "ExecStart=$LEGO_BIN run --renew-days 3 --accept-tos --email test@example.com --path $TEST_DIR/lego --http --http.webroot $TEST_DIR/acme --domains 1.2.3.4 --profile shortlived" "$LEGO_RENEW_SERVICE_FILE"
+}
+
+@test "configure_lego_renewal_timer: does not write the lego v4 renew subcommand" {
+  LEGO_BIN="$TEST_DIR/fake_lego"
+  touch "$LEGO_BIN"
+  chmod +x "$LEGO_BIN"
+  LEGO_RENEW_SERVICE_FILE="$TEST_DIR/lego-renew.service"
+  LEGO_RENEW_TIMER_FILE="$TEST_DIR/lego-renew.timer"
+  CERTBOT_EMAIL="test@example.com"
+  LEGO_STATE_DIR="$TEST_DIR/lego"
+  ACME_WEBROOT="$TEST_DIR/acme"
+  CERTBOT_IP_ADDRESS="1.2.3.4"
+  CERT_INSTALL_DIR="$TEST_DIR/ssl"
+
+  run configure_lego_renewal_timer
+  [ "$status" -eq 0 ]
+  ! grep -Eq "lego renew|renew --days" "$LEGO_RENEW_SERVICE_FILE"
+}
+
+@test "refresh_lego_renewal_units_on_update: rewrites a legacy lego v4 unit with the v5 run --renew-days command" {
+  # Updates never re-prompt for TLS parameters: the email and domain must be
+  # recovered from the existing unit, and the broken v4 ExecStart
+  # (`lego renew --days 3 ...`) must be replaced by the v5
+  # `run --renew-days 3 ...` form so the timer stops failing.
+  LEGO_BIN="$TEST_DIR/fake_lego"
+  touch "$LEGO_BIN"
+  chmod +x "$LEGO_BIN"
+  LEGO_RENEW_SERVICE_FILE="$TEST_DIR/lego-renew.service"
+  LEGO_RENEW_TIMER_FILE="$TEST_DIR/lego-renew.timer"
+  CERT_INSTALL_DIR="$TEST_DIR/ssl"
+  cat > "$LEGO_RENEW_SERVICE_FILE" <<'EOF'
+[Unit]
+Description=Renew ChatDesk IP certificate with lego
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/lego renew --days 3 --accept-tos --email old@example.com --path /var/lib/chatdesk/lego --http --http.webroot /var/lib/chatdesk/certbot --domains 203.0.113.9 --profile shortlived
+EOF
+
+  run refresh_lego_renewal_units_on_update
+  [ "$status" -eq 0 ]
+  grep -Fq "ExecStart=$LEGO_BIN run --renew-days 3 --accept-tos --email old@example.com" "$LEGO_RENEW_SERVICE_FILE"
+  grep -Fq -- "--domains 203.0.113.9" "$LEGO_RENEW_SERVICE_FILE"
+  ! grep -Eq "renew --days|lego renew" "$LEGO_RENEW_SERVICE_FILE"
+}
+
+@test "refresh_lego_renewal_units_on_update: no-op without an existing renewal unit (fresh install path)" {
+  LEGO_RENEW_SERVICE_FILE="$TEST_DIR/absent/lego-renew.service"
+  run refresh_lego_renewal_units_on_update
+  [ "$status" -eq 0 ]
+  [ ! -f "$LEGO_RENEW_SERVICE_FILE" ]
+}
+
+@test "finalize_chatdesk_source_change: refreshes the lego renewal units on every update path" {
+  INSTALL_DIR="$TEST_DIR/install"
+  mkdir -p "$INSTALL_DIR"
+  printf "SERVER_PORT=59234\n" > "$INSTALL_DIR/.env"
+  ORDER_FILE="$TEST_DIR/order.log"
+  export ORDER_FILE
+
+  systemctl() {
+    case "$1" in
+      list-unit-files)
+        printf "%s\n" "chatdesk.service        enabled"
+        return 0
+        ;;
+      is-active)
+        return 1
+        ;;
+      *)
+        return 0
+        ;;
+    esac
+  }
+  export -f systemctl
+
+  run_migrations() { return 0; }
+  install_chatdesk_dependencies() { return 0; }
+  ensure_vapid_keys() { return 0; }
+  ensure_service_user_exists() { return 0; }
+  apply_ownership() { return 0; }
+  install_global_command_from_path() { return 0; }
+  write_install_config() { return 0; }
+  configure_systemd_service() { return 0; }
+  # The pipeline must run the lego refresh through this function; log the
+  # call so its position in the finalize order can be asserted.
+  refresh_lego_renewal_units_on_update() {
+    printf "%s\n" "lego-refresh" >> "$ORDER_FILE"
+    return 0
+  }
+  export -f run_migrations install_chatdesk_dependencies ensure_vapid_keys \
+    ensure_service_user_exists apply_ownership install_global_command_from_path \
+    write_install_config configure_systemd_service refresh_lego_renewal_units_on_update
+
+  run finalize_chatdesk_source_change
+  [ "$status" -eq 0 ]
+  grep -q "^lego-refresh$" "$ORDER_FILE"
+}
+
+# ===========================================================================
+# lego v5 capability / version guards
+# ===========================================================================
+
+# Writes a fake lego binary. $1 = output file, $2 = version string reported
+# by `--version`, $3 = text printed by `run --help`.
+make_fake_lego() {
+  local out_file="$1"
+  local version_string="$2"
+  local run_help="$3"
+  cat > "$out_file" <<EOF
+#!/usr/bin/env bash
+case "\$1" in
+  --version)
+    printf '%s\n' "$version_string"
+    exit 0
+    ;;
+  run)
+    if [[ "\${2:-}" == "--help" ]]; then
+      printf '%s\n' "$run_help"
+      exit 0
+    fi
+    ;;
+esac
+exit 1
+EOF
+  chmod +x "$out_file"
+}
+
+@test "lego_supports_shortlived_profile: accepts a lego v5-style run --help (--profile AND --renew-days)" {
+  LEGO_BIN="$TEST_DIR/fake_lego_v5"
+  make_fake_lego "$LEGO_BIN" \
+    "lego version 5.8.2 linux/amd64" \
+    "Usage: lego run --accept-tos --email --path --renew-days --http --http.webroot --domains --profile"
+  run lego_supports_shortlived_profile
+  [ "$status" -eq 0 ]
+}
+
+@test "lego_supports_shortlived_profile: rejects a lego v4-style run --help (has --profile but no --renew-days)" {
+  # A v4-shaped binary must fail the capability check: the renewal timer
+  # uses `run --renew-days`, which only lego v5 understands.
+  LEGO_BIN="$TEST_DIR/fake_lego_v4ish"
+  make_fake_lego "$LEGO_BIN" \
+    "lego version 4.35.2 linux/amd64" \
+    "Usage: lego run --accept-tos --email --path --http --http.webroot --domains --profile"
+  run lego_supports_shortlived_profile
+  [ "$status" -ne 0 ]
+}
+
+@test "lego_supports_shortlived_profile: rejects a binary whose run --help lacks both flags" {
+  LEGO_BIN="$TEST_DIR/fake_lego_v3"
+  make_fake_lego "$LEGO_BIN" \
+    "lego version 3.9.0 linux/amd64" \
+    "Usage: lego run --accept-tos --email --path --http --domains"
+  run lego_supports_shortlived_profile
+  [ "$status" -ne 0 ]
+}
+
+@test "require_lego_v5_or_newer: accepts lego v5.8.2" {
+  LEGO_BIN="$TEST_DIR/fake_lego_v5_8_2"
+  make_fake_lego "$LEGO_BIN" "lego version 5.8.2 linux/amd64" ""
+  run require_lego_v5_or_newer
+  [ "$status" -eq 0 ]
+}
+
+@test "require_lego_v5_or_newer: rejects lego v4.35.2 (major < 5)" {
+  LEGO_BIN="$TEST_DIR/fake_lego_v4_35_2"
+  make_fake_lego "$LEGO_BIN" "lego version 4.35.2 linux/amd64" ""
+  run require_lego_v5_or_newer
+  [ "$status" -ne 0 ]
+}
+
+@test "require_lego_v5_or_newer: rejects a binary with no parseable version" {
+  LEGO_BIN="$TEST_DIR/fake_lego_broken"
+  make_fake_lego "$LEGO_BIN" "lego: unsupported build" ""
+  run require_lego_v5_or_newer
+  [ "$status" -ne 0 ]
 }
 
 @test "write_nginx_site_config: listens on port 80 for initial HTTP setup in IP certbot mode" {

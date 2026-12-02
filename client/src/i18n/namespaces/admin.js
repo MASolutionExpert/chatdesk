@@ -662,6 +662,9 @@ export const admin = {
       thresholdLabel: "Minimum similarity",
       thresholdHint:
         "The similarity above which a knowledge row counts as a direct match. Rows below it can still reach the model through semantic judging — this mainly controls the matched/unmatched reporting.",
+      cragToggleLabel: "CRAG corrective loop",
+      cragToggleHint:
+        "Retrieval candidates are fused (RRF), judged by the model by meaning, and re-searched with a rewritten query when nothing usable is found. Off = the legacy threshold tiers decide alone (cheaper, less accurate).",
       semanticRecoveryLabel: "Semantic retrieval (real RAG)",
       semanticRecoveryHint:
         "The closest knowledge entries are always shown to the model — it judges them by meaning, answers from whichever genuinely fits and admits a gap (strict) or falls back to general knowledge (balanced) when none does. Off = only rows above the threshold are considered.",
@@ -1447,6 +1450,9 @@ export const admin = {
       thresholdLabel: "حداقل شباهت",
       thresholdHint:
         "سطح شباهتی که بالای آن یک ردیف دانش انطباق مستقیم شمرده می‌شود. ردیف‌های زیر آن همچنان می‌توانند از مسیر داوری معنایی به مدل برسند — این مقدار عمدتاً گزارش «منطبق/نامنطبق» را کنترل می‌کند.",
+      cragToggleLabel: "حلقهٔ اصلاحی CRAG",
+      cragToggleHint:
+        "نامزدهای بازیابی با RRF ترکیب می‌شوند، مدل از نظر معنایی داوری می‌کند و اگر هیچ ورودیِ قابل‌استفاده پیدا نشد، پرسش بازنویسی و دوباره جست‌وجو می‌شود. خاموش = لایه‌های قدیمی آستانه به‌تنهایی تصمیم می‌گیرند (ارزان‌تر، دقیق‌تر نیست).",
       semanticRecoveryLabel: "بازیابی معنایی (RAG واقعی)",
       semanticRecoveryHint:
         "نزدیک‌ترین ردیف‌های دانش همیشه به مدل نشان داده می‌شوند — مدل از نظر معنایی داوری می‌کند، از هر کدام که واقعاً مناسب بود پاسخ می‌گیرد و اگر هیچ‌کدام مناسب نبود نبودِ پاسخ را اعلام می‌کند (سخت‌گیرانه) یا از دانش عمومی‌اش می‌گوید (متعادل). خاموش = فقط ردیف‌های بالای آستانه لحاظ می‌شوند.",

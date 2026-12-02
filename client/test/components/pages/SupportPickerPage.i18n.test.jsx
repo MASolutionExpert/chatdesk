@@ -142,4 +142,26 @@ describe("SupportPickerPage i18n", () => {
       )
       .toBeInTheDocument();
   });
+
+  test("surfaces the load error when the departments fetch is NOT ok (C-L3)", async () => {
+    // A failed load must show the error banner instead of silently
+    // defaulting aiHandled=false — a stale flag would hide the message box
+    // the server actually requires.
+    seedLang("en");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url) =>
+        Promise.resolve({
+          ok: false,
+          status: 500,
+          json: () => Promise.resolve({ departments: [], aiHandled: false }),
+        }),
+      ),
+    );
+    renderPicker({ username: "0012345678", nickname: "Ali" });
+
+    await expect
+      .element(page.getByText("Could not load departments."))
+      .toBeInTheDocument();
+  });
 });
