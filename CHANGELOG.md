@@ -1,3 +1,12 @@
+## 2.0.1-dev.1
+
+Release hygiene: v2.0.0-dev.9 was tagged from the commit whose ONLY red was the client browser test asserting the now-removed "Answering mode" dropdown (the production code itself was fully green — server 195/1941, Docker, installer sync). The test was rewritten to match the 2.0.0-dev.9 contract and the release is re-cut at 2.0.1-dev.1 (single-digit dev overflow: 2.0.0-dev.9 → 2.0.1-dev.1) so the tag points at a fully green commit.
+
+- Client test `AiTab.test.jsx`: "the CRAG answering mode…" became "the knowledge-miss message is always editable and the removed selector keys are never sent" — asserts the mode dropdown is GONE, the KB-miss editor is ALWAYS present, and the behavior-section PUT payload carries NO `groundingMode`/`embeddingMethod`/`embeddingModel` keys. The mock provider-tester payload drops the stale `embeddingMethod` echo. Full client suite **117 files / 1151 tests green** (browser mode incl.).
+- Server suite re-verified on Postgres 16.2: **195 files / 1941 tests green**; client production build green; release-sync OK at 2.0.1-dev.1.
+
+**خلاصهٔ فارسی:** ری‌کات انتشار در نسخهٔ 2.0.1-dev.1 برای هم‌ترازی تگ با کامیت تمام‌سبز: تنها خطای dev.9 تست مرورگر کلاینت بود که منوی حذف‌شدهٔ «حالت پاسخ‌گویی» را صدا می‌زد. تست بازنویسی شد (منو نبودِ اعلام می‌شود، ویرایشگر پیام «در منابع دانش نیست» همیشه موجود است و PUT کلیدهای حذف‌شده را نمی‌فرستد) و کل مجموعهٔ کلاینت ۱۱۷ فایل / ۱۱۵۱ تست سبز شد؛ مجموعهٔ سرور هم ۱۹۵ فایل / ۱۹۴۱ تست سبز است.
+
 ## 2.0.0-dev.9
 
 Field report (post-CRAG review): with the CRAG judge reading every retrieval candidate BY MEANING, the former strict and balanced answering modes produced practically IDENTICAL answers — every question already flows through the same judge → compose (or verified `[[KB_MISS]]`) pipeline, so the mode selector had become a no-op switch. This release removes the dead configuration surface and unifies the embedder: **one pipeline, one prompt contract, one embedding space**.
