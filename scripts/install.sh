@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# chatdesk-deploy-version: 2.0.0-dev.8
+# chatdesk-deploy-version: 2.0.0-dev.9
 
 set -uo pipefail
 

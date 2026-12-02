@@ -34,7 +34,7 @@ import ConfirmModal from "../modals/ConfirmModal.jsx";
  * admin cache.
  *
  * Sections: status/enable, assistant behavior (welcome message + limits),
- * BYOK provider (base URL, API key, chat model, embedding method) with a
+ * BYOK provider (base URL, API key, chat model) with a
  * REAL staged connection tester, a live pipeline test box, and the
  * knowledge base (Q&A pairs + text file ingestion) — every entry viewable,
  * editable and deletable, with a one-click embeddings rebuild when the
@@ -134,7 +134,8 @@ export default function AiTab() {
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
   // Provider connection tester (staged checks: connection → auth → chat
-  // model → embeddings). Runs against the values currently in the form.
+  // model; the embedding check reports the built-in local embedder).
+  // Runs against the values currently in the form.
   const [testingProvider, setTestingProvider] = useState(false);
   const [providerTest, setProviderTest] = useState(null);
   // Knowledge edit modal: holds the FULL row fetched from the server.
@@ -252,15 +253,12 @@ export default function AiTab() {
     "dailyAiLimit",
     "dailyLimitTimezone",
     "systemPrompt",
-    "groundingMode",
     "smallTalkEnabled",
     "kbMissMessage",
   ];
   const PROVIDER_KEYS = [
     "apiBaseUrl",
     "chatModel",
-    "embeddingMethod",
-    "embeddingModel",
     "similarityThreshold",
     "semanticRetrievalEnabled",
     "relevanceFloor",
@@ -341,8 +339,6 @@ export default function AiTab() {
         apiBaseUrl: config?.apiBaseUrl || "",
         apiKey: apiKeyDraft.trim() || undefined,
         chatModel: config?.chatModel || "",
-        embeddingModel: config?.embeddingModel || "",
-        embeddingMethod: config?.embeddingMethod === "provider" ? "provider" : "builtin",
       });
       const data = await parseJsonResponse(res, t("admin.ai.providerTestFail"));
       setProviderTest(data);
@@ -683,58 +679,39 @@ export default function AiTab() {
             </p>
           </div>
 
-          {/* CRAG answering mode: strict = knowledge base only */}
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div>
-              <label className={labelCls} htmlFor="ai-grounding-mode">
-                {t("admin.ai.groundingLabel")}
-              </label>
-              <select
-                id="ai-grounding-mode"
-                className={`${inputCls} mt-1.5`}
-                value={config?.groundingMode === "balanced" ? "balanced" : "strict"}
-                onChange={(e) => patchConfig("groundingMode", e.target.value)}
-              >
-                <option value="strict">{t("admin.ai.groundingStrict")}</option>
-                <option value="balanced">{t("admin.ai.groundingBalanced")}</option>
-              </select>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {t("admin.ai.groundingHint")}
-              </p>
-            </div>
-            <div>
-              <label className={labelCls} htmlFor="ai-small-talk">
-                {t("admin.ai.smallTalkLabel")}
-              </label>
-              <div className="mt-1.5 flex h-[38px] items-center">
-                <Toggle
-                  checked={config?.smallTalkEnabled === undefined ? true : Boolean(config.smallTalkEnabled)}
-                  onChange={(next) => patchConfig("smallTalkEnabled", next)}
-                  disabled={saving}
-                />
-              </div>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {t("admin.ai.smallTalkHint")}
-              </p>
-            </div>
-          </div>
-          {config?.groundingMode !== "balanced" ? (
-            <div>
-              <label className={labelCls} htmlFor="ai-kb-miss-message">
-                {t("admin.ai.kbMissLabel")}
-              </label>
-              <textarea
-                id="ai-kb-miss-message"
-                className={`${inputCls} mt-1.5 min-h-20`}
-                value={config?.kbMissMessage ?? ""}
-                onChange={(e) => patchConfig("kbMissMessage", e.target.value)}
-                dir="auto"
+          {/* CRAG grounding is ALWAYS strict — the mode selector was
+              removed in 2.0.0-dev.9 (both modes produced the same answers
+              under the CRAG judge). Small talk stays owner-controlled. */}
+          <div>
+            <label className={labelCls} htmlFor="ai-small-talk">
+              {t("admin.ai.smallTalkLabel")}
+            </label>
+            <div className="mt-1.5 flex h-[38px] items-center">
+              <Toggle
+                checked={config?.smallTalkEnabled === undefined ? true : Boolean(config.smallTalkEnabled)}
+                onChange={(next) => patchConfig("smallTalkEnabled", next)}
+                disabled={saving}
               />
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {t("admin.ai.kbMissHint")}
-              </p>
             </div>
-          ) : null}
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {t("admin.ai.smallTalkHint")}
+            </p>
+          </div>
+          <div>
+            <label className={labelCls} htmlFor="ai-kb-miss-message">
+              {t("admin.ai.kbMissLabel")}
+            </label>
+            <textarea
+              id="ai-kb-miss-message"
+              className={`${inputCls} mt-1.5 min-h-20`}
+              value={config?.kbMissMessage ?? ""}
+              onChange={(e) => patchConfig("kbMissMessage", e.target.value)}
+              dir="auto"
+            />
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              {t("admin.ai.kbMissHint")}
+            </p>
+          </div>
 
           {/* Section save button — same style as the BYOK one: every
               section confirms its own changes explicitly, so the owner
@@ -812,39 +789,6 @@ export default function AiTab() {
                 autoComplete="off"
               />
             </div>
-            <div>
-              <label className={labelCls} htmlFor="ai-embedding-method">
-                {t("admin.ai.embeddingMethodLabel")}
-              </label>
-              <select
-                id="ai-embedding-method"
-                className={`${inputCls} mt-1.5`}
-                value={config?.embeddingMethod === "provider" ? "provider" : "builtin"}
-                onChange={(e) => patchConfig("embeddingMethod", e.target.value)}
-              >
-                <option value="builtin">{t("admin.ai.embeddingMethodBuiltin")}</option>
-                <option value="provider">{t("admin.ai.embeddingMethodProvider")}</option>
-              </select>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {t("admin.ai.embeddingMethodHint")}
-              </p>
-            </div>
-            {config?.embeddingMethod === "provider" ? (
-              <div>
-                <label className={labelCls} htmlFor="ai-embedding-model">
-                  {t("admin.ai.embeddingModelLabel")}
-                </label>
-                <input
-                  id="ai-embedding-model"
-                  className={`${inputCls} mt-1.5`}
-                  value={config?.embeddingModel ?? ""}
-                  onChange={(e) => patchConfig("embeddingModel", e.target.value)}
-                  placeholder="text-embedding-3-small"
-                  dir="ltr"
-                  autoComplete="off"
-                />
-              </div>
-            ) : null}
             <div>
               <label className={labelCls} htmlFor="ai-threshold">
                 {t("admin.ai.thresholdLabel")}

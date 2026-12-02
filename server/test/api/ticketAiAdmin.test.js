@@ -103,7 +103,6 @@ function createTestApp(serviceOverrides = {}) {
         { id: "embedding_model", ok: true, detail: "built-in", latencyMs: 0, skipped: true },
       ],
       allOk: true,
-      embeddingMethod: "builtin",
     })),
     dryRun: vi.fn(async ({}) => ({ escalated: false, reply: "ok", sources: [], latencyMs: 12, reason: "answered" })),
     recentAiTurns: vi.fn(async (limit) => [
@@ -210,19 +209,20 @@ describe("PUT /api/admin/ticket-ai", () => {
     expect(ticketAiService.saveConfig).toHaveBeenCalledWith({ apiKey: "" });
   });
 
-  test("accepts the CRAG grounding fields (dev.7)", async () => {
+  test("accepts small-talk/miss fields but DROPS the removed grounding-mode key (2.0.0-dev.9)", async () => {
     const { app, ticketAiService } = createTestApp();
     const res = await request(app)
       .put("/api/admin/ticket-ai")
       .set("Cookie", "sid=owner-session")
       .send({
-        groundingMode: "strict",
+        groundingMode: "balanced",
+        embeddingMethod: "provider",
+        embeddingModel: "text-embedding-3-small",
         smallTalkEnabled: false,
         kbMissMessage: "این سؤال در منابع دانش من نیست.",
       });
     expect(res.status).toBe(200);
     expect(ticketAiService.saveConfig).toHaveBeenCalledWith({
-      groundingMode: "strict",
       smallTalkEnabled: false,
       kbMissMessage: "این سؤال در منابع دانش من نیست.",
     });

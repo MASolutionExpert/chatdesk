@@ -71,15 +71,10 @@ function makeDeps(overrides = {}) {
       if (/COUNT\(\*\) AS n FROM ai_knowledge$/.test(sql.trim())) {
         return { n: knowledge.length };
       }
-      if (/embedder IS NULL OR \(embedder <> \? AND \? IS NULL\)/.test(sql)) {
+      if (/embedder IS NULL OR embedder <> \?/.test(sql)) {
         const tag = String(params[0] ?? "");
-        const legacyTag = params[1] === undefined || params[1] === null ? null : String(params[1]);
         return {
-          n: knowledge.filter(
-            (k) =>
-              !k.embedder ||
-              (k.embedder !== tag && (legacyTag === null || k.embedder !== legacyTag)),
-          ).length,
+          n: knowledge.filter((k) => !k.embedder || k.embedder !== tag).length,
         };
       }
       // Daily AI reply cap (dev.8): count the assistant's messages posted
@@ -99,16 +94,9 @@ function makeDeps(overrides = {}) {
     dbGetAll: async (sql, params = []) => {
       if (/FROM ai_knowledge/.test(sql)) {
         let rows = knowledge.map((k) => ({ ...k, embedding: JSON.stringify(k.embedding) }));
-        // retrieve() filters comparable rows in SQL now: current tag, plus
-        // legacy bare-'provider' rows whose dimensions match the query.
-        if (/WHERE embedder = \? OR \(embedder = \? AND dimensions = \?\)/.test(sql)) {
-          const tag = String(params[0]);
-          const legacyTag = String(params[1]);
-          const dims = Number(params[2]);
-          rows = rows.filter(
-            (r) => r.embedder === tag || (r.embedder === legacyTag && Number(r.dimensions) === dims),
-          );
-        } else if (/WHERE embedder = \?$/.test(sql.trim())) {
+        // retrieve() filters comparable rows in SQL: ONE embedder (builtin)
+        // since 2.0.0-dev.9 — provider-era rows are never fetched.
+        if (/WHERE embedder = \?$/.test(sql.trim())) {
           const tag = String(params[0]);
           rows = rows.filter((r) => r.embedder === tag);
         } else if (/WHERE id IN \(/.test(sql)) {
@@ -298,7 +286,6 @@ async function configuredService({ overrides = {}, fetchOpts } = {}) {
     apiBaseUrl: "https://llm.example/v1",
     apiKey: "sk-test-1234",
     chatModel: "test-chat",
-    embeddingModel: "test-embed",
     similarityThreshold: 0.3,
   });
   return { svc, kv, knowledge, users, calls, deps, getTicket };
@@ -459,14 +446,14 @@ describe("ticket AI service — knowledge ingestion", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  test("provider-embedding method still requires a configured provider for ingestion", async () => {
+  test("knowledge ingestion needs NO configured provider — the builtin embedder is all it takes", async () => {
     const { createTicketAiService } = await import("../../lib/ticketAi.js");
     const { deps } = makeDeps();
     const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
-    await svc.saveConfig({ embeddingMethod: "provider" });
-    await expect(
-      svc.ingestQaPair({ question: "q", answer: "a" }),
-    ).rejects.toThrow(/provider must be configured/i);
+    // No apiBaseUrl / key / model at all — ingestion still works (2.0.0-dev.9:
+    // the provider-embeddings prerequisite was removed with its selector).
+    const result = await svc.ingestQaPair({ question: "q", answer: "a" });
+    expect(result.dimensions).toBe(512);
   });
 });
 
@@ -1069,14 +1056,15 @@ describe("ticket AI service — BYOK provider tester (dev.6)", () => {
     expect(chat.ok).toBe(false);
   });
 
-  test("provider embedding method tests the embeddings endpoint", async () => {
+  test("the builtin embedder is the only embedder — the tester reports it without any endpoint call", async () => {
     const { makeService } = providerTestHarness();
     const svc = await makeService({ modelsStatus: 200, chatStatus: 200, embeddingStatus: 500 });
-    await svc.saveConfig({ embeddingMethod: "provider" });
     const result = await svc.testProvider();
     const emb = result.checks.find((c) => c.id === "embedding_model");
-    expect(emb.ok).toBe(false);
-    expect(emb.detail).toContain("embed denied");
+    // Even a hostile embeddings endpoint cannot fail the check: no embedding
+    // call is ever made anymore (2.0.0-dev.9 removed the provider path).
+    expect(emb.ok).toBe(true);
+    expect(emb.detail).toContain("Built-in local embedder");
   });
 
   test("no base URL: an honest connection failure without any fetch", async () => {
@@ -1102,26 +1090,27 @@ describe("ticket AI service — BYOK provider tester (dev.6)", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
-  test("the default grounding mode is strict, with small talk on and a non-empty miss message", async () => {
+  test("strict grounding is the ONLY contract — no selector anymore (2.0.0-dev.9)", async () => {
     const { createTicketAiService } = await import("../../lib/ticketAi.js");
     const { deps } = makeDeps();
     const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
-    // An OLD stored config (saved before groundingMode existed) must come
-    // back strict — the general-AI fallback may never sneak back silently.
     const cfg = await svc.loadConfig();
-    expect(cfg.groundingMode).toBe("strict");
     expect(cfg.smallTalkEnabled).toBe(true);
     expect(cfg.kbMissMessage.length).toBeGreaterThan(0);
     expect(cfg.kbMissMessage).toContain("درخواست پشتیبانی انسانی");
+    // The former selector keys are GONE from the config surface entirely.
+    expect(cfg).not.toHaveProperty("groundingMode");
+    expect(cfg).not.toHaveProperty("embeddingMethod");
+    // A stale stored "balanced" can never flip the behavior back: the key
+    // is ignored and the strict prompt contract is hard-coded.
     await svc.saveConfig({ groundingMode: "balanced", smallTalkEnabled: false, kbMissMessage: "خرد" });
     const next = await svc.loadConfig();
-    expect(next.groundingMode).toBe("balanced");
+    expect(next).not.toHaveProperty("groundingMode");
     expect(next.smallTalkEnabled).toBe(false);
     expect(next.kbMissMessage).toBe("خرد");
     // garbage values fall back to legal ones
-    await svc.saveConfig({ groundingMode: "nonsense", smallTalkEnabled: "yes" });
+    await svc.saveConfig({ smallTalkEnabled: "yes" });
     const repaired = await svc.loadConfig();
-    expect(repaired.groundingMode).toBe("strict");
     expect(repaired.smallTalkEnabled).toBe(true);
   });
 
@@ -1270,23 +1259,25 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
       fetchOpts: {
         reply: (body) => {
           seen.push(body.messages?.[0]?.content || "");
-          return "از دانش عمومی خودم پاسخ می‌دهم."; // balanced-style scripted answer
+          return "از دانش عمومی خودم پاسخ می‌دهم.";
         },
       },
     });
-    await svc.saveConfig({ groundingMode: "balanced" });
     await svc.ingestQaPair({
       question: "ساعت کاری",
       answer: "۸ تا ۱۴",
     });
     // «قیمت بسته بندی چقدر است؟» shares no concept with the hours row —
     // nothing clears threshold nor floor — yet the closest entry is STILL
-    // offered (always-read tier) and the panel reports it honestly.
+    // offered (always-read tier) and the panel reports it honestly. The
+    // refusal contract is ALWAYS strict now: the model may answer from the
+    // entries or admit the gap — never improvise.
     const dry = await svc.dryRun("قیمت بسته‌بندی چقدر است؟");
     const prompt = seen.at(-1);
     expect(prompt).toContain("SUPPORT KNOWLEDGE");
     expect(prompt).toContain("closest matches found in the knowledge base");
-    expect(prompt).toContain("answer from your own general support knowledge");
+    expect(prompt).toContain("[[KB_MISS]]");
+    expect(prompt).not.toContain("answer from your own general support knowledge");
     expect(prompt).toContain("۸ تا ۱۴");
     expect(dry.retrievalTier).toBe("always");
     expect(dry.semanticRecovered).toBe(false);
@@ -1295,7 +1286,7 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
     expect(dry.reason).toBe("answered_recovered");
   });
 
-  test("balanced mode keeps the dev.5/6 general-knowledge fallback (no [[KB_MISS]] in the prompt)", async () => {
+  test("a stale stored 'balanced' can never resurrect the general-knowledge fallback", async () => {
     const seen = [];
     const { svc, calls } = await configuredService({
       fetchOpts: {
@@ -1306,32 +1297,19 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
         },
       },
     });
-    await svc.saveConfig({ groundingMode: "balanced" });
+    // Simulate an old stored config still carrying the removed key: the
+    // service must ignore it and keep the strict prompt contract (a
+    // "balanced" value in the KV blob simply has no reader anymore).
+    await svc.saveConfig({ smallTalkEnabled: false, kbMissMessage: "خرد" });
     const result = await svc.onCustomerMessage({
       chatId: "chat-1",
       user: { id: "customer-1", username: "alice", role: "user" },
       text: "آدرس سازمان کجاست؟",
     });
-    expect(result.reason).toBe("answered_general");
-    expect(seen.at(-1)).toContain("answer from your own general support knowledge");
-    expect(seen.at(-1)).not.toContain("[[KB_MISS]]");
-    // the general answer was posted and counted
-    expect(calls.replyCounted).toBe(1);
-  });
-
-  test("balanced mode: a general-knowledge answer is posted and counted (previous behavior intact)", async () => {
-    const { svc, calls } = await configuredService({
-      fetchOpts: { reply: "Answered from general knowledge." },
-    });
-    await svc.saveConfig({ groundingMode: "balanced" });
-    const result = await svc.onCustomerMessage({
-      chatId: "chat-1",
-      user: { id: "customer-1", username: "alice", role: "user" },
-      text: "آدرس سازمان کجاست؟",
-    });
-    expect(result.reason).toBe("answered_general");
-    expect(calls.replyCounted).toBe(1);
-    expect((await svc.getAiState("chat-1")).active).toBe(true);
+    // Strict: with small talk off and no usable knowledge, the miss template
+    // is posted directly — never a general-AI improvisation.
+    expect(result.reason).toBe("kb_miss");
+    expect(seen.every((p) => !p.includes("answer from your own general support knowledge"))).toBe(true);
   });
 
   test("dryRun reports kb_miss honestly with the configured miss message as the reply", async () => {
@@ -1349,7 +1327,6 @@ describe("ticket AI service — CRAG strict grounding (dev.7)", () => {
     expect(result.kbMiss).toBe(true);
     expect(result.reason).toBe("kb_miss");
     expect(result.reply).toBe("پیام سفارشی صاحب تیکت");
-    expect(result.groundingMode).toBe("strict");
   });
 
   test("strict mode: an explicit human request ([[ESCALATE]]) still hands the ticket over", async () => {
@@ -2112,7 +2089,7 @@ describe("ticket AI service — turn diagnostics (dev.6)", () => {
     expect(sessionTurn).toBeTruthy();
   });
 
-  test("an answered turn records the retrieval tier, context size and grounding mode", async () => {
+  test("an answered turn records the retrieval tier and context size", async () => {
     const { svc } = await configuredService();
     await svc.ingestQaPair({
       question: "How do I get a refund?",
@@ -2131,8 +2108,9 @@ describe("ticket AI service — turn diagnostics (dev.6)", () => {
     expect(turn.handled).toBe(true);
     expect(turn.tier).toBe("threshold");
     expect(turn.contextHits).toBeGreaterThan(0);
-    expect(turn.groundingMode).toBe("strict");
-    expect(turn.embeddingMethod).toBe("builtin");
+    // The removed selector fields stay gone from the activity records.
+    expect(turn).not.toHaveProperty("groundingMode");
+    expect(turn).not.toHaveProperty("embeddingMethod");
   });
 
   test("dryRun refuses to fake a green verdict while the layer is disabled", async () => {

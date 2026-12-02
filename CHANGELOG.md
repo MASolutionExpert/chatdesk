@@ -1,3 +1,39 @@
+## 2.0.0-dev.9
+
+Field report (post-CRAG review): with the CRAG judge reading every retrieval candidate BY MEANING, the former strict and balanced answering modes produced practically IDENTICAL answers — every question already flows through the same judge → compose (or verified `[[KB_MISS]]`) pipeline, so the mode selector had become a no-op switch. This release removes the dead configuration surface and unifies the embedder: **one pipeline, one prompt contract, one embedding space**.
+
+### The strict/balanced selector is GONE — strict grounding is the only contract
+
+- **Admin panel** — the "Answering mode" dropdown is removed. The knowledge-miss message editor is now ALWAYS visible (it was hidden when "balanced" was picked). `groundingMode` is no longer part of the config surface at all: `saveConfig` ignores the key, the admin API allow-list drops it, and a stale `"balanced"` value sitting in an old stored KV blob has NO reader anymore — the strict prompt contract is hard-coded in `buildSystemPrompt`/`buildKnowledgePrompt`. The general-AI fallback can never sneak back in.
+- **The balanced code paths are deleted, not just hidden** — `buildSystemPrompt` loses both `strict` branches and the balanced variants, the always-read NOTE always carries the `[[KB_MISS]]` refusal contract, the free knowledge-miss fast paths run unconditionally, and the activity/turn records drop the `groundingMode` field. Behavior is byte-identical to what both modes already produced under the judge — that is exactly why the selector was removed.
+- Small talk stays owner-controlled (`smallTalkEnabled`).
+
+### The embedding-method selector is GONE — the built-in embedder is the only embedder
+
+- **Admin panel** — the "Embedding method" dropdown and the conditional "Embedding model" input are removed; the provider tester's embedding check now simply reports the built-in local embedder (no endpoint, no cost, no second config surface).
+- **Server** — `embeddingMethod`/`embeddingModel` leave the config surface; `embedderTag()` is now a constant (`builtin`); the provider `/embeddings` code path (and its per-turn failure modes: 30 s embedding round-trips, body caps, provider-auth errors) is deleted from `embedTexts`; the four `embeddingMethod === "provider"` ingestion prerequisites are removed — the knowledge base can be built BEFORE any chat provider is configured, exactly as before, now unconditionally.
+- **Migration 055 (`ai-knowledge-builtin-unify`)** — every row still tagged `provider:*`, bare `provider` or NULL (pre-052) is re-embedded FROM ITS STORED TEXT with the built-in semantic embedder and re-tagged `builtin`. A deployment that previously chose provider embeddings upgrades seamlessly: no re-upload, no blank knowledge base, no manual rebuild. Idempotent; rows already `builtin` are untouched. Covered by a dedicated real-PG test suite (re-embed exactness, untouched builtin rows, idempotency, full visibility).
+- **Retrieval never mixes spaces** — `rankByVector` fetches ONLY builtin-tagged rows; the legacy bare-`provider` dimension-compat fallback is removed (comparing a builtin query vector to a provider vector was meaningless noise).
+
+TESTS: migration 055 suite added (3 real-PG tests); the stale-row/legacy-provider mock queries were updated to the one-embedder SQL; the grounding-mode sanitize test became a "strict is the ONLY contract" test (removed keys absent from the config, stale `balanced` ignored); the two balanced-fallback tests were replaced by an always-read strict test and a "stale `balanced` can never resurrect the general-knowledge fallback" test; the provider-embeddings ingestion/tester tests became "ingestion needs NO configured provider" and "the tester reports the builtin embedder without any endpoint call"; the admin API test proves `groundingMode`/`embeddingMethod`/`embeddingModel` in a PUT payload are silently dropped while `smallTalkEnabled`/`kbMissMessage` still land. Full server suite **195 files / 1941 tests green** on Postgres 16.2; client production build green; client lint clean; release-sync OK at 2.0.0-dev.9.
+
+**خلاصهٔ فارسی:**
+
+### انتخابگر «سخت‌گیرانه/متعادل» حذف شد — داوری سخت‌گیرانه تنها قرارداد است
+
+- **گزارش میدانی**: با ورود داور CRAG که هر مدخل را از نظر «معنا» می‌سنجد، هر دو حالت سخت‌گیرانه و متعادل عملاً پاسخ‌های یکسان می‌دادند — همه‌چیز از همان لایهٔ داوری → پاسخ‌سازی (یا `[[KB_MISS]]` تأییدشده) می‌گذرد؛ پس انتخابگر دیگر کاری نمی‌کرد.
+- **پنل مدیریت**: منوی «حالت پاسخ‌گویی» حذف شد؛ ویرایشگر پیام «در منابع دانش نیست» همیشه نمایان است. کلید `groundingMode` از سطح پیکربندی کاملاً برداشته شده — ذخیره‌سازی نادیده‌اش می‌گیرد، API فیلترش می‌کند و یک مقدار «balanced» قدیمی در پیکربندی ذخیره‌شده دیگر هیچ خواننده‌ای ندارد؛ قرارداد پرامپت سخت‌گیرانه در کد ثابت شده و بازگشت به پاسخ‌گویی عمومی هوش مصنوعی ناممکن است.
+- **مسیرهای کد متعادل حذف شدند، نه فقط مخفی**: شاخه‌های balanced در ساخت پرامپت پاک شده‌اند، NOTE لایهٔ always-read همیشه قرارداد `[[KB_MISS]]` را می‌گوید، مسیرهای سریع پیام بی‌جواب بدون شرط اجرا می‌شوند و رکوردهای فعالیت دیگر `groundingMode` ندارند. کنترل سلام‌واحوال‌پرسی (`smallTalkEnabled`) دست مالک می‌ماند.
+
+### انتخابگر «روش embedding» حذف شد — برداری‌ساز داخلی تنها روش است
+
+- **پنل مدیریت**: منوی «روش embedding» و ورودی «مدل embedding» حذف شدند؛ تست اتصال حالا فقط گزارش می‌دهد که برداری‌ساز داخلی فعال است (بدون نقطهٔ پایانی خارجی، بدون هزینه).
+- **سرور**: کلیدهای `embeddingMethod`/`embeddingModel` از پیکربندی خارج شدند؛ `embedderTag()` ثابت (`builtin`) شده و کل مسیر `/embeddings` سرویس‌دهنده (با همهٔ خطاهایش: تایم‌اوت ۳۰ ثانیه، سقف بدنه، خطای احراز هویت) از `embedTexts` پاک شده. چهار پیش‌نیاز «پیکربندی سرویس‌دهنده» برای افزودن دانش حذف شد — ساخت مخزن دانش قبل از تنظیم سرویس‌دهندهٔ گفت‌وگو، حالا همیشه ممکن است.
+- **مهاجرت ۰۵۵ (`ai-knowledge-builtin-unify`)** — هر ردیفی که هنوز تگ `provider:*` یا `provider` یا NULL دارد، از «متن ذخیره‌شدهٔ خودش» با برداری‌ساز معنایی داخلی دوباره برداری و با تگ `builtin` یکسان می‌شود. استقراری که قبلاً برداری سرویس‌دهنده را انتخاب کرده بود بی‌دردسر ارتقا می‌یابد: نه آپلود مجدد، نه مخزن خالی، نه بازسازی دستی. ایدمپوتنت و پوشش‌داده‌شده با تست واقعی PG.
+- **بازیابی هرگز دو فضا را مخلوط نمی‌کند** — `rankByVector` فقط ردیف‌های تگ `builtin` را می‌خواند و سازگاری قدیمی با تگ `provider` حذف شده است.
+
+تست‌ها: مجموعهٔ کامل سرور **۱۹۵ فایل / ۱۹۴۱ تست سبز** روی Postgres 16.2؛ بیلد پروداکشن کلاینت سبز؛ lint کلاینت تمیز؛ verify-release-sync سبز روی 2.0.0-dev.9.
+
 ## 2.0.0-dev.8
 
 Field demand (Option A of the qragy study): «یک ماژول بساز که تمام فرایند پاسخگویی هوش مصنوعی و CRAG رو برعهده بگیره». The qragy reference project (AGPL — no code copied; CRAG itself is a published technique) runs a CORRECTIVE loop the assistant never had: retrieval candidates are judged BY MEANING, and when nothing usable is found the QUESTION is rewritten and re-searched instead of the assistant shrugging. This release builds that loop natively: a new `server/lib/crag.js` engine (pure, dependency-free, factory-injected) now owns relevance selection for every ticket turn and every panel test.

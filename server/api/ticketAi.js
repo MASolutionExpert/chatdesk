@@ -84,14 +84,11 @@ function registerTicketAiRoutes(app, deps) {
         "dailyLimitTimezone",
         "apiBaseUrl",
         "chatModel",
-        "embeddingMethod",
-        "embeddingModel",
         "similarityThreshold",
         "contextRows",
         "semanticRetrievalEnabled",
         "relevanceFloor",
         "systemPrompt",
-        "groundingMode",
         "smallTalkEnabled",
         "kbMissMessage",
       ]) {
@@ -237,7 +234,7 @@ function registerTicketAiRoutes(app, deps) {
   // ── Admin: BYOK provider tester (connection / auth / model checks) ────────
   //
   // Accepts the fields currently typed in the panel (base URL, API key,
-  // models, embedding method) as OVERRIDES so the owner can test a draft
+  // chat model) as OVERRIDES so the owner can test a draft
   // configuration without saving it first; absent fields fall back to the
   // stored config. Never throws for a bad provider — the checks carry the
   // results.
@@ -245,7 +242,7 @@ function registerTicketAiRoutes(app, deps) {
     try {
       const body = req.body || {};
       const overrides = {};
-      for (const key of ["apiBaseUrl", "apiKey", "chatModel", "embeddingModel", "embeddingMethod"]) {
+      for (const key of ["apiBaseUrl", "apiKey", "chatModel"]) {
         if (key in body && body[key] !== null && body[key] !== undefined) {
           overrides[key] = String(body[key]);
         }

@@ -643,17 +643,12 @@ export const admin = {
       systemPromptHint:
         "Always enforced, in every chat, with the highest priority. Directives live inside the AI prompt — treat them as customer-visible and never put secrets here.",
       systemPromptPlaceholder: "e.g. Always mention the return policy link…",
-      groundingLabel: "Answering mode",
-      groundingStrict: "Knowledge base only (strict RAG)",
-      groundingBalanced: "Knowledge base + general AI (balanced)",
-      groundingHint:
-        "Strict: the assistant answers only from your knowledge base — anything outside it gets the knowledge-miss message. Balanced: unmatched questions fall back to the model's own general knowledge.",
       smallTalkLabel: "Small-talk replies",
       smallTalkHint:
-        "Strict mode only: greetings and thanks still get a short friendly reply instead of the knowledge-miss message.",
+        "Greetings and thanks still get a short friendly reply instead of the knowledge-miss message.",
       kbMissLabel: "Knowledge-miss message",
       kbMissHint:
-        "Sent whenever the knowledge base has no answer (strict mode). The session stays open — the customer can request a human operator at any time.",
+        "Sent whenever the knowledge base has no answer. The session stays open — the customer can request a human operator at any time.",
       providerTitle: "AI provider (BYOK)",
       providerSubtitle:
         "Any OpenAI-compatible endpoint: OpenAI, OpenRouter, Groq, Ollama, LM Studio, vLLM… Requests go directly from this server to the endpoint you configure.",
@@ -664,12 +659,6 @@ export const admin = {
       apiKeyMissing: "No API key stored",
       apiKeyHint: "Stored server-side and never returned to the browser — only its last 4 characters are shown.",
       chatModelLabel: "Chat model",
-      embeddingMethodLabel: "Embedding method",
-      embeddingMethodBuiltin: "Built-in (local — no external service)",
-      embeddingMethodProvider: "Provider (OpenAI-compatible embeddings)",
-      embeddingMethodHint:
-        "Built-in embeds everything locally inside this server — no external service, works offline. Provider uses the /embeddings endpoint of your AI provider.",
-      embeddingModelLabel: "Embedding model",
       thresholdLabel: "Minimum similarity",
       thresholdHint:
         "The similarity above which a knowledge row counts as a direct match. Rows below it can still reach the model through semantic judging — this mainly controls the matched/unmatched reporting.",
@@ -1439,17 +1428,12 @@ export const admin = {
       systemPromptHint:
         "همیشه و در تمام چت‌ها با بالاترین اولویت اعمال می‌شود. دستورها داخل پرامپت هوش مصنوعی قرار می‌گیرند — هرگز رمز یا اطلاعات محرمانه اینجا ننویسید.",
       systemPromptPlaceholder: "مثلاً همیشه لینک سیاست بازگشت کالا را ذکر کن…",
-      groundingLabel: "حالت پاسخ‌گویی",
-      groundingStrict: "فقط مخزن دانش (RAG سخت‌گیرانه)",
-      groundingBalanced: "مخزن دانش + هوش مصنوعی عمومی (متعادل)",
-      groundingHint:
-        "سخت‌گیرانه: دستیار فقط از مخزن دانش پاسخ می‌دهد و هرچه خارج از آن باشد پیام «در منابع دانش نیست» می‌گیرد. متعادل: سؤال‌های بدون انطباق از دانش عمومی خود مدل پاسخ می‌گیرند.",
       smallTalkLabel: "پاسخ به سلام و احوال‌پرسی",
       smallTalkHint:
-        "فقط در حالت سخت‌گیرانه: سلام و تشکر همچنان پاسخ کوتاه و دوستانه می‌گیرند، نه پیام «در منابع دانش نیست».",
+        "سلام و تشکر همچنان پاسخ کوتاه و دوستانه می‌گیرند، نه پیام «در منابع دانش نیست».",
       kbMissLabel: "پیام «در منابع دانش نیست»",
       kbMissHint:
-        "هر گاه مخزن دانش پاسخی نداشت ارسال می‌شود (حالت سخت‌گیرانه). نشست باز می‌ماند و مشتری هر زمان می‌تواند اپراتور انسانی درخواست کند.",
+        "هر گاه مخزن دانش پاسخی نداشت ارسال می‌شود. نشست باز می‌ماند و مشتری هر زمان می‌تواند اپراتور انسانی درخواست کند.",
       providerTitle: "سرویس‌دهنده هوش مصنوعی (BYOK)",
       providerSubtitle:
         "هر نقطهٔ پایانی سازگار با OpenAI: OpenAI، OpenRouter، Groq، Ollama، LM Studio، vLLM… درخواست‌ها مستقیماً از این سرور به نقطهٔ پایانی تنظیم‌شده ارسال می‌شود.",
@@ -1460,12 +1444,6 @@ export const admin = {
       apiKeyMissing: "هیچ کلید API ذخیره نشده است",
       apiKeyHint: "کلید سمت سرور ذخیره می‌شود و هرگز به مرورگر بازنمی‌گردد — فقط ۴ کاراکتر آخر نمایش داده می‌شود.",
       chatModelLabel: "مدل گفت‌وگو",
-      embeddingMethodLabel: "روش embedding",
-      embeddingMethodBuiltin: "داخلی (محلی — بدون سرویس خارجی)",
-      embeddingMethodProvider: "سرویس‌دهنده (نقطهٔ پایانی embeddings سازگار با OpenAI)",
-      embeddingMethodHint:
-        "داخلی: همه‌چیز روی همین سرور و بدون هیچ سرویس خارجی برداری می‌شود، حتی آفلاین. سرویس‌دهنده: از نقطهٔ پایانی /embeddings هوش مصنوعی شما استفاده می‌کند.",
-      embeddingModelLabel: "مدل embedding",
       thresholdLabel: "حداقل شباهت",
       thresholdHint:
         "سطح شباهتی که بالای آن یک ردیف دانش انطباق مستقیم شمرده می‌شود. ردیف‌های زیر آن همچنان می‌توانند از مسیر داوری معنایی به مدل برسند — این مقدار عمدتاً گزارش «منطبق/نامنطبق» را کنترل می‌کند.",

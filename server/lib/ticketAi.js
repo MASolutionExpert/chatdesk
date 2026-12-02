@@ -29,8 +29,8 @@
  *       only with the calendar day in the owner's configured time zone —
  *       so closing and reopening the ticket cannot farm unlimited answers,
  *     - the ticket is referred or closed.
- *   A knowledge miss is NOT a session end: in the default STRICT grounding
- *   mode the customer receives the owner-configured knowledge-miss message
+ *   A knowledge miss is NOT a session end: the customer receives the
+ *   owner-configured knowledge-miss message
  *   ("this isn't in my knowledge sources — press request human support")
  *   and the session stays open until THEY press the button.
  *   A closed-then-reopened ticket starts a FRESH AI session (welcome again,
@@ -49,26 +49,23 @@
  *     `fetch()` against an OpenAI-compatible endpoint (BYOK — the owner
  *     pastes base URL + API key + chat model in the admin panel). Works with
  *     OpenAI, OpenRouter, Groq, Ollama, LM Studio, vLLM, …
- *   - EMBEDDINGS ARE BUILT IN: retrieval runs on the local SEMANTIC embedder
- *     (lib/localEmbedder.js — hashing-trick vectorizer over a Persian light
- *     stemmer + a curated support-domain concept space; in-process,
- *     deterministic, no external service, no embedding cost). An owner who
- *     PREFERS provider embeddings (e.g. a neural semantic model) can switch
- *     `embeddingMethod` to "provider"; rows are tagged with the embedder
- *     that produced them (migration 052) and the two never mix — stale rows
- *     are reported to the panel and can be rebuilt from stored text.
- *   - Minimal CRAG, owner-configurable (field-reported: a general-AI
- *     fallback answered "which organization's address?!" instead of
- *     admitting the knowledge base has no answer):
- *     `groundingMode "strict"` (default) — the knowledge base is the ONLY
- *     source; a real question it cannot answer gets the configurable
- *     knowledge-miss message (`kbMissMessage`), never a general-chatbot
- *     improvisation; greetings/small talk are answered naturally when
- *     `smallTalkEnabled` is on. `groundingMode "balanced"` keeps the
- *     general-knowledge fallback for owners who want it. In strict mode the
- *     model signals a knowledge gap with `[[KB_MISS]]`, which the service
- *     swaps for the template message (token-free, quota-free, session
- *     stays active).
+ *   - EMBEDDINGS ARE BUILT IN (and ONLY built in, since 2.0.0-dev.9):
+ *     retrieval runs on the local SEMANTIC embedder (lib/localEmbedder.js —
+ *     hashing-trick vectorizer over a Persian light stemmer + a curated
+ *     support-domain concept space; in-process, deterministic, no external
+ *     service, no embedding cost). The provider /embeddings path and its
+ *     admin selector were removed after the CRAG judge made them redundant
+ *     — one configured chat model is all the assistant ever needs.
+ *   - STRICT CRAG grounding, always on (the former strict/balanced selector
+ *     was removed in 2.0.0-dev.9: with the CRAG judge reading every
+ *     candidate, both modes produced the same answers, so only ONE contract
+ *     remains): the knowledge base is the ONLY source; a real question it
+ *     cannot answer gets the configurable knowledge-miss message
+ *     (`kbMissMessage`), never a general-chatbot improvisation;
+ *     greetings/small talk are answered naturally when `smallTalkEnabled`
+ *     is on. The model signals a knowledge gap with `[[KB_MISS]]`, which
+ *     the service swaps for the template message (token-free, quota-free,
+ *     session stays active).
  *   - The welcome message NEVER consumes AI tokens: it is posted directly
  *     from the configuration without any LLM call, and it is excluded from
  *     the quota (which counts real answers via `tickets.ai_replies`).
@@ -160,11 +157,6 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   apiBaseUrl: "https://api.openai.com/v1",
   apiKey: "",
   chatModel: "gpt-4o-mini",
-  // "builtin" (default) = the local, dependency-free embedder — no external
-  // embeddings service needed. "provider" = the OpenAI-compatible /embeddings
-  // endpoint below, for owners who want a true semantic embedding model.
-  embeddingMethod: "builtin",
-  embeddingModel: "text-embedding-3-small",
   // Minimum cosine similarity for a knowledge row to be used as context
   // (0..1). Below it the row is simply left out of the context — the
   // question still reaches the model (dev.5). Defaults are per embedder:
@@ -199,20 +191,9 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   cragEnabled: true,
   // Extra owner-written instructions appended to the system prompt.
   systemPrompt: "",
-  // CRAG answering mode (field-reported: the assistant behaved like a
-  // general chatbot — "which organization's address?!" — instead of
-  // admitting the knowledge base has no answer):
-  //   "strict"   — the knowledge base is the ONLY source. Greetings and
-  //                small talk are answered by the model (when
-  //                smallTalkEnabled), every real question that retrieval
-  //                cannot ground gets the kbMissMessage below. The session
-  //                STAYS ACTIVE — the customer decides to press the human
-  //                support button.
-  //   "balanced" — the dev.5/6 behavior: unmatched questions are answered
-  //                from the model's own general support knowledge.
-  groundingMode: "strict",
-  // Strict mode: greetings/thanks get a natural short reply instead of the
-  // knowledge-miss message.
+  // Greetings/thanks get a natural short reply instead of the
+  // knowledge-miss message (the former grounding-mode selector was removed
+  // in 2.0.0-dev.9 — CRAG strict grounding is now the ONLY contract).
   smallTalkEnabled: true,
   // The message posted (token-free template, no LLM rewriting) when strict
   // grounding finds no answer. Owner-editable in the admin panel.
@@ -321,8 +302,9 @@ function sanitizeConfig(raw) {
     .slice(0, 500);
   cfg.apiKey = String(src.apiKey ?? "").slice(0, 500);
   cfg.chatModel = String(src.chatModel ?? cfg.chatModel).trim().slice(0, 200);
-  cfg.embeddingMethod = src.embeddingMethod === "provider" ? "provider" : "builtin";
-  cfg.embeddingModel = String(src.embeddingModel ?? cfg.embeddingModel).trim().slice(0, 200);
+  // embeddingMethod/embeddingModel were REMOVED in 2.0.0-dev.9 (the CRAG
+  // judge made provider embeddings redundant). Keys present in old stored
+  // configs are simply ignored — the builtin embedder is the only embedder.
   cfg.similarityThreshold = clampNumber(src.similarityThreshold, 0, 0.95, cfg.similarityThreshold);
   cfg.contextRows = clampNumber(src.contextRows, 1, 12, cfg.contextRows);
   // undefined-aware: configs saved before these keys keep the defaults
@@ -344,10 +326,11 @@ function sanitizeConfig(raw) {
   if (cfg.dailyLimitTimezone && !isValidTimezone(cfg.dailyLimitTimezone)) {
     cfg.dailyLimitTimezone = "";
   }
-  // CRAG grounding. "strict" is the default — including for configs saved
-  // before this field existed (the owner demanded knowledge-base-only
-  // answers; a general-AI fallback must never sneak back in silently).
-  cfg.groundingMode = src.groundingMode === "balanced" ? "balanced" : "strict";
+  // groundingMode was REMOVED in 2.0.0-dev.9: with the CRAG judge reading
+  // every candidate, strict and balanced produced the same answers, so the
+  // selector is gone and STRICT grounding is the only contract. A stale
+  // "balanced" in an old stored config is ignored — it can never flip the
+  // behavior back to general-AI improvisation.
   // undefined-aware: an older stored config without the key keeps the
   // default (small talk allowed) instead of flipping it off.
   cfg.smallTalkEnabled =
@@ -357,22 +340,21 @@ function sanitizeConfig(raw) {
 }
 
 function isConfigured(cfg) {
-  // The CHAT provider is always required. The embeddings endpoint is only
-  // required when the owner opted out of the built-in local embedder —
-  // with "builtin" the knowledge base needs nothing external.
-  if (!cfg.apiBaseUrl || !cfg.apiKey || !cfg.chatModel) return false;
-  if (cfg.embeddingMethod === "provider") return Boolean(cfg.embeddingModel);
-  return true;
+  // Only the CHAT provider is required — the builtin embedder needs nothing
+  // external (the former provider-embeddings requirement was removed with
+  // the embeddingMethod selector in 2.0.0-dev.9).
+  return Boolean(cfg.apiBaseUrl && cfg.apiKey && cfg.chatModel);
 }
 
-// Identity of the embedder that produced/will produce a vector. Retrieval
-// never mixes vectors across embedders (dimensions and semantics differ);
-// rows tagged differently are reported as stale and can be rebuilt from
+// Identity of the embedder that produced/will produce a vector. Since
+// 2.0.0-dev.9 the builtin embedder is the ONLY embedder — the tag is a
+// constant. The function stays exported because knowledgeStats, the
+// rebuild path and tests speak in tags; rows tagged differently (provider-
+// era rows, or bare-NULL tags from before migration 052) are reported as
+// stale, re-embedded automatically by migration 055 and rebuildable from
 // their stored text.
-export function embedderTag(cfg) {
-  return cfg.embeddingMethod === "provider"
-    ? `provider:${cfg.embeddingModel}`
-    : BUILTIN_EMBEDDER_TAG;
+export function embedderTag(_cfg) {
+  return BUILTIN_EMBEDDER_TAG;
 }
 
 export function createTicketAiService(deps) {
@@ -664,64 +646,15 @@ export function createTicketAiService(deps) {
 
   // ── Embeddings + cosine ranking (the whole "vector DB") ──────────────────
   //
-  // Two embedders behind one function:
-  //   - "builtin": the local hashing-trick vectorizer (lib/localEmbedder.js)
-  //     — synchronous, in-process, deterministic, ZERO external calls. This
-  //     is the default, so retrieval and knowledge ingestion work with
-  //     nothing but the chat model configured.
-  //   - "provider": the BYOK OpenAI-compatible /embeddings endpoint, for
-  //     owners who prefer a true semantic embedding model.
-  async function embedTexts(texts, cfg) {
-    if (cfg.embeddingMethod !== "provider") {
-      return (texts || []).map((t) => builtinEmbed(t));
-    }
-    const url = `${cfg.apiBaseUrl}/embeddings`;
-    const controller = new AbortController();
-    // The deadline covers the WHOLE round-trip — headers AND body. Clearing
-    // the timer after the headers used to let a slow/hostile provider hold
-    // the connection open forever while `response.json()` waited (field
-    // review: the typing indicator stuck and the AI turn never settled).
-    const timer = setTimeout(() => controller.abort(), 30000);
-    let response;
-    let payload;
-    try {
-      response = await doFetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cfg.apiKey}`,
-        },
-        body: JSON.stringify({ model: cfg.embeddingModel, input: texts }),
-        signal: controller.signal,
-      });
-      payload = await readJsonLimited(response);
-    } catch (e) {
-      const wrapped = new Error(
-        e?.name === "AbortError"
-          ? "Embedding request timed out."
-          : `Embedding request failed: ${e?.message || e}`,
-      );
-      wrapped.status = e?.name === "AbortError" ? 504 : 502;
-      throw wrapped;
-    } finally {
-      clearTimeout(timer);
-    }
-    if (!response.ok) {
-      const message = payload?.error?.message || `Embedding API error (HTTP ${response.status}).`;
-      const wrapped = new Error(String(message).slice(0, 300));
-      wrapped.status = response.status === 401 || response.status === 403 ? 400 : 502;
-      throw wrapped;
-    }
-    const vectors = (payload?.data || [])
-      .slice()
-      .sort((a, b) => (a.index || 0) - (b.index || 0))
-      .map((d) => d?.embedding);
-    if (!vectors.length || vectors.some((v) => !Array.isArray(v) || !v.length)) {
-      const wrapped = new Error("Embedding API returned no usable vectors.");
-      wrapped.status = 502;
-      throw wrapped;
-    }
-    return vectors;
+  // ONE embedder since 2.0.0-dev.9: the builtin local vectorizer
+  // (lib/localEmbedder.js) — synchronous, in-process, deterministic, ZERO
+  // external calls. Retrieval and knowledge ingestion work with nothing
+  // but the chat model configured. (The former "provider" /embeddings
+  // path was removed with its admin selector — the CRAG judge made it
+  // redundant, and one embedder means one vector space that can never be
+  // mixed or go stale by a model switch.)
+  async function embedTexts(texts) {
+    return (texts || []).map((t) => builtinEmbed(t));
   }
 
   // Read a JSON body under the SAME abort deadline as the headers, with a
@@ -809,35 +742,17 @@ export function createTicketAiService(deps) {
   // it directly for its corrective re-search rounds.
   async function rankByVector(question, cfg) {
     const tag = embedderTag(cfg);
-    // The query vector comes first: its dimension decides which legacy
-    // rows are comparable.
-    const queryVector = (await embedTexts([question], cfg))[0];
-    const dims = Array.isArray(queryVector) ? queryVector.length : null;
+    // The query vector comes first — everything below compares against it.
+    const queryVector = (await embedTexts([question]))[0];
 
-    // Only rows the CURRENT embedder can compare are fetched — and only
-    // id + embedding for scoring. The full texts are loaded afterwards,
-    // for the top-k rows only, instead of dragging every row's text and
-    // vector across the wire on every customer message.
-    //
-    // Legacy compatibility (migration 052 backfill): rows tagged bare
-    // 'provider' predate per-model tags. They are treated as matching the
-    // current provider embedder when the dimensions agree, so switching
-    // embedding models/keys no longer silently blanks the knowledge base
-    // until a manual rebuild (field review).
-    const legacyProviderTag = tag.startsWith("provider:") ? "provider" : null;
+    // ONE embedder = ONE comparable space. Only builtin-tagged rows are
+    // fetched; provider-era rows are re-embedded by migration 055 (and the
+    // panel's rebuild button), never compared cross-space — comparing a
+    // builtin query vector to a provider vector would be meaningless noise.
     let rows;
-    if (legacyProviderTag && dims) {
-      rows = await awaitMaybe(
-        dbGetAll(
-          "SELECT id, embedding, embedder, dimensions FROM ai_knowledge WHERE embedder = ? OR (embedder = ? AND dimensions = ?)",
-          [tag, legacyProviderTag, dims],
-        ),
-      );
-    } else {
-      rows = await awaitMaybe(
-        dbGetAll("SELECT id, embedding, embedder FROM ai_knowledge WHERE embedder = ?", [tag]),
-      );
-    }
+    rows = await awaitMaybe(
+      dbGetAll("SELECT id, embedding, embedder FROM ai_knowledge WHERE embedder = ?", [tag]),
+    );
     const candidates = rows || [];
     if (!candidates.length) {
       // Distinguish "no rows at all" from "rows exist under another
@@ -846,12 +761,11 @@ export function createTicketAiService(deps) {
         dbGetRow("SELECT COUNT(*) AS n FROM ai_knowledge"),
       );
       // Stale = rows the current embedder can never compare: bare-NULL
-      // tags, or any tag that is neither the current one nor the legacy
-      // bare-'provider' tag a provider embedder may still hydrate.
+      // tags, or any tag that is not the builtin one (provider-era rows).
       const staleRow = await awaitMaybe(
         dbGetRow(
-          "SELECT COUNT(*) AS n FROM ai_knowledge WHERE embedder IS NULL OR (embedder <> ? AND ? IS NULL)",
-          [tag, legacyProviderTag],
+          "SELECT COUNT(*) AS n FROM ai_knowledge WHERE embedder IS NULL OR embedder <> ?",
+          [tag],
         ),
       );
       return {
@@ -1224,7 +1138,6 @@ export function createTicketAiService(deps) {
   }
 
   function buildSystemPrompt(cfg, { hasKnowledge = true } = {}) {
-    const strict = cfg.groundingMode !== "balanced";
     const parts = ["You are the AI support assistant inside an organization's ticket system."];
     // ORGANIZATION DIRECTIVES come FIRST and are the highest authority
     // (owner-reported: instructions written in the "extra instructions"
@@ -1248,41 +1161,25 @@ export function createTicketAiService(deps) {
       // the customer's actual question in natural wording, never reciting
       // an entry or exposing the knowledge-base machinery.
       parts.push(
-        strict
-          ? `SUPPORT KNOWLEDGE below is the organization's knowledge — your ONLY factual source. Find the entry that truly answers the user's question, then COMPOSE the reply yourself: answer the user's ACTUAL question directly, conversationally and in your own natural wording (a question about opening hours gets the hours, not the recited entry). Combine several entries when the question spans them. NEVER copy an entry verbatim, never recite it as a document, never quote it, and never mention "knowledge base", "sources", "entries" or "documents" — the user must feel they are talking to a knowledgeable person. If the SUPPORT KNOWLEDGE does not contain what is needed to answer, reply with exactly ${KB_MISS_MARKER} (and nothing else) — never improvise from your own general knowledge.`
-          : "SUPPORT KNOWLEDGE below is the organization's knowledge — ground every factual claim in it, but COMPOSE the reply yourself: answer the user's actual question directly, conversationally and in your own wording; never copy an entry verbatim and never mention the knowledge base or its entries. Never invent facts, never give procedural guesses.",
+        `SUPPORT KNOWLEDGE below is the organization's knowledge — your ONLY factual source. Find the entry that truly answers the user's question, then COMPOSE the reply yourself: answer the user's ACTUAL question directly, conversationally and in your own natural wording (a question about opening hours gets the hours, not the recited entry). Combine several entries when the question spans them. NEVER copy an entry verbatim, never recite it as a document, never quote it, and never mention "knowledge base", "sources", "entries" or "documents" — the user must feel they are talking to a knowledgeable person. If the SUPPORT KNOWLEDGE does not contain what is needed to answer, reply with exactly ${KB_MISS_MARKER} (and nothing else) — never improvise from your own general knowledge.`,
       );
     } else {
       parts.push(
-        strict
-          ? cfg.smallTalkEnabled
-            ? `No knowledge-base entry matched this message. If it is small talk — a greeting, a thank-you, a farewell — reply briefly and warmly in the user's language and invite them to ask their question. For ANY actual question or request reply with exactly ${KB_MISS_MARKER} and nothing else; never answer from your own general knowledge.`
-            : `No knowledge-base entry matched this message. Reply with exactly ${KB_MISS_MARKER} and nothing else; never answer from your own general knowledge.`
-          : "No knowledge-base entry matched this question — answer from your own general support knowledge, plainly and safely; never invent account-specific facts (orders, payments, balances, credentials).",
+        cfg.smallTalkEnabled
+          ? `No knowledge-base entry matched this message. If it is small talk — a greeting, a thank-you, a farewell — reply briefly and warmly in the user's language and invite them to ask their question. For ANY actual question or request reply with exactly ${KB_MISS_MARKER} and nothing else; never answer from your own general knowledge.`
+          : `No knowledge-base entry matched this message. Reply with exactly ${KB_MISS_MARKER} and nothing else; never answer from your own general knowledge.`,
       );
     }
-    if (strict) {
-      // Strict mode: escalation is ONLY the customer's explicit request for
-      // a human. "I don't know" is expressed with [[KB_MISS]] — the service
-      // posts the owner's knowledge-miss message and keeps the session open
-      // (the customer presses the human-support button when they want it).
-      parts.push(
-        `Respond with exactly ${ESCALATE_MARKER} as the FIRST line ONLY if the user explicitly asks to talk to a human operator/support agent. When you do, follow it with one short polite sentence in the user's language saying a human support operator will take over.`,
-      );
-      parts.push(
-        "Always write in the same language the user wrote in (Persian users get Persian answers) and stay concise.",
-      );
-    } else {
-      // Balanced mode keeps the anti-duck contract: hand-off is a LAST
-      // resort, not a reflex — broadly-worded triggers made the assistant
-      // duck almost every real support question (field-reported).
-      parts.push(
-        `Respond with exactly ${ESCALATE_MARKER} as the FIRST line ONLY if the user explicitly asks to talk to a human operator/support agent, or you truly cannot give any useful answer to their message. When you do, follow it with one short polite sentence in the user's language saying a human support operator will take over.`,
-      );
-      parts.push(
-        "In every other case answer directly, in the same language the user wrote in (Persian users get Persian answers). Be concise and helpful; if you are missing a detail, say what you do know and ask a clarifying question instead of escalating.",
-      );
-    }
+    // Escalation is ONLY the customer's explicit request for a human. "I
+    // don't know" is expressed with [[KB_MISS]] — the service posts the
+    // owner's knowledge-miss message and keeps the session open (the
+    // customer presses the human-support button when they want it).
+    parts.push(
+      `Respond with exactly ${ESCALATE_MARKER} as the FIRST line ONLY if the user explicitly asks to talk to a human operator/support agent. When you do, follow it with one short polite sentence in the user's language saying a human support operator will take over.`,
+    );
+    parts.push(
+      "Always write in the same language the user wrote in (Persian users get Persian answers) and stay concise.",
+    );
     return parts.join("\n").trim();
   }
 
@@ -1291,8 +1188,8 @@ export function createTicketAiService(deps) {
   // reports how the entries were selected: "threshold" (cleared the lexical
   // gate), "recovery" (inside the semantic-recovery band) or "always" (the
   // always-read tier — nothing cleared any gate, so the closest entries go
-  // out with an explicit judge-by-meaning note; the refusal contract stays
-  // per grounding mode: [[KB_MISS]] strict, own knowledge balanced).
+  // out with an explicit judge-by-meaning note; the refusal contract is
+  // ALWAYS strict: [[KB_MISS]] or nothing).
   function buildKnowledgePrompt(cfg, contextHits, tier = "threshold") {
     if (!contextHits.length) return buildSystemPrompt(cfg, { hasKnowledge: false });
     const base = buildSystemPrompt(cfg);
@@ -1300,10 +1197,7 @@ export function createTicketAiService(deps) {
       .map((h, i) => `[${i + 1}] ${h.text}`)
       .join("\n\n")}`;
     if (tier !== "always") return `${base}\n\n${block}`;
-    const note =
-      cfg.groundingMode === "balanced"
-        ? "NOTE: No knowledge entry clearly matched this message. The entries below are the closest matches found in the knowledge base — judge them by MEANING: answer from whichever genuinely fits, composed in your own wording; if none fits, answer from your own general support knowledge."
-        : `NOTE: No knowledge entry clearly matched this message. The entries below are the closest matches found in the knowledge base — judge them by MEANING. If one truly answers the user's question, answer from it, composed in your own wording; if none genuinely fits, do NOT stretch them — reply with exactly ${KB_MISS_MARKER} and nothing else.`;
+    const note = `NOTE: No knowledge entry clearly matched this message. The entries below are the closest matches found in the knowledge base — judge them by MEANING. If one truly answers the user's question, answer from it, composed in your own wording; if none genuinely fits, do NOT stretch them — reply with exactly ${KB_MISS_MARKER} and nothing else.`;
     return `${base}\n\n${note}\n\n${block}`;
   }
 
@@ -1681,7 +1575,6 @@ export function createTicketAiService(deps) {
       // by meaning — rerank + verdicts in one call).
       retrievalTier,
       crag: selection.crag,
-      groundingMode: cfg.groundingMode === "balanced" ? "balanced" : "strict",
       reply: escalated
         ? cleaned
         : kbMiss
@@ -1994,8 +1887,6 @@ export function createTicketAiService(deps) {
         error: result?.error || trace.error || null,
         tier: trace.tier || null,
         contextHits: typeof trace.contextHits === "number" ? trace.contextHits : null,
-        groundingMode: trace.groundingMode || null,
-        embeddingMethod: trace.embeddingMethod || null,
         latencyMs: Date.now() - startedAt,
       });
       if (!result?.handled) {
@@ -2009,8 +1900,6 @@ export function createTicketAiService(deps) {
   async function executeCustomerTurn({ chatId, user, text, startSession = false, messageId = null }, trace = {}) {
     try {
       const cfg = await loadConfig();
-      trace.groundingMode = cfg.groundingMode;
-      trace.embeddingMethod = cfg.embeddingMethod;
       if (!cfg.enabled) return { handled: false, reason: "disabled" };
 
       const state = await getAiState(chatId);
@@ -2126,17 +2015,19 @@ export function createTicketAiService(deps) {
           retrieval = { hits: [], emptyKnowledgeBase: false, bestScore: 0, error: true };
         }
 
-        const strict = cfg.groundingMode !== "balanced";
+        // STRICT grounding is the only contract (the strict/balanced
+        // selector was removed in 2.0.0-dev.9 — with the CRAG judge reading
+        // every candidate, both modes produced the same answers).
 
-        // FREE knowledge-miss fast path (strict mode only), checked BEFORE
-        // any paid call: a thread that already produced KB_MISS_STREAK_LIMIT
-        // misses in a row gets the token-free template directly — zero
-        // further spend (CRAG judge calls included) until a real answer or
-        // a human reply resets the streak.
+        // FREE knowledge-miss fast path, checked BEFORE any paid call: a
+        // thread that already produced KB_MISS_STREAK_LIMIT misses in a row
+        // gets the token-free template directly — zero further spend (CRAG
+        // judge calls included) until a real answer or a human reply resets
+        // the streak.
         const kbMissText =
           (cfg.kbMissMessage && cfg.kbMissMessage.trim()) ||
           DEFAULT_TICKET_AI_CONFIG.kbMissMessage;
-        if (strict && (Number(missStreaks.get(chatId)) || 0) >= KB_MISS_STREAK_LIMIT) {
+        if ((Number(missStreaks.get(chatId)) || 0) >= KB_MISS_STREAK_LIMIT) {
           const stillActive = await awaitMaybe(isAiSessionStillActive(chatId));
           if (!stillActive) return { handled: false, reason: "session_ended" };
           await postAiMessage(chatId, aiUser, kbMissText);
@@ -2177,7 +2068,7 @@ export function createTicketAiService(deps) {
         // nothing and post the template directly. With small talk on the
         // model must still judge whether this is a greeting, so the call
         // happens (bounded by the daily cap + the miss-streak guard above).
-        if (strict && !selection.hasVerifiedHits && !contextHits.length && !cfg.smallTalkEnabled) {
+        if (!selection.hasVerifiedHits && !contextHits.length && !cfg.smallTalkEnabled) {
           const stillActive = await awaitMaybe(isAiSessionStillActive(chatId));
           if (!stillActive) return { handled: false, reason: "session_ended" };
           await postAiMessage(chatId, aiUser, kbMissText);
@@ -2413,15 +2304,9 @@ export function createTicketAiService(deps) {
    *                 otherwise text
    */
   async function ingestFile({ filename, buffer, mimeType }) {
-    const cfg = await loadConfig();
-    // Only the "provider" embedding path needs the BYOK endpoint; the
-    // built-in embedder works with nothing configured at all — owners can
+    // The builtin embedder needs nothing configured at all — owners can
     // build their knowledge base BEFORE choosing a chat provider.
-    if (cfg.embeddingMethod === "provider" && !isConfigured(cfg)) {
-      const e = new Error("AI provider must be configured before ingesting knowledge (an embedding model is required).");
-      e.status = 400;
-      throw e;
-    }
+    const cfg = await loadConfig();
     const name = String(filename || "knowledge.txt");
     const ext = (name.split(".").pop() || "").toLowerCase();
     const text = buffer.toString("utf8").replace(/^\uFEFF/, "");
@@ -2478,7 +2363,7 @@ export function createTicketAiService(deps) {
     const qaTotal = qaPairs.length;
     const embeddedDimension = await (async () => {
       // One probe embedding fixes the vector dimensionality for this batch.
-      const vectors = await embedTexts(["dimension probe"], cfg);
+      const vectors = await embedTexts(["dimension probe"]);
       return vectors[0].length;
     })();
 
@@ -2498,7 +2383,6 @@ export function createTicketAiService(deps) {
       vectorCache.clear();
       const vectors = await embedTexts(
         qaPairs.map((p) => `${p.question}\n${p.answer.slice(0, 400)}`),
-        cfg,
       );
       for (let i = 0; i < qaPairs.length; i += 1) {
         await assertKnowledgeNotFull();
@@ -2519,7 +2403,7 @@ export function createTicketAiService(deps) {
       if (chunks.length) {
         await awaitMaybe(dbRun("DELETE FROM ai_knowledge WHERE title = ?", [name]));
         vectorCache.clear();
-        const vectors = await embedTexts(chunks.slice(0, 400), cfg);
+        const vectors = await embedTexts(chunks.slice(0, 400));
         for (let i = 0; i < chunks.slice(0, 400).length; i += 1) {
           await assertKnowledgeNotFull();
           await insertKnowledgeRow({
@@ -2544,12 +2428,8 @@ export function createTicketAiService(deps) {
   }
 
   async function ingestQaPair({ question, answer }) {
+    // The builtin embedder needs nothing configured at all.
     const cfg = await loadConfig();
-    if (cfg.embeddingMethod === "provider" && !isConfigured(cfg)) {
-      const e = new Error("AI provider must be configured before adding knowledge (an embedding model is required).");
-      e.status = 400;
-      throw e;
-    }
     const q = String(question || "").trim().slice(0, 2000);
     const a = String(answer || "").trim().slice(0, 8000);
     if (!q || !a) {
@@ -2557,7 +2437,7 @@ export function createTicketAiService(deps) {
       e.status = 400;
       throw e;
     }
-    const [vector] = await embedTexts([`${q}\n${a.slice(0, 400)}`], cfg);
+    const [vector] = await embedTexts([`${q}\n${a.slice(0, 400)}`]);
     await assertKnowledgeNotFull();
     const id = await insertKnowledgeRow({
       kind: "qa",
@@ -2579,11 +2459,6 @@ export function createTicketAiService(deps) {
    */
   async function updateKnowledgeItem(id, { question, answer, content } = {}) {
     const cfg = await loadConfig();
-    if (cfg.embeddingMethod === "provider" && !isConfigured(cfg)) {
-      const e = new Error("AI provider must be configured before editing knowledge (an embedding model is required).");
-      e.status = 400;
-      throw e;
-    }
     const row = await getKnowledgeItem(id);
     if (!row) {
       const e = new Error("Knowledge entry not found.");
@@ -2613,7 +2488,7 @@ export function createTicketAiService(deps) {
       await awaitMaybe(dbRun("UPDATE ai_knowledge SET content = ? WHERE id = ?", [c, row.id]));
       text = `${row.title || ""}\n${c}`;
     }
-    const [vector] = await embedTexts([text], cfg);
+    const [vector] = await embedTexts([text]);
     await awaitMaybe(
       dbRun(
         "UPDATE ai_knowledge SET embedding = ?, dimensions = ?, embedder = ? WHERE id = ?",
@@ -2632,11 +2507,6 @@ export function createTicketAiService(deps) {
    */
   async function rebuildEmbeddings() {
     const cfg = await loadConfig();
-    if (cfg.embeddingMethod === "provider" && !isConfigured(cfg)) {
-      const e = new Error("AI provider must be configured before rebuilding embeddings (an embedding model is required).");
-      e.status = 400;
-      throw e;
-    }
     const rows = await awaitMaybe(
       dbGetAll("SELECT id, kind, question, answer, title, content FROM ai_knowledge"),
     );
@@ -2650,7 +2520,7 @@ export function createTicketAiService(deps) {
           ? `${r.question || ""}\n${(r.answer || "").slice(0, 400)}`
           : `${r.title || ""}\n${r.content || ""}`,
       );
-      const vectors = await embedTexts(texts, cfg);
+      const vectors = await embedTexts(texts);
       for (let j = 0; j < batch.length; j += 1) {
         await awaitMaybe(
           dbRun(
@@ -2716,7 +2586,7 @@ export function createTicketAiService(deps) {
     // A provider that was never even filled in: report clearly, don't fetch.
     if (!cfg.apiBaseUrl) {
       push("connection", false, "No base URL configured.");
-      return { checks, allOk: false, embeddingMethod: cfg.embeddingMethod };
+      return { checks, allOk: false };
     }
 
     // 1+2. Connection + auth in one probe: GET /models authenticates AND
@@ -2775,7 +2645,7 @@ export function createTicketAiService(deps) {
     }
 
     if (!reachable) {
-      return { checks, allOk: false, embeddingMethod: cfg.embeddingMethod };
+      return { checks, allOk: false };
     }
 
     // 3. Chat model: a real 1-token completion — the only honest proof the
@@ -2804,31 +2674,16 @@ export function createTicketAiService(deps) {
       });
     }
 
-    // 4. Embeddings: only meaningful for the provider path. With the
-    // built-in embedder the knowledge base needs no endpoint at all.
-    if (cfg.embeddingMethod === "provider") {
-      const t2 = Date.now();
-      try {
-        await embedTexts(["connection test"], cfg);
-        push("embedding_model", true, `Embedding model "${cfg.embeddingModel}" returned a vector.`, Date.now() - t2, {
-          model: cfg.embeddingModel,
-        });
-      } catch (e) {
-        push("embedding_model", false, `Embedding model "${cfg.embeddingModel}" failed: ${e?.message || e}`, Date.now() - t2, {
-          model: cfg.embeddingModel,
-        });
-      }
-    } else {
-      push("embedding_model", true, "Built-in local embedder — no external endpoint needed.", 0, {
-        model: "builtin",
-        skipped: true,
-      });
-    }
+    // 4. Embeddings: the built-in embedder needs no endpoint at all — the
+    // check row stays so the panel's results table keeps its shape.
+    push("embedding_model", true, "Built-in local embedder — no external endpoint needed.", 0, {
+      model: "builtin",
+      skipped: true,
+    });
 
     return {
       checks,
       allOk: checks.every((c) => c.ok),
-      embeddingMethod: cfg.embeddingMethod,
       chatModel: cfg.chatModel,
     };
   }
