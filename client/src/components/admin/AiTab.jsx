@@ -1046,6 +1046,14 @@ export default function AiTab() {
                     })}
                   </span>
                 ) : null}
+                {testResult.crag?.ran ? (
+                  <span
+                    className="rounded-full bg-violet-100 px-2 py-0.5 font-semibold text-violet-700 dark:bg-violet-500/20 dark:text-violet-300"
+                    title={t("admin.ai.testCragHint")}
+                  >
+                    CRAG{testResult.crag.rewrites ? ` +${testResult.crag.rewrites}` : ""}
+                  </span>
+                ) : null}
               </div>
               {testResult.staleRows > 0 ? (
                 <p
@@ -1078,6 +1086,20 @@ export default function AiTab() {
                       <span className="min-w-0 flex-1 truncate" {...dirAuto(s.question || s.title)}>
                         {s.kind === "qa" ? s.question : s.title}
                       </span>
+                      {s.verdict ? (
+                        <span
+                          className={`shrink-0 rounded-full px-1.5 py-0.5 font-semibold ${
+                            s.verdict === "RELEVANT"
+                              ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                              : s.verdict === "PARTIAL"
+                                ? "bg-orange-100 text-orange-700 dark:bg-orange-500/20 dark:text-orange-300"
+                                : "bg-slate-200 text-slate-500 dark:bg-white/10 dark:text-slate-400"
+                          }`}
+                          title={t("admin.ai.testCragHint")}
+                        >
+                          {s.verdict}
+                        </span>
+                      ) : null}
                       <span className="shrink-0 tabular-nums">{Number(s.score).toFixed(3)}</span>
                     </li>
                   ))}

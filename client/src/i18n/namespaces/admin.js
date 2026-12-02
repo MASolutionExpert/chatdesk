@@ -708,6 +708,7 @@ export const admin = {
         "{count} knowledge entries were embedded by a different method and are invisible to retrieval — use “Rebuild embeddings” below.",
       testLatency: "{ms} ms",
       testBestScore: "best similarity {score}",
+      testCragHint: "CRAG: the entries were judged BY MEANING by the model (rerank + verdicts in one call); +N = the query was rewritten and re-searched N times.",
       testReason: {
         answered: "A grounded answer was produced from the knowledge base.",
         answered_recovered: "No row cleared the lexical gate — the nearest knowledge rows were offered to the model and it judged them by meaning.",
@@ -1503,6 +1504,7 @@ export const admin = {
         "{count} مدخل دانش با روش دیگری embed شده‌اند و برای بازیابی دیده‌نشدنی‌اند — از «بازسازی embeddingها» در پایین استفاده کنید.",
       testLatency: "{ms} میلی‌ثانیه",
       testBestScore: "بیشترین شباهت {score}",
+      testCragHint: "CRAG: مدخل‌ها از نظر «معنا» توسط خود مدل داوری شده‌اند (رتبه‌بندی مجدد + حکم در یک فراخوانی)؛ ‎+N یعنی پرسش N بار بازنویسی و دوباره جست‌وجو شده است.",
       testReason: {
         answered: "پاسخ مستند از مخزن دانش تولید شد.",
         answered_recovered: "هیچ ردیفی آستانهٔ واژگانی را رد نکرد — نزدیک‌ترین ردیف‌های دانش به مدل داده شدند و مدل از نظر معنایی داوری کرد.",

@@ -1816,12 +1816,18 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.3)", () =>
     expect(aiMessages[0].body).toContain("در منابع دانش من تعریف نشده است");
   });
 
-  test("questions under the relevance floor still reach the model (always-read tier) — the spend is real but bounded", async () => {
+  test("questions under the relevance floor are VERIFIED by the CRAG judge — the miss is real but the spend stays bounded", async () => {
     let llmCalls = 0;
     const { svc } = await configuredService({
       fetchOpts: {
-        reply: () => {
+        reply: (body) => {
           llmCalls += 1;
+          const sys = String(body?.messages?.[0]?.content || "");
+          // The CRAG judge call: the single always-tier candidate does NOT
+          // answer a pricing question — verdict IRRELEVANT.
+          if (sys.includes("relevance judge")) {
+            return '[{"index": 0, "verdict": "IRRELEVANT", "score": 0.05}]';
+          }
           return "[[KB_MISS]]";
         },
       },
@@ -1836,19 +1842,25 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.3)", () =>
       user: { id: "customer-1", username: "alice", role: "user" },
       text: "قیمت‌ها چقدر است؟", // measured cosine 0.00 — below the 0.12 floor
     });
-    // The always-read tier (dev.5): the model READ the closest entries,
-    // judged them unfit by meaning and refused — a real call, not a blind
-    // template. The spend is bounded by the miss-streak guard afterwards.
+    // CRAG (dev.8): the judge READ the closest entries, judged them unfit
+    // BY MEANING, and the verified miss is posted token-free — the answer
+    // call never happens. The rewrite round is skipped too: the judge has
+    // seen every comparable row, so a rewritten query cannot find more.
     expect(result.reason).toBe("kb_miss");
     expect(llmCalls).toBe(1);
   });
 
-  test("the miss-streak guard still bounds the semantic path", async () => {
+  test("the miss-streak guard still bounds the CRAG path (judge + answer both count)", async () => {
     let llmCalls = 0;
     const { svc, calls } = await configuredService({
       fetchOpts: {
-        reply: () => {
+        reply: (body) => {
           llmCalls += 1;
+          const sys = String(body?.messages?.[0]?.content || "");
+          // The judge CONFIRMS the opening-hours entry answers the question.
+          if (sys.includes("relevance judge")) {
+            return '[{"index": 0, "verdict": "RELEVANT", "score": 0.95}]';
+          }
           return "[[KB_MISS]]";
         },
       },
@@ -1863,9 +1875,11 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.3)", () =>
         user: { id: "customer-1", username: "alice", role: "user" },
         text: "چه ساعاتی هستید؟", // semantic lexical pass — the streak guard still applies
       });
-      // The first two turns spend a real call (a lexical hit exists);
-      // the third one crosses the streak limit.
-      expect(llmCalls).toBe(Math.min(round, 3));
+      // Each of the first three turns spends TWO real calls (the judge
+      // verifies the entry, then the grounded answer call refuses via
+      // [[KB_MISS]] — the model's own refusal overrides the judge); the
+      // streak counts misses, so it trips AFTER the third miss.
+      expect(llmCalls).toBe(2 * Math.min(round, 3));
       if (round === 3) expect(r.reason).toBe("kb_miss_streak");
     }
     const llmAfterStreak = llmCalls;
@@ -1874,8 +1888,8 @@ describe("two-tier semantic retrieval — the real-RAG fix (2.0.0-dev.3)", () =>
       user: { id: "customer-1", username: "alice", role: "user" },
       text: "چه ساعاتی هستید؟",
     });
-    // The streak guard fires BEFORE any provider spend — even though a
-    // lexical (semantic-gate) candidate exists.
+    // The streak guard fires BEFORE any provider spend — even the CRAG
+    // judge call is suppressed once the streak is hot.
     expect(fourth.reason).toBe("kb_miss_streak");
     expect(llmCalls).toBe(llmAfterStreak);
     expect((await svc.getAiState("chat-1")).active).toBe(true);
@@ -2219,5 +2233,79 @@ describe("real-pipeline wiring — index.js must pass every dep the service need
     ]) {
       expect(wiringMatch[1]).toContain(name);
     }
+  });
+});
+
+describe("CRAG selection — the corrective loop is wired end-to-end (2.0.0-dev.8)", () => {
+  test("dryRun reports the judge's verdicts and the 'crag' tier on a confirmed hit", async () => {
+    let judgeCalls = 0;
+    const { svc } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const sys = String(body?.messages?.[0]?.content || "");
+          if (sys.includes("relevance judge")) {
+            judgeCalls += 1;
+            return '[{"index":0,"verdict":"RELEVANT","score":0.93}]';
+          }
+          return "پاسخ از مخزن: ساعت کاری ۸ تا ۱۴ است.";
+        },
+      },
+    });
+    await svc.ingestQaPair({ question: "ساعت کاری", answer: "۸ تا ۱۴" });
+    const result = await svc.dryRun("چه ساعاتی هستید؟");
+    expect(judgeCalls).toBe(1);
+    expect(result.retrievalTier).toBe("crag");
+    expect(result.crag).toMatchObject({ ran: true, rewrites: 0 });
+    expect(result.sources).toHaveLength(1);
+    expect(result.sources[0].verdict).toBe("RELEVANT");
+    expect(result.sources[0].judgeScore).toBe(0.93);
+    expect(result.reason).toBe("answered");
+    expect(result.reply).toContain("ساعت کاری ۸ تا ۱۴");
+  });
+
+  test("a broken judge (non-JSON) degrades to the legacy always-read tier — never to silence", async () => {
+    let judgeCalls = 0;
+    const { svc } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const sys = String(body?.messages?.[0]?.content || "");
+          if (sys.includes("relevance judge")) {
+            judgeCalls += 1;
+            return "not-json-at-all";
+          }
+          return "پاسخ از مخزن: ساعت کاری ۸ تا ۱۴ است.";
+        },
+      },
+    });
+    await svc.ingestQaPair({ question: "ساعت کاری", answer: "۸ تا ۱۴" });
+    const result = await svc.dryRun("چه ساعاتی هستید؟");
+    expect(judgeCalls).toBe(1);
+    // The builtin semantic embedder clears the lexical gate for the
+    // synonym question, so the legacy fallback tier is "threshold".
+    expect(result.retrievalTier).toBe("threshold");
+    expect(result.crag).toEqual({ ran: false, failed: true });
+    expect(result.sources[0].verdict).toBeNull();
+    expect(result.reason).toBe("answered");
+    expect(result.reply).toContain("ساعت کاری ۸ تا ۱۴");
+  });
+
+  test("cragEnabled:false restores the pure legacy selection — the judge is never called", async () => {
+    let judgeCalls = 0;
+    const { svc } = await configuredService({
+      fetchOpts: {
+        reply: (body) => {
+          const sys = String(body?.messages?.[0]?.content || "");
+          if (sys.includes("relevance judge")) judgeCalls += 1;
+          return "پاسخ از مخزن: ساعت کاری ۸ تا ۱۴ است.";
+        },
+      },
+    });
+    await svc.saveConfig({ cragEnabled: false });
+    await svc.ingestQaPair({ question: "ساعت کاری", answer: "۸ تا ۱۴" });
+    const result = await svc.dryRun("چه ساعاتی هستید؟");
+    expect(judgeCalls).toBe(0);
+    expect(result.retrievalTier).toBe("threshold");
+    expect(result.crag).toBeNull();
+    expect(result.reason).toBe("answered");
   });
 });

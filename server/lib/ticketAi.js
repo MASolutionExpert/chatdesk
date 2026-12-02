@@ -87,6 +87,20 @@
 // ── Config (app_settings KV blob, same pattern as branding) ────────────────
 
 import { builtinEmbed, BUILTIN_EMBEDDER_TAG } from "./localEmbedder.js";
+// CRAG engine (2.0.0-dev.8): RRF fusion, the LLM relevance judge and the
+// corrective rewrite loop — see lib/crag.js. The judge fuses qragy-style
+// reranking and CRAG evaluation into ONE provider call; the loop rewrites
+// the query and re-searches when nothing usable was found (max 2 rewrites).
+import {
+  CRAG_POOL_SIZE,
+  buildJudgeMessages,
+  buildRewriteMessages,
+  lexicalScore,
+  parseJudgeReply,
+  parseRewriteReply,
+  rrfFuse,
+  runCragLoop,
+} from "./crag.js";
 
 export const TICKET_AI_CONFIG_KEY = "ticket_ai_config";
 export const AI_USERNAME = "ai-assistant";
@@ -177,6 +191,12 @@ export const DEFAULT_TICKET_AI_CONFIG = {
   // questions stay ≤ 0.11 — 0.12 separates them. Provider embeddings can
   // lower it freely.
   relevanceFloor: 0.12,
+  // CRAG selection (2.0.0-dev.8): the retrieval candidates are fused with a
+  // lexical ranking (RRF), then judged by the LLM BY MEANING (one call =
+  // rerank scores + RELEVANT/PARTIAL/IRRELEVANT verdicts); when nothing
+  // usable is found the query is rewritten and re-searched (max 2 rounds).
+  // Off = the legacy tier selection (threshold / recovery / always-read).
+  cragEnabled: true,
   // Extra owner-written instructions appended to the system prompt.
   systemPrompt: "",
   // CRAG answering mode (field-reported: the assistant behaved like a
@@ -312,6 +332,10 @@ function sanitizeConfig(raw) {
       ? cfg.semanticRetrievalEnabled
       : Boolean(src.semanticRetrievalEnabled);
   cfg.relevanceFloor = clampNumber(src.relevanceFloor, 0, 0.9, cfg.relevanceFloor);
+  // undefined-aware like semanticRetrievalEnabled: configs saved before
+  // this key keep CRAG ON instead of silently losing the corrective loop.
+  cfg.cragEnabled =
+    src.cragEnabled === undefined ? cfg.cragEnabled : Boolean(src.cragEnabled);
   cfg.systemPrompt = String(src.systemPrompt ?? "").slice(0, 4000);
   // Daily-cap day boundary. An invalid IANA name would make
   // Intl.DateTimeFormat throw at answer time, so it is validated here and
@@ -778,7 +802,12 @@ export function createTicketAiService(deps) {
     return vector;
   }
 
-  async function retrieve(question, cfg) {
+  // ── Vector ranking (CRAG + legacy tiers share one ranking pass) ──────────
+
+  // Cosine-ranks every row the CURRENT embedder can compare. The public
+  // retrieve() below builds the legacy tiers from this; the CRAG loop uses
+  // it directly for its corrective re-search rounds.
+  async function rankByVector(question, cfg) {
     const tag = embedderTag(cfg);
     // The query vector comes first: its dimension decides which legacy
     // rows are comparable.
@@ -826,12 +855,11 @@ export function createTicketAiService(deps) {
         ),
       );
       return {
-        hits: [],
-        nearCandidates: [],
-        alwaysCandidates: [],
+        ranked: [],
         emptyKnowledgeBase: Number(totalRow?.n || 0) === 0,
         totalRows: Number(totalRow?.n || 0),
         staleRows: Number(staleRow?.n || 0),
+        bestScore: 0,
       };
     }
 
@@ -842,7 +870,59 @@ export function createTicketAiService(deps) {
       scored.push({ id: row.id, score: cosineSimilarity(queryVector, vector) });
     }
     scored.sort((a, b) => b.score - a.score);
-    const top = scored.slice(
+    // Bound the ranking handed to consumers (the tier builder uses the
+    // head; the CRAG re-search needs no more than its pool).
+    return {
+      ranked: scored.slice(0, 100),
+      emptyKnowledgeBase: false,
+      totalRows: candidates.length,
+      staleRows: 0,
+      bestScore: scored.length ? scored[0].score : 0,
+    };
+  }
+
+  // Hydrate ranked ids into full candidates ({row, score, text}) — one
+  // chunked IN pass, shared by the legacy tier builder and the CRAG pool.
+  async function hydrateCandidates(ranked) {
+    const ids = ranked.map((h) => h.id);
+    const textById = new Map();
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = ids.slice(i, i + 100);
+      const placeholders = batch.map(() => "?").join(",");
+      const textRows = await awaitMaybe(
+        dbGetAll(
+          `SELECT id, kind, question, answer, title, content FROM ai_knowledge WHERE id IN (${placeholders})`,
+          batch,
+        ),
+      );
+      for (const r of textRows || []) textById.set(r.id, r);
+    }
+    const buildHit = (h) => {
+      const row = textById.get(h.id);
+      if (!row) return null;
+      const text =
+        row.kind === "qa"
+          ? `${row.question || ""}\n${(row.answer || "").slice(0, 400)}`
+          : `${row.title || ""}\n${row.content || ""}`;
+      return { row, score: h.score, text };
+    };
+    return ranked.map(buildHit).filter(Boolean);
+  }
+
+  async function retrieve(question, cfg) {
+    const ranking = await rankByVector(question, cfg);
+    if (ranking.emptyKnowledgeBase || !ranking.ranked.length) {
+      return {
+        hits: [],
+        nearCandidates: [],
+        alwaysCandidates: [],
+        emptyKnowledgeBase: Boolean(ranking.emptyKnowledgeBase),
+        totalRows: Number(ranking.totalRows || 0),
+        staleRows: Number(ranking.staleRows || 0),
+        bestScore: Number(ranking.bestScore || 0),
+      };
+    }
+    const top = ranking.ranked.slice(
       0,
       Math.max(1, cfg.contextRows, RETRIEVAL_SEMANTIC_CANDIDATES),
     );
@@ -874,43 +954,247 @@ export function createTicketAiService(deps) {
         hits: [],
         nearCandidates: [],
         alwaysCandidates: [],
-        bestScore: scored.length ? scored[0].score : 0,
-        totalRows: candidates.length,
+        bestScore: ranking.bestScore,
+        totalRows: ranking.totalRows,
         staleRows: 0,
       };
     }
-    // Hydrate the winners' texts by id (chunked IN clause) — lexical hits,
-    // semantic candidates and the always-read tier hydrate in ONE pass.
-    const textById = new Map();
-    const ids = [...new Set([...passing, ...near, ...always].map((h) => h.id))];
-    for (let i = 0; i < ids.length; i += 100) {
-      const batch = ids.slice(i, i + 100);
-      const placeholders = batch.map(() => "?").join(",");
-      const textRows = await awaitMaybe(
-        dbGetAll(
-          `SELECT id, kind, question, answer, title, content FROM ai_knowledge WHERE id IN (${placeholders})`,
-          batch,
-        ),
-      );
-      for (const r of textRows || []) textById.set(r.id, r);
+    // Hydrate the winners' texts by id — lexical hits, semantic candidates
+    // and the always-read tier hydrate in ONE pass.
+    const hydratedById = new Map();
+    for (const h of await hydrateCandidates([
+      ...new Map(
+        [...passing, ...near, ...always].map((h) => [h.id, h]),
+      ).values(),
+    ])) {
+      hydratedById.set(String(h.row.id), h);
     }
-    const buildHit = (h) => {
-      const row = textById.get(h.id);
-      if (!row) return null;
-      const text =
-        row.kind === "qa"
-          ? `${row.question || ""}\n${(row.answer || "").slice(0, 400)}`
-          : `${row.title || ""}\n${row.content || ""}`;
-      return { row, score: h.score, text };
-    };
+    const pick = (list) =>
+      list.map((h) => hydratedById.get(String(h.id))).filter(Boolean);
     return {
       emptyKnowledgeBase: false,
-      hits: passing.map(buildHit).filter(Boolean),
-      nearCandidates: near.map(buildHit).filter(Boolean),
-      alwaysCandidates: always.map(buildHit).filter(Boolean),
-      bestScore: scored.length ? scored[0].score : 0,
-      totalRows: candidates.length,
+      hits: pick(passing),
+      nearCandidates: pick(near),
+      alwaysCandidates: pick(always),
+      bestScore: ranking.bestScore,
+      totalRows: ranking.totalRows,
       staleRows: 0,
+    };
+  }
+
+  // ── CRAG selection (2.0.0-dev.8) ──────────────────────────────────────────
+
+  // Shared context selector for the live pipeline and the panel dry-run:
+  // when CRAG is on, the retrieval tiers become CANDIDATES — RRF-fused with
+  // a lexical ranking, judged by the LLM by MEANING (one call = rerank +
+  // verdicts), and if nothing usable is found the query is rewritten and
+  // re-searched. The legacy tier selection stays the fallback whenever the
+  // judge is unavailable (provider error, parse failure) — a broken CRAG
+  // degrades to the pre-CRAG behavior, never to silence.
+  async function selectContext(question, cfg, retrieval) {
+    const hits =
+      !retrieval.error && Array.isArray(retrieval.hits) ? retrieval.hits : [];
+    const nearCandidates =
+      !retrieval.error && Array.isArray(retrieval.nearCandidates)
+        ? retrieval.nearCandidates
+        : [];
+    const alwaysCandidates =
+      !retrieval.error && Array.isArray(retrieval.alwaysCandidates)
+        ? retrieval.alwaysCandidates
+        : [];
+    const semanticRecovered =
+      !hits.length &&
+      cfg.semanticRetrievalEnabled !== false &&
+      nearCandidates.length > 0;
+    const alwaysOffered =
+      !hits.length &&
+      !semanticRecovered &&
+      cfg.semanticRetrievalEnabled !== false &&
+      alwaysCandidates.length > 0;
+    const legacyContext = hits.length
+      ? hits
+      : semanticRecovered
+        ? nearCandidates
+        : alwaysOffered
+          ? alwaysCandidates
+          : [];
+    const legacyTier = hits.length
+      ? "threshold"
+      : semanticRecovered
+        ? "recovery"
+        : alwaysOffered
+          ? "always"
+          : "none";
+
+    // CRAG off (owner toggle, semantic-retrieval off = the pure lexical
+    // gate contract, or a retrieval error): the legacy tiers decide alone.
+    const cragOn =
+      cfg.cragEnabled !== false &&
+      cfg.semanticRetrievalEnabled !== false &&
+      !retrieval.error;
+    if (!cragOn) {
+      return {
+        contextHits: legacyContext,
+        tier: legacyTier,
+        crag: null,
+        hits,
+        semanticRecovered,
+        alwaysOffered,
+        hasVerifiedHits: hits.length > 0,
+      };
+    }
+
+    // Round-0 pool: the tier candidates themselves (deduped by id, capped).
+    // Every hydrated hit the loop ever sees is registered in hitById so the
+    // final selection can map judged ids back to full rows.
+    const hitById = new Map();
+    const register = (h) => {
+      if (!h?.row) return null;
+      const entry = { id: String(h.row.id), text: h.text, score: h.score, row: h.row };
+      hitById.set(entry.id, h);
+      return entry;
+    };
+    // Entries the judge rejected are never re-offered in a rewrite round.
+    const rejectedIds = new Set();
+    // FUSE the vector ranking with an independent lexical ranking (RRF):
+    // the embedder proves semantic neighborhood, the words prove overlap —
+    // an entry one ranking buried can still win the fusion, and the fused
+    // order decides which entries make the judged pool when it overflows.
+    const fuse = (entries, query) => {
+      const vectorRanking = entries
+        .slice()
+        .sort((a, b) => b.score - a.score)
+        .map((e) => e.id);
+      const lexicalRanking = entries
+        .slice()
+        .sort(
+          (a, b) =>
+            lexicalScore(query, b.text) - lexicalScore(query, a.text),
+        )
+        .map((e) => e.id);
+      const fused = rrfFuse([vectorRanking, lexicalRanking]);
+      const byId = new Map(entries.map((e) => [e.id, e]));
+      return fused
+        .map((f) => byId.get(f.id))
+        .filter(Boolean);
+    };
+
+    const poolEntries = [];
+    const seenIds = new Set();
+    for (const h of [
+      ...legacyContext,
+      ...hits,
+      ...nearCandidates,
+      ...alwaysCandidates,
+    ]) {
+      const entry = register(h);
+      if (entry && !seenIds.has(entry.id)) {
+        seenIds.add(entry.id);
+        poolEntries.push(entry);
+      }
+    }
+    const pool = fuse(poolEntries, question);
+
+    const searchFn = async (query, round) => {
+      if (round === 0) return pool.slice(0, CRAG_POOL_SIZE);
+      // Corrective round: fresh vector ranking for the REWRITTEN query.
+      const ranking = await rankByVector(query, cfg);
+      const ranked = (ranking.ranked || []).filter(
+        (h) => !rejectedIds.has(String(h.id)),
+      );
+      const fresh = (
+        await hydrateCandidates(ranked.slice(0, CRAG_POOL_SIZE))
+      )
+        .map((h) => register(h))
+        .filter(Boolean);
+      return fuse(fresh, query).slice(0, CRAG_POOL_SIZE);
+    };
+    const judgeFn = async (query, candidates) => {
+      const reply = await chatCompletion(
+        buildJudgeMessages(query, candidates),
+        cfg,
+        { maxTokens: 500, temperature: 0 },
+      );
+      const parsed = parseJudgeReply(reply, candidates.length);
+      if (!parsed) return null;
+      const judged = parsed.map((p, i) => ({
+        id: candidates[i].id,
+        verdict: p.verdict,
+        score: p.score,
+      }));
+      for (const j of judged) {
+        if (j.verdict === "IRRELEVANT") rejectedIds.add(String(j.id));
+      }
+      return judged;
+    };
+    const rewriteFn = async (query) => {
+      const raw = await chatCompletion(buildRewriteMessages(query), cfg, {
+        maxTokens: 200,
+        temperature: 0,
+      });
+      return parseRewriteReply(raw, query);
+    };
+
+    // Rows the current embedder can compare — the judge's universe. Used by
+    // the spend guard: when every comparable row has been judged, a rewrite
+    // round cannot find anything new and is never paid for.
+    const comparableRows = Math.max(
+      0,
+      Number(retrieval.totalRows || 0) ||
+        (poolEntries.length ? poolEntries.length : 0),
+    );
+    const moreFn = () => comparableRows - rejectedIds.size > 0;
+
+    const loop = await runCragLoop({
+      question,
+      search: searchFn,
+      judge: judgeFn,
+      rewrite: rewriteFn,
+      more: moreFn,
+      log: (...a) => info("[crag]", ...a),
+    });
+
+    if (!loop.ok) {
+      // Judge/search failed before any verdict: legacy tiers take over so
+      // the always-read contract survives a broken judge.
+      return {
+        contextHits: legacyContext,
+        tier: legacyTier,
+        crag: { ran: false, failed: true },
+        hits,
+        semanticRecovered,
+        alwaysOffered,
+        hasVerifiedHits: hits.length > 0,
+      };
+    }
+
+    const contextHits = loop.hits
+      .map((j) => {
+        const h = hitById.get(String(j.id));
+        if (!h) return null;
+        return { ...h, verdict: j.verdict, judgeScore: j.score };
+      })
+      .filter(Boolean)
+      .slice(0, cfg.contextRows);
+    const summary = loop.rounds
+      .map((r, i) => `r${i}:${r.usable}/${r.judged}`)
+      .join(", ");
+    return {
+      contextHits,
+      // Honest tier: "crag" means the JUDGE read the candidates and made
+      // the selection (or verified the miss) — provenance the panel can
+      // distinguish from the blind cosine tiers.
+      tier: "crag",
+      crag: {
+        ran: true,
+        rewrites: loop.rewrites,
+        rounds: loop.rounds,
+        summary,
+      },
+      hits,
+      semanticRecovered,
+      alwaysOffered,
+      hasVerifiedHits: contextHits.length > 0,
     };
   }
 
@@ -1023,7 +1307,7 @@ export function createTicketAiService(deps) {
     return `${base}\n\n${note}\n\n${block}`;
   }
 
-  async function chatCompletion(messages, cfg) {
+  async function chatCompletion(messages, cfg, { maxTokens = 700, temperature = 0.3 } = {}) {
     const url = `${cfg.apiBaseUrl}/chat/completions`;
     const controller = new AbortController();
     // Deadline covers headers AND body (see embedTexts).
@@ -1040,8 +1324,8 @@ export function createTicketAiService(deps) {
         body: JSON.stringify({
           model: cfg.chatModel,
           messages,
-          temperature: 0.3,
-          max_tokens: 700,
+          temperature,
+          max_tokens: maxTokens,
         }),
         signal: controller.signal,
       });
@@ -1361,44 +1645,16 @@ export function createTicketAiService(deps) {
     }
     const startedAt = Date.now();
     const retrieval = await retrieve(String(question || "").slice(0, 4000), cfg);
-    // Below-threshold / empty knowledge no longer escalates by itself — the
-    // question goes to the model WITHOUT the knowledge context; only the
-    // model's own [[ESCALATE]] judgment reports an escalation here.
-    const hits = Array.isArray(retrieval.hits) ? retrieval.hits : [];
-    // Two-tier semantic retrieval, mirrored from the live pipeline: nothing
-    // passed the lexical threshold, but rows in the recovery band exist —
-    // they go to the model as SUPPORT KNOWLEDGE and IT judges them by
-    // meaning ([[KB_MISS]] if none fits). Reported honestly as
-    // semanticRecovered so the panel never fakes a green "matched" state.
-    const nearCandidates = Array.isArray(retrieval.nearCandidates)
-      ? retrieval.nearCandidates
-      : [];
-    const alwaysCandidates = Array.isArray(retrieval.alwaysCandidates)
-      ? retrieval.alwaysCandidates
-      : [];
-    const semanticRecovered =
-      !hits.length &&
-      cfg.semanticRetrievalEnabled !== false &&
-      nearCandidates.length > 0;
-    // ALWAYS-READ tier: nothing cleared any gate, but comparable rows exist —
-    // the closest ones still go to the model so it READS the knowledge base
-    // and judges by meaning instead of answering blind.
-    const alwaysOffered =
-      !hits.length && !semanticRecovered && alwaysCandidates.length > 0;
-    const contextHits = hits.length
-      ? hits
-      : semanticRecovered
-        ? nearCandidates
-        : alwaysOffered
-          ? alwaysCandidates
-          : [];
-    const retrievalTier = hits.length
-      ? "threshold"
-      : semanticRecovered
-        ? "recovery"
-        : alwaysOffered
-          ? "always"
-          : "none";
+    // CRAG selection (dev.8): RRF fusion + the LLM relevance judge + the
+    // corrective rewrite loop. Falls back to the legacy tier selection
+    // whenever the judge is unavailable — see selectContext.
+    const selection = await selectContext(
+      String(question || "").slice(0, 4000),
+      cfg,
+      retrieval,
+    );
+    const contextHits = selection.contextHits;
+    const retrievalTier = selection.tier;
     const systemContent = buildKnowledgePrompt(cfg, contextHits, retrievalTier);
     const reply = await chatCompletion(
       [
@@ -1418,11 +1674,13 @@ export function createTicketAiService(deps) {
     return {
       escalated,
       kbMiss,
-      semanticRecovered,
+      semanticRecovered: selection.semanticRecovered,
       // Panel provenance: how the offered entries were selected —
-      // "threshold" (lexical gate), "recovery" (semantic band) or "always"
-      // (the always-read tier: the model READ the closest entries).
+      // "threshold" (lexical gate), "recovery" (semantic band), "always"
+      // (the always-read tier) or "crag" (the judge CONFIRMED the entries
+      // by meaning — rerank + verdicts in one call).
       retrievalTier,
+      crag: selection.crag,
       groundingMode: cfg.groundingMode === "balanced" ? "balanced" : "strict",
       reply: escalated
         ? cleaned
@@ -1435,8 +1693,14 @@ export function createTicketAiService(deps) {
         question: h.row.question || null,
         score: Number(h.score.toFixed(4)),
         // Honest provenance: a recovered source did NOT pass the lexical
-        // threshold — the model judged it relevant by meaning.
-        recovered: !hits.includes(h),
+        // threshold — it was judged relevant by meaning (the model's own
+        // verdict in the always tier, the judge's verdict under CRAG).
+        recovered: !selection.hits.some(
+          (x) => String(x.row?.id) === String(h.row.id),
+        ),
+        // CRAG provenance: the judge's own verdict for this entry.
+        verdict: h.verdict || null,
+        judgeScore: typeof h.judgeScore === "number" ? Number(h.judgeScore.toFixed(3)) : null,
       })),
       bestScore: retrieval.bestScore ?? 0,
       // Embedder provenance for the panel: which engine embedded the query,
@@ -1449,9 +1713,9 @@ export function createTicketAiService(deps) {
         ? "model_escalated"
         : kbMiss
           ? "kb_miss"
-          : hits.length
+          : selection.hasVerifiedHits
             ? "answered"
-            : semanticRecovered || alwaysOffered
+            : retrievalTier === "recovery" || retrievalTier === "always"
               ? "answered_recovered"
               : "answered_general",
     };
@@ -1862,72 +2126,16 @@ export function createTicketAiService(deps) {
           retrieval = { hits: [], emptyKnowledgeBase: false, bestScore: 0, error: true };
         }
 
-        const hits =
-          !retrieval.error && Array.isArray(retrieval.hits) ? retrieval.hits : [];
-        const nearCandidates =
-          !retrieval.error && Array.isArray(retrieval.nearCandidates)
-            ? retrieval.nearCandidates
-            : [];
-        const alwaysCandidates =
-          !retrieval.error && Array.isArray(retrieval.alwaysCandidates)
-            ? retrieval.alwaysCandidates
-            : [];
         const strict = cfg.groundingMode !== "balanced";
 
-        // Two-tier semantic retrieval: when NOTHING passes the lexical
-        // threshold, the low-floor candidates still go to the model as the
-        // SUPPORT KNOWLEDGE context. The embedder only proves word overlap —
-        // «چه ساعاتی هستید؟» and «ساعت کاری: ۸ تا ۱۴» share almost nothing on
-        // the surface — so the MODEL judges the candidates by MEANING: it
-        // answers from whichever genuinely fits and signals [[KB_MISS]]
-        // (the existing strict contract) when none does. The [[KB_MISS]]
-        // handling below keeps the miss quota-free and bounded either way.
-        const semanticRecovered =
-          !hits.length &&
-          cfg.semanticRetrievalEnabled !== false &&
-          nearCandidates.length > 0;
-        // ALWAYS-READ tier (field demand): the assistant must READ the
-        // knowledge base on every question — when nothing clears any gate
-        // but comparable rows exist, the closest entries still go to the
-        // model with a judge-by-meaning note, so it never answers blind.
-        const alwaysOffered =
-          !hits.length &&
-          !semanticRecovered &&
-          cfg.semanticRetrievalEnabled !== false &&
-          alwaysCandidates.length > 0;
-        const contextHits = hits.length
-          ? hits
-          : semanticRecovered
-            ? nearCandidates
-            : alwaysOffered
-              ? alwaysCandidates
-              : [];
-        const contextTier = hits.length
-          ? "threshold"
-          : semanticRecovered
-            ? "recovery"
-            : alwaysOffered
-              ? "always"
-              : "none";
-        trace.tier = contextTier;
-        trace.contextHits = contextHits.length;
-        trace.bestScore = Number(retrieval.bestScore || 0);
-        trace.staleRows = Number(retrieval.staleRows || 0);
-        trace.kbRows = Number(retrieval.totalRows || 0);
-
-        // FREE knowledge-miss fast path (strict mode only): when retrieval
-        // found NOTHING and small talk is off, the model could only ever
-        // reply [[KB_MISS]] — so spend nothing and post the template
-        // directly. With small talk on the model must still judge whether
-        // this is a greeting, so the call happens (and is bounded by the
-        // daily cap + the miss-streak guard below).
+        // FREE knowledge-miss fast path (strict mode only), checked BEFORE
+        // any paid call: a thread that already produced KB_MISS_STREAK_LIMIT
+        // misses in a row gets the token-free template directly — zero
+        // further spend (CRAG judge calls included) until a real answer or
+        // a human reply resets the streak.
         const kbMissText =
           (cfg.kbMissMessage && cfg.kbMissMessage.trim()) ||
           DEFAULT_TICKET_AI_CONFIG.kbMissMessage;
-        // Consecutive-miss guard, checked BEFORE the provider call: a
-        // thread that already produced KB_MISS_STREAK_LIMIT misses in a row
-        // gets the token-free template directly — zero further spend until
-        // a real answer or a human reply resets the streak.
         if (strict && (Number(missStreaks.get(chatId)) || 0) >= KB_MISS_STREAK_LIMIT) {
           const stillActive = await awaitMaybe(isAiSessionStillActive(chatId));
           if (!stillActive) return { handled: false, reason: "session_ended" };
@@ -1935,7 +2143,41 @@ export function createTicketAiService(deps) {
           bumpMissStreak(chatId);
           return { handled: true, escalated: false, reason: "kb_miss_streak" };
         }
-        if (strict && !hits.length && !contextHits.length && !cfg.smallTalkEnabled) {
+
+        // CRAG selection (dev.8): the retrieval tiers become candidates —
+        // RRF-fused with a lexical ranking, judged by the LLM BY MEANING
+        // (one call = rerank + RELEVANT/PARTIAL/IRRELEVANT verdicts), and
+        // when nothing usable is found the query is rewritten and
+        // re-searched (bounded by the miss-streak guard + quotas below).
+        // The judge IS the "always-read" contract made stronger: the model
+        // still READS every candidate — it just reads them ONCE in a
+        // focused judging call instead of twice (judge + answer). A failed
+        // judge degrades to the legacy tier selection, never to silence.
+        const selection = await selectContext(question, cfg, retrieval);
+        const contextHits = selection.contextHits;
+        const contextTier = selection.tier;
+        trace.tier = contextTier;
+        trace.contextHits = contextHits.length;
+        trace.crag = selection.crag
+          ? {
+              ran: selection.crag.ran,
+              failed: Boolean(selection.crag.failed),
+              rewrites: selection.crag.rewrites || 0,
+              summary: selection.crag.summary || null,
+            }
+          : null;
+        trace.bestScore = Number(retrieval.bestScore || 0);
+        trace.staleRows = Number(retrieval.staleRows || 0);
+        trace.kbRows = Number(retrieval.totalRows || 0);
+
+        // FREE knowledge-miss fast path (strict mode only): when selection
+        // verified NOTHING usable — retrieval found nothing, or the CRAG
+        // judge read every candidate and rejected them all — and small talk
+        // is off, the model could only ever reply [[KB_MISS]], so spend
+        // nothing and post the template directly. With small talk on the
+        // model must still judge whether this is a greeting, so the call
+        // happens (bounded by the daily cap + the miss-streak guard above).
+        if (strict && !selection.hasVerifiedHits && !contextHits.length && !cfg.smallTalkEnabled) {
           const stillActive = await awaitMaybe(isAiSessionStillActive(chatId));
           if (!stillActive) return { handled: false, reason: "session_ended" };
           await postAiMessage(chatId, aiUser, kbMissText);
@@ -2030,9 +2272,9 @@ export function createTicketAiService(deps) {
           return {
             handled: true,
             escalated: false,
-            reason: hits.length
+            reason: selection.hasVerifiedHits
               ? "answered"
-              : semanticRecovered || alwaysOffered
+              : contextTier === "recovery" || contextTier === "always"
                 ? "answered_recovered"
                 : "answered_general",
           };
