@@ -127,6 +127,13 @@ export default function AiTab() {
   const [knowledge, setKnowledge] = useState([]);
   const [qaQuestion, setQaQuestion] = useState("");
   const [qaAnswer, setQaAnswer] = useState("");
+  // Review S7: department scope for new knowledge. "" = GLOBAL (every
+  // ticket); otherwise the entry is retrievable only for that department's
+  // tickets. The selectors hide entirely when no departments exist.
+  const [qaDepartment, setQaDepartment] = useState("");
+  const [fileDepartment, setFileDepartment] = useState("");
+  const [testDepartment, setTestDepartment] = useState("");
+  const [departments, setDepartments] = useState([]);
   const [ingesting, setIngesting] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState(null);
@@ -140,7 +147,7 @@ export default function AiTab() {
   const [providerTest, setProviderTest] = useState(null);
   // Knowledge edit modal: holds the FULL row fetched from the server.
   const [editing, setEditing] = useState(null);
-  const [editDraft, setEditDraft] = useState({ question: "", answer: "", content: "" });
+  const [editDraft, setEditDraft] = useState({ question: "", answer: "", content: "", departmentId: "" });
   const [editLoading, setEditLoading] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
@@ -219,14 +226,27 @@ export default function AiTab() {
     }
   }, []);
 
+  // Review S7: the department list for the knowledge-scope selectors.
+  // Best-effort: no departments (or a failed load) simply hides the scope
+  // selectors and every entry stays global.
+  const fetchDepartments = useCallback(async () => {
+    try {
+      const data = await api.get("/api/departments");
+      setDepartments(Array.isArray(data?.departments) ? data.departments : []);
+    } catch {
+      setDepartments([]);
+    }
+  }, []);
+
   useEffect(() => {
     fetchConfig();
     fetchKnowledge();
     fetchTurns();
+    fetchDepartments();
     return () => {
       if (toastRef.current) clearTimeout(toastRef.current);
     };
-  }, [fetchConfig, fetchKnowledge, fetchTurns]);
+  }, [fetchConfig, fetchKnowledge, fetchTurns, fetchDepartments]);
 
   const patchConfig = (key, value) => {
     setConfig((prev) => ({ ...prev, [key]: value }));
@@ -367,6 +387,8 @@ export default function AiTab() {
         question: data.item?.question ?? "",
         answer: data.item?.answer ?? "",
         content: data.item?.content ?? "",
+        departmentId:
+          data.item?.departmentId != null ? String(data.item.departmentId) : "",
       });
     } catch {
       // fall back to editing from the (truncated) preview fields
@@ -374,6 +396,7 @@ export default function AiTab() {
         question: item.question ?? "",
         answer: item.answerPreview ?? "",
         content: item.contentPreview ?? "",
+        departmentId: item.departmentId != null ? String(item.departmentId) : "",
       });
       flash(t("admin.ai.editFullLoadFailed"), "error");
     } finally {
@@ -393,10 +416,20 @@ export default function AiTab() {
     }
     setSavingEdit(true);
     try {
+      // Review S7: departmentId is always part of the PUT payload (null =
+      // back to global) — the modal select is the single source of truth.
+      const departmentPatch = {
+        departmentId:
+          editDraft.departmentId === "" ? null : Number(editDraft.departmentId),
+      };
       const body =
         editing.kind === "qa"
-          ? { question: editDraft.question.trim(), answer: editDraft.answer.trim() }
-          : { content: editDraft.content };
+          ? {
+              question: editDraft.question.trim(),
+              answer: editDraft.answer.trim(),
+              ...departmentPatch,
+            }
+          : { content: editDraft.content, ...departmentPatch };
       const res = await api.put(
         `/api/admin/ticket-ai/knowledge/${encodeURIComponent(editing.id)}`,
         body,
@@ -439,6 +472,7 @@ export default function AiTab() {
       await api.post("/api/admin/ticket-ai/knowledge/qa", {
         question: qaQuestion.trim(),
         answer: qaAnswer.trim(),
+        departmentId: qaDepartment === "" ? null : Number(qaDepartment),
       });
       setQaQuestion("");
       setQaAnswer("");
@@ -457,6 +491,7 @@ export default function AiTab() {
     try {
       const form = new FormData();
       form.append("file", file);
+      if (fileDepartment !== "") form.append("departmentId", fileDepartment);
       const res = await fetch("/api/admin/ticket-ai/knowledge/file", {
         method: "POST",
         body: form,
@@ -508,6 +543,7 @@ export default function AiTab() {
     try {
       const res = await api.post("/api/admin/ticket-ai/test", {
         question: testQuestion.trim(),
+        departmentId: testDepartment === "" ? null : Number(testDepartment),
       });
       const data = await parseJsonResponse(res, t("admin.ai.testFailed"));
       setTestResult(data);
@@ -537,6 +573,36 @@ export default function AiTab() {
 
   const enabled = Boolean(config?.enabled);
   const dirAuto = (value) => ({ dir: /[\u0600-\u06FF]/.test(String(value || "")) ? "rtl" : "ltr" });
+  // Review S7: department scope. Shared select body for the ingest forms,
+  // the edit modal and the pipeline test; hidden entirely when the
+  // deployment has no departments (then every entry is global, as before).
+  const departmentNameOf = (id) => {
+    const dep = departments.find((d) => String(d.id) === String(id));
+    return dep?.name || `#${id}`;
+  };
+  const renderDepartmentSelect = (id, value, onChange) => (
+    <div>
+      <label className={labelCls} htmlFor={id}>
+        {t("admin.ai.departmentLabel")}
+      </label>
+      <select
+        id={id}
+        className={`${inputSmCls} mt-1.5`}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        <option value="">{t("admin.ai.departmentGlobal")}</option>
+        {departments.map((d) => (
+          <option key={d.id} value={String(d.id)}>
+            {d.name}
+          </option>
+        ))}
+      </select>
+      <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+        {t("admin.ai.departmentHint")}
+      </p>
+    </div>
+  );
   const providerTestCheckLabel = {
     connection: t("admin.ai.checkConnection"),
     auth: t("admin.ai.checkAuth"),
@@ -978,6 +1044,15 @@ export default function AiTab() {
               {t("admin.ai.testRun")}
             </button>
           </div>
+          {departments.length ? (
+            <div className="max-w-xs">
+              {renderDepartmentSelect(
+                "ai-test-department",
+                testDepartment,
+                setTestDepartment,
+              )}
+            </div>
+          ) : null}
           {testResult ? (
             <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm dark:border-white/10 dark:bg-slate-900/60">
               <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -1212,6 +1287,13 @@ export default function AiTab() {
                 dir="auto"
               />
             </div>
+            {departments.length
+              ? renderDepartmentSelect(
+                  "ai-qa-department",
+                  qaDepartment,
+                  setQaDepartment,
+                )
+              : null}
             <button
               type="button"
               className={`${btnPrimary} self-start`}
@@ -1235,6 +1317,13 @@ export default function AiTab() {
             <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
               {t("admin.ai.fileAccepted")}
             </p>
+            {departments.length
+              ? renderDepartmentSelect(
+                  "ai-file-department",
+                  fileDepartment,
+                  setFileDepartment,
+                )
+              : null}
             <input
               ref={fileInputRef}
               type="file"
@@ -1301,6 +1390,16 @@ export default function AiTab() {
                             ? ` · #${item.chunkIndex + 1}`
                             : ""}
                         </span>
+                        {item.departmentId != null ? (
+                          <span
+                            className="shrink-0 rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-bold text-violet-700 dark:bg-violet-500/20 dark:text-violet-300"
+                            title={t("admin.ai.departmentBadgeTitle", {
+                              name: departmentNameOf(item.departmentId),
+                            })}
+                          >
+                            {departmentNameOf(item.departmentId)}
+                          </span>
+                        ) : null}
                       </div>
                       <p
                         className="mt-1 line-clamp-2 text-xs text-slate-500 dark:text-slate-400"
@@ -1428,6 +1527,14 @@ export default function AiTab() {
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {t("admin.ai.editReembedHint")}
                 </p>
+                {departments.length
+                  ? renderDepartmentSelect(
+                      "ai-edit-department",
+                      editDraft.departmentId,
+                      (value) =>
+                        setEditDraft((prev) => ({ ...prev, departmentId: value })),
+                    )
+                  : null}
                 <div className="flex items-center justify-end gap-2">
                   <button
                     type="button"

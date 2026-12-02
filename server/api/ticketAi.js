@@ -139,8 +139,8 @@ function registerTicketAiRoutes(app, deps) {
 
   app.post("/api/admin/ticket-ai/knowledge/qa", async (req, res) => {
     try {
-      const { question, answer } = req.body || {};
-      const result = await ticketAiService.ingestQaPair({ question, answer });
+      const { question, answer, departmentId } = req.body || {};
+      const result = await ticketAiService.ingestQaPair({ question, answer, departmentId });
       return res.status(201).json(result);
     } catch (e) {
       return respondError(res, e);
@@ -161,6 +161,9 @@ function registerTicketAiRoutes(app, deps) {
           filename: req.file.originalname,
           buffer: req.file.buffer,
           mimeType: req.file.mimetype,
+          // Review S7: the panel's department selector rides along as a
+          // multipart form field ("" = global).
+          departmentId: req.body?.departmentId,
         });
         return res.status(201).json(result);
       } catch (e) {
@@ -195,11 +198,14 @@ function registerTicketAiRoutes(app, deps) {
   app.put("/api/admin/ticket-ai/knowledge/:id", validateUuidParams("id"), async (req, res) => {
     try {
       const body = req.body || {};
-      const item = await ticketAiService.updateKnowledgeItem(req.params.id, {
+      const patch = {
         question: "question" in body ? body.question : undefined,
         answer: "answer" in body ? body.answer : undefined,
         content: "content" in body ? body.content : undefined,
-      });
+      };
+      // Review S7: department re-tagging — absent key keeps the stored tag.
+      if ("departmentId" in body) patch.departmentId = body.departmentId;
+      const item = await ticketAiService.updateKnowledgeItem(req.params.id, patch);
       return res.json({ item });
     } catch (e) {
       return respondError(res, e);
@@ -268,7 +274,11 @@ function registerTicketAiRoutes(app, deps) {
           .status(400)
           .json({ error: "A test question is required.", code: "question_required" });
       }
-      const result = await ticketAiService.dryRun(question.slice(0, 4000));
+      const result = await ticketAiService.dryRun(question.slice(0, 4000), {
+        // Review S7: the panel test can exercise the department scope a real
+        // ticket would get (empty/absent = global-only).
+        departmentId: req.body?.departmentId ?? null,
+      });
       return res.json(result);
     } catch (e) {
       return respondError(res, e);

@@ -224,6 +224,7 @@ describe("dm role boundary: customers reach staff only via tickets", () => {
   const customerId2 = "44444444-4444-4444-8444-444444444444";
   const operatorId = "22222222-2222-4222-b222-222222222222";
   const operatorId2 = "55555555-5555-4555-8555-555555555555";
+  const ownerId = "66666666-6666-4666-8666-666666666666";
 
   function createBoundaryApp() {
     const calls = { findDmChat: [], createChat: [] };
@@ -270,6 +271,17 @@ describe("dm role boundary: customers reach staff only via tickets", () => {
         color: "#10b981",
         status: "online",
         role: "operator",
+        banned: false,
+      },
+      {
+        id: ownerId,
+        username: "omega",
+        password_hash: bcrypt.hashSync("secret123", 4),
+        nickname: "Omega",
+        avatar_url: null,
+        color: "#10b981",
+        status: "online",
+        role: "owner",
         banned: false,
       },
     ]);
@@ -346,5 +358,62 @@ describe("dm role boundary: customers reach staff only via tickets", () => {
     expect(res.status).toBe(200);
     expect(calls.createChat).toHaveLength(1);
     expect(calls.createChat[0].options).toEqual({ channel: "direct" });
+  });
+
+  // ── Owner exception (2.0.2-dev.2): the system owner can message ANYONE ────
+  test("owner → customer DM is allowed (the owner is above the boundary)", async () => {
+    const { app, calls } = createBoundaryApp();
+    const cookie = await loginCookie(app, "omega");
+
+    const res = await request(app)
+      .post("/api/chats/dm")
+      .set("Cookie", cookie)
+      .send({ from: "omega", to: "alice" });
+
+    expect(res.status).toBe(200);
+    expect(calls.createChat).toHaveLength(1);
+    expect(calls.createChat[0].options).toEqual({ channel: "direct" });
+  });
+
+  test("customer → owner DM is allowed too (the owner may be reached)", async () => {
+    const { app, calls } = createBoundaryApp();
+    const cookie = await loginCookie(app, "alice");
+
+    const res = await request(app)
+      .post("/api/chats/dm")
+      .set("Cookie", cookie)
+      .send({ from: "alice", to: "omega" });
+
+    expect(res.status).toBe(200);
+    expect(calls.createChat).toHaveLength(1);
+    expect(calls.createChat[0].options).toEqual({ channel: "direct" });
+  });
+
+  test("owner → operator DM stays a messenger flow", async () => {
+    const { app, calls } = createBoundaryApp();
+    const cookie = await loginCookie(app, "omega");
+
+    const res = await request(app)
+      .post("/api/chats/dm")
+      .set("Cookie", cookie)
+      .send({ from: "omega", to: "bob" });
+
+    expect(res.status).toBe(200);
+    expect(calls.createChat).toHaveLength(1);
+    expect(calls.createChat[0].options).toEqual({ channel: "direct" });
+  });
+
+  test("operator ↔ customer DM is STILL refused (the owner exception is owner-only)", async () => {
+    const { app, calls } = createBoundaryApp();
+    const cookie = await loginCookie(app, "dan");
+
+    const res = await request(app)
+      .post("/api/chats/dm")
+      .set("Cookie", cookie)
+      .send({ from: "dan", to: "carol" });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("support_only");
+    expect(calls.createChat).toHaveLength(0);
   });
 });

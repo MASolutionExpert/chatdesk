@@ -181,6 +181,47 @@ describe("POST /api/messages", () => {
     expect(res.body.error).toMatch(/owner/i);
   });
 
+  test("system owner can post in a channel they do not own (owner exception)", async () => {
+    const hash = bcrypt.hashSync("secret123", 4);
+    const userStore = makeUserStore([
+      {
+        id: ALICE_ID,
+        username: "alice",
+        password_hash: hash,
+        nickname: null,
+        avatar_url: null,
+        color: "#10b981",
+        status: "online",
+        role: "owner",
+        banned: false,
+      },
+    ]);
+    const { app } = makeApp({
+      userStore,
+      deps: {
+        isMember: () => true,
+        findChatById: () => ({ id: CHAT_ID, type: "channel", name: "My Channel" }),
+        getChatMemberRole: () => "member", // NOT the channel owner…
+        createOrReuseMessage: () => ({ id: MSG_ID, deduped: false }),
+        markMessageRead: () => {},
+        listChatMembers: () => [],
+        listMutedUserIdsForChat: () => [],
+      },
+    });
+    const cookie = (
+      await request(app)
+        .post("/api/login")
+        .send({ username: "alice", password: "secret123" })
+    ).headers["set-cookie"];
+    const res = await request(app)
+      .post("/api/messages")
+      .set("Cookie", cookie)
+      .send({ chatId: CHAT_ID, username: "alice", body: "Hello!" });
+    // …but the SYSTEM owner may post anywhere.
+    expect(res.status).toBe(200);
+    expect(res.body.id).toBe(MSG_ID);
+  });
+
   test("returns 200 with message id when everything is valid", async () => {
     const hash = bcrypt.hashSync("secret123", 4);
     const userStore = makeUserStore([

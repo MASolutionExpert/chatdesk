@@ -290,9 +290,12 @@ describe("AiTab", () => {
         String(url).includes("/knowledge/1111") && String(options?.method) === "PUT",
     );
     expect(putCall).toBeTruthy();
+    // Review S7: the department scope select always rides along in the PUT
+    // payload (this fixture has no departments, so the entry stays global).
     expect(JSON.parse(putCall[1].body)).toEqual({
       question: "How do I get a refund?",
       answer: "Settings → Billing → Refund.",
+      departmentId: null,
     });
   });
 });

@@ -108,6 +108,13 @@ import {
   parseGuardReply,
   validateOutput,
 } from "./aiSecurity.js";
+// Secrets at rest (review S12): the BYOK key is encrypted before it touches
+// app_settings and decrypted on load — see lib/secretVault.js.
+import {
+  decryptSecretText,
+  encryptSecretText,
+  isVaultEncrypted,
+} from "./secretVault.js";
 
 export const TICKET_AI_CONFIG_KEY = "ticket_ai_config";
 export const AI_USERNAME = "ai-assistant";
@@ -472,7 +479,26 @@ export function createTicketAiService(deps) {
         parsed = null;
       }
     }
-    configCache = sanitizeConfig(parsed);
+    // The apiKey is handled OUTSIDE sanitizeConfig on purpose: an encrypted
+    // (vault) value is longer than the plaintext cap and must not be
+    // truncated before decryption.
+    const storedApiKey =
+      parsed && typeof parsed.apiKey === "string" ? parsed.apiKey : "";
+    configCache = sanitizeConfig({ ...(parsed || {}), apiKey: "" });
+    // Review S12: decrypt the BYOK key. A vault-prefixed stored value is
+    // AES-256-GCM under STORAGE_ENCRYPTION_KEY; legacy plaintext passes
+    // through unchanged (and is re-encrypted on the next save). A value
+    // that fails to decrypt yields "" — the key is unrecoverable, the
+    // owner re-enters it; silence would mask the loss.
+    if (storedApiKey && isVaultEncrypted(storedApiKey)) {
+      const decrypted = decryptSecretText(storedApiKey);
+      if (!decrypted) {
+        err("the stored BYOK key could not be decrypted — re-enter it in the admin panel");
+      }
+      configCache.apiKey = decrypted.slice(0, 500);
+    } else if (storedApiKey) {
+      configCache.apiKey = storedApiKey.slice(0, 500);
+    }
     return configCache;
   }
 
@@ -520,7 +546,19 @@ export function createTicketAiService(deps) {
       }
     }
     const next = sanitizeConfig({ ...current, ...patch });
-    await awaitMaybe(dbSetSetting(TICKET_AI_CONFIG_KEY, JSON.stringify(next)));
+    // Review S12: the BYOK key is ENCRYPTED before it touches app_settings
+    // (AES-256-GCM under STORAGE_ENCRYPTION_KEY, see lib/secretVault.js).
+    // A database dump, backup or support query can no longer read the
+    // provider key off the settings row. No master key available (older
+    // deployments before ensureSystemSecrets) → store plaintext exactly as
+    // before; the value is re-encrypted on the next save once the key
+    // exists.
+    const encryptedKey = encryptSecretText(next.apiKey);
+    const stored = {
+      ...next,
+      apiKey: encryptedKey !== null ? encryptedKey : next.apiKey,
+    };
+    await awaitMaybe(dbSetSetting(TICKET_AI_CONFIG_KEY, JSON.stringify(stored)));
     invalidateConfigCache();
     return next;
   }
@@ -584,6 +622,31 @@ export function createTicketAiService(deps) {
       : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   }
 
+  // Review S7: validate a client-supplied department tag before it lands on
+  // a knowledge row. Empty/absent → null (GLOBAL). Anything else must name
+  // an existing department — a typo must fail loudly, not silently detach
+  // the entry from every ticket.
+  async function resolveKnowledgeDepartmentId(departmentId) {
+    if (departmentId === undefined || departmentId === null || departmentId === "") {
+      return null;
+    }
+    const numeric = Number(departmentId);
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+      const e = new Error("departmentId must be a department id or null.");
+      e.status = 400;
+      e.code = "invalid_department";
+      throw e;
+    }
+    const department = await awaitMaybe(getDepartmentById(numeric));
+    if (!department) {
+      const e = new Error("Unknown department — the entry cannot be scoped to it.");
+      e.status = 400;
+      e.code = "unknown_department";
+      throw e;
+    }
+    return numeric;
+  }
+
   async function countKnowledge(kind) {
     const row = await awaitMaybe(
       dbGetRow("SELECT COUNT(*) AS n FROM ai_knowledge WHERE kind = ?", [kind]),
@@ -594,7 +657,7 @@ export function createTicketAiService(deps) {
   async function listKnowledge(limit = 500) {
     const rows = await awaitMaybe(
       dbGetAll(
-        `SELECT id, kind, question, answer, title, content, chunk_index, dimensions, embedder, created_at
+        `SELECT id, kind, question, answer, title, content, chunk_index, dimensions, embedder, department_id, created_at
          FROM ai_knowledge ORDER BY created_at DESC, id DESC LIMIT ?`,
         [Math.max(1, Math.min(2000, Number(limit) || 500))],
       ),
@@ -609,6 +672,7 @@ export function createTicketAiService(deps) {
       chunkIndex: r.chunk_index ?? null,
       dimensions: r.dimensions ?? null,
       embedder: r.embedder || null,
+      departmentId: r.department_id ?? null,
       createdAt: r.created_at,
     }));
   }
@@ -616,7 +680,7 @@ export function createTicketAiService(deps) {
   async function getKnowledgeItem(id) {
     const row = await awaitMaybe(
       dbGetRow(
-        `SELECT id, kind, question, answer, title, content, chunk_index, dimensions, embedder, created_at
+        `SELECT id, kind, question, answer, title, content, chunk_index, dimensions, embedder, department_id, created_at
          FROM ai_knowledge WHERE id = ?`,
         [String(id || "")],
       ),
@@ -632,6 +696,7 @@ export function createTicketAiService(deps) {
       chunkIndex: row.chunk_index ?? null,
       dimensions: row.dimensions ?? null,
       embedder: row.embedder || null,
+      departmentId: row.department_id ?? null,
       createdAt: row.created_at,
     };
   }
@@ -645,13 +710,14 @@ export function createTicketAiService(deps) {
     chunkIndex,
     embedding,
     embedder,
+    departmentId = null,
   }) {
     const id = generateId();
     await awaitMaybe(
       dbRun(
         `INSERT INTO ai_knowledge
-           (id, kind, question, answer, title, content, chunk_index, embedding, dimensions, embedder, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP::text)`,
+           (id, kind, question, answer, title, content, chunk_index, embedding, dimensions, embedder, department_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP::text)`,
         [
           id,
           kind,
@@ -663,6 +729,9 @@ export function createTicketAiService(deps) {
           JSON.stringify(embedding),
           Array.isArray(embedding) ? embedding.length : null,
           embedder || null,
+          departmentId === undefined || departmentId === null || departmentId === ""
+            ? null
+            : Number(departmentId),
         ],
       ),
     );
@@ -821,10 +890,30 @@ export function createTicketAiService(deps) {
 
   // ── Vector ranking (CRAG + legacy tiers share one ranking pass) ──────────
 
+  // Department scope law (review S7, migration 056): a knowledge entry is
+  // either GLOBAL (department_id NULL — retrievable everywhere) or scoped to
+  // ONE department. A ticket of department X retrieves (global ∪ X); a
+  // ticket with NO department retrieves (global) only — a Billing-tagged
+  // entry can never leak into a Technical (or department-less) ticket.
+  // scope = { departmentId: number|null } — null departmentId = global-only.
+  function departmentScopeSql(scope) {
+    const departmentId =
+      scope && scope.departmentId !== undefined && scope.departmentId !== null
+        ? Number(scope.departmentId)
+        : null;
+    if (!Number.isFinite(departmentId) || departmentId <= 0) {
+      return { sql: " AND department_id IS NULL", params: [] };
+    }
+    return {
+      sql: " AND (department_id IS NULL OR department_id = ?)",
+      params: [departmentId],
+    };
+  }
+
   // Cosine-ranks every row the CURRENT embedder can compare. The public
   // retrieve() below builds the legacy tiers from this; the CRAG loop uses
   // it directly for its corrective re-search rounds.
-  async function rankByVector(question, cfg) {
+  async function rankByVector(question, cfg, scope = null) {
     const tag = embedderTag(cfg);
     // Multi-instance honesty first (review N13): another instance may have
     // written knowledge since our last cache fill.
@@ -841,8 +930,16 @@ export function createTicketAiService(deps) {
     // id list is cheap; a warm cache turns the per-message full-table
     // embedding pull (8.5 MB of JSON at 5,000 rows, on the event loop)
     // into a single id query.
+    //
+    // Review S7: the department scope narrows the comparable set BEFORE
+    // any scoring — scoped-out rows are not merely down-ranked, they are
+    // never fetched.
+    const scopeFilter = departmentScopeSql(scope);
     const idRows = (await awaitMaybe(
-      dbGetAll("SELECT id FROM ai_knowledge WHERE embedder = ?", [tag]),
+      dbGetAll(
+        `SELECT id FROM ai_knowledge WHERE embedder = ?${scopeFilter.sql}`,
+        [tag, ...scopeFilter.params],
+      ),
     )) || [];
     const ids = idRows.map((r) => r.id);
     if (!ids.length) {
@@ -926,8 +1023,8 @@ export function createTicketAiService(deps) {
     return ranked.map(buildHit).filter(Boolean);
   }
 
-  async function retrieve(question, cfg) {
-    const ranking = await rankByVector(question, cfg);
+  async function retrieve(question, cfg, scope = null) {
+    const ranking = await rankByVector(question, cfg, scope);
     if (ranking.emptyKnowledgeBase || !ranking.ranked.length) {
       return {
         hits: [],
@@ -1008,7 +1105,7 @@ export function createTicketAiService(deps) {
   // re-searched. The legacy tier selection stays the fallback whenever the
   // judge is unavailable (provider error, parse failure) — a broken CRAG
   // degrades to the pre-CRAG behavior, never to silence.
-  async function selectContext(question, cfg, retrieval, { deadline = null } = {}) {
+  async function selectContext(question, cfg, retrieval, { deadline = null, scope = null } = {}) {
     const hits =
       !retrieval.error && Array.isArray(retrieval.hits) ? retrieval.hits : [];
     const nearCandidates =
@@ -1114,8 +1211,10 @@ export function createTicketAiService(deps) {
 
     const searchFn = async (query, round) => {
       if (round === 0) return pool.slice(0, CRAG_POOL_SIZE);
-      // Corrective round: fresh vector ranking for the REWRITTEN query.
-      const ranking = await rankByVector(query, cfg);
+      // Corrective round: fresh vector ranking for the REWRITTEN query —
+      // under the SAME department scope as round 0 (review S7: a rewrite
+      // never widens the pool past the ticket's department).
+      const ranking = await rankByVector(query, cfg, scope);
       const ranked = (ranking.ranked || []).filter(
         (h) => !rejectedIds.has(String(h.id)),
       );
@@ -1648,7 +1747,7 @@ export function createTicketAiService(deps) {
    * "test" box so the owner can verify BYOK credentials and knowledge
    * quality before enabling the layer.
    */
-  async function dryRun(question) {
+  async function dryRun(question, { departmentId = null } = {}) {
     const cfg = await loadConfig();
     if (!cfg.enabled) {
       // The panel test must NEVER fake a green verdict while the layer is
@@ -1669,7 +1768,11 @@ export function createTicketAiService(deps) {
       throw e;
     }
     const startedAt = Date.now();
-    const retrieval = await retrieve(String(question || "").slice(0, 4000), cfg);
+    // Review S7: the panel test can exercise the SAME department scope a
+    // real ticket would get (null = global-only, like a department-less
+    // ticket — NOT the whole table).
+    const dryScope = { departmentId };
+    const retrieval = await retrieve(String(question || "").slice(0, 4000), cfg, dryScope);
     // CRAG selection (dev.8): RRF fusion + the LLM relevance judge + the
     // corrective rewrite loop. Falls back to the legacy tier selection
     // whenever the judge is unavailable — see selectContext.
@@ -1677,6 +1780,7 @@ export function createTicketAiService(deps) {
       String(question || "").slice(0, 4000),
       cfg,
       retrieval,
+      { scope: dryScope },
     );
     const contextHits = selection.contextHits;
     const retrievalTier = selection.tier;
@@ -2291,7 +2395,12 @@ export function createTicketAiService(deps) {
         // the moment the customer wrote).
         let retrieval;
         try {
-          retrieval = await retrieve(question, cfg);
+          // Review S7: the retrieval is scoped to the ticket's department —
+          // global entries are always offered, department-tagged entries only
+          // when the ticket belongs to their department.
+          retrieval = await retrieve(question, cfg, {
+            departmentId: state.ticket?.departmentId ?? null,
+          });
         } catch (e) {
           err("retrieval failed — answering without knowledge context", e?.message || e);
           retrieval = { hits: [], emptyKnowledgeBase: false, bestScore: 0, error: true };
@@ -2332,6 +2441,8 @@ export function createTicketAiService(deps) {
           // the top of the turn) — a slow provider cannot queue minutes of
           // judge/rewrite calls behind one message.
           deadline: turnDeadline,
+          // Review S7: the corrective rewrite rounds stay department-scoped.
+          scope: { departmentId: state.ticket?.departmentId ?? null },
         });
         const contextHits = selection.contextHits;
         const contextTier = selection.tier;
@@ -2687,10 +2798,11 @@ export function createTicketAiService(deps) {
    *   .json       → array of {question,answer} (also {q,a}) → Q&A pairs;
    *                 otherwise text
    */
-  async function ingestFile({ filename, buffer, mimeType }) {
+  async function ingestFile({ filename, buffer, mimeType, departmentId = null }) {
     // The builtin embedder needs nothing configured at all — owners can
     // build their knowledge base BEFORE choosing a chat provider.
     const cfg = await loadConfig();
+    const scopeDepartmentId = await resolveKnowledgeDepartmentId(departmentId);
     const name = String(filename || "knowledge.txt");
     const ext = (name.split(".").pop() || "").toLowerCase();
     const text = buffer.toString("utf8").replace(/^\uFEFF/, "");
@@ -2777,6 +2889,7 @@ export function createTicketAiService(deps) {
           title: name,
           embedding: vectors[i],
           embedder: embedderTag(cfg),
+          departmentId: scopeDepartmentId,
         });
         inserted += 1;
       }
@@ -2803,6 +2916,7 @@ export function createTicketAiService(deps) {
             chunkIndex: i,
             embedding: vectors[i],
             embedder: embedderTag(cfg),
+            departmentId: scopeDepartmentId,
           });
           inserted += 1;
         }
@@ -2817,9 +2931,10 @@ export function createTicketAiService(deps) {
     };
   }
 
-  async function ingestQaPair({ question, answer }) {
+  async function ingestQaPair({ question, answer, departmentId = null }) {
     // The builtin embedder needs nothing configured at all.
     const cfg = await loadConfig();
+    const scopeDepartmentId = await resolveKnowledgeDepartmentId(departmentId);
     const q = String(question || "").trim().slice(0, 2000);
     const a = String(answer || "").trim().slice(0, 8000);
     if (!q || !a) {
@@ -2835,8 +2950,9 @@ export function createTicketAiService(deps) {
       answer: a,
       embedding: vector,
       embedder: embedderTag(cfg),
+      departmentId: scopeDepartmentId,
     });
-    return { id, dimensions: vector.length };
+    return { id, dimensions: vector.length, departmentId: scopeDepartmentId };
   }
 
   // ── Knowledge management: view/edit/rebuild ──────────────────────────────
@@ -2847,13 +2963,26 @@ export function createTicketAiService(deps) {
    * RE-EMBEDDED with the current embedder (and re-tagged), so edits are
    * immediately reflected in retrieval — no delete + re-upload dance.
    */
-  async function updateKnowledgeItem(id, { question, answer, content } = {}) {
+  async function updateKnowledgeItem(id, patch = {}) {
+    const { question, answer, content, departmentId } = patch;
     const cfg = await loadConfig();
     const row = await getKnowledgeItem(id);
     if (!row) {
       const e = new Error("Knowledge entry not found.");
       e.status = 404;
       throw e;
+    }
+    // Review S7: the department tag is editable independently of the text —
+    // absent key keeps the stored tag, null clears it back to global.
+    if ("departmentId" in patch) {
+      const scopeDepartmentId = await resolveKnowledgeDepartmentId(departmentId);
+      await awaitMaybe(
+        dbRun("UPDATE ai_knowledge SET department_id = ? WHERE id = ?", [
+          scopeDepartmentId,
+          row.id,
+        ]),
+      );
+      invalidateVectorCache();
     }
     let text;
     if (row.kind === "qa") {
@@ -3105,12 +3234,18 @@ export function createTicketAiService(deps) {
         embedderTag(cfg),
       ]),
     );
+    // Review S7: how many entries are scoped to a department (the rest are
+    // global) — the panel shows the split so the scope law is visible.
+    const departmentRow = await awaitMaybe(
+      dbGetRow("SELECT COUNT(*) AS n FROM ai_knowledge WHERE department_id IS NOT NULL"),
+    );
     return {
       qaCount: qa,
       docCount: docs,
       dimensions: dimRow?.d ? Number(dimRow.d) : null,
       embedder: embedderTag(cfg),
       staleRows: Number(staleRow?.n || 0),
+      departmentRows: Number(departmentRow?.n || 0),
     };
   }
 

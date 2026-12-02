@@ -200,6 +200,11 @@ function registerMessageRoutes(app, deps) {
     const resolvedChat = rawChat && typeof rawChat.then === "function" ? await rawChat : rawChat;
     if (!resolvedChat) return false;
     if (resolvedChat.type !== "channel") return true;
+    // Owner exception (2.0.2-dev.2): the system owner can post in ANY
+    // channel — the "only channel owner posts" rule is a channel-level
+    // feature, never a gag on the instance owner.
+    const actor = typeof findUserById === "function" ? await resolveMaybePromise(findUserById(userId)) : null;
+    if (String(actor?.role || "").toLowerCase() === "owner") return true;
     const rawRole = getChatMemberRole(chatId, userId);
     const role = String(rawRole && typeof rawRole.then === "function" ? await rawRole : rawRole).toLowerCase();
     return role === "owner";
@@ -1151,15 +1156,11 @@ function registerMessageRoutes(app, deps) {
           removeUploadedFiles(uploadedFiles);
           return res.status(404).json({ error: "Chat not found." });
         }
-        if (chat.type === "channel") {
-          const rawRole = getChatMemberRole(chatId, user.id);
-          const role = String(rawRole && typeof rawRole.then === "function" ? await rawRole : rawRole).toLowerCase();
-          if (role !== "owner") {
-            removeUploadedFiles(uploadedFiles);
-            return res
-              .status(403)
-              .json({ error: "Only channel owner can send messages." });
-          }
+        if (chat.type === "channel" && !(await canUserPostInChat(chatId, user.id, chat))) {
+          removeUploadedFiles(uploadedFiles);
+          return res
+            .status(403)
+            .json({ error: "Only channel owner can send messages." });
         }
         // Permission registry (1.7.0): 'dm.send' gates file uploads in
         // messenger (direct) chats.
@@ -2182,14 +2183,10 @@ function registerMessageRoutes(app, deps) {
     if (!chat) {
       return res.status(404).json({ error: "Chat not found." });
     }
-    if (chat.type === "channel") {
-      const rawRole = getChatMemberRole(chatId, user.id);
-      const role = String(rawRole && typeof rawRole.then === "function" ? await rawRole : rawRole).toLowerCase();
-      if (role !== "owner") {
-        return res
-          .status(403)
-          .json({ error: "Only channel owner can send messages." });
-      }
+    if (chat.type === "channel" && !(await canUserPostInChat(chatId, user.id, chat))) {
+      return res
+        .status(403)
+        .json({ error: "Only channel owner can send messages." });
     }
 
     // Permission registry (1.7.0): 'dm.send' gates writing in messenger

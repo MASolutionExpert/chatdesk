@@ -773,6 +773,11 @@ export const admin = {
       qaAdd: "Add pair",
       qaAdded: "Q&A pair added to the knowledge base.",
       qaRequired: "Both question and answer are required.",
+      departmentLabel: "Department scope",
+      departmentGlobal: "All departments (global)",
+      departmentHint:
+        "Global entries answer every ticket. A department-scoped entry is only offered to that department's tickets — other departments (and department-less tickets) never see it.",
+      departmentBadgeTitle: "Scoped to department: {name}",
       fileFormTitle: "Upload a knowledge file",
       fileAccepted:
         "Accepted: .txt and .md (free text, split into chunks), .csv with a question,answer header (each row becomes a Q&A pair — any other CSV becomes text), .json with an array of {question, answer} objects. Maximum 2 MB; the first 400 rows/chunks per file are embedded.",
@@ -1561,6 +1566,11 @@ export const admin = {
       qaAdd: "افزودن",
       qaAdded: "پرسش‌وپاسخ به مخزن دانش اضافه شد.",
       qaRequired: "هر دو فیلد پرسش و پاسخ الزامی است.",
+      departmentLabel: "دامنهٔ دپارتمان",
+      departmentGlobal: "همهٔ دپارتمان‌ها (سراسری)",
+      departmentHint:
+        "مدخل سراسری برای همهٔ تیکت‌ها قابل استفاده است. مدخل محدودبه‌دپارتمان فقط به تیکت‌های همان دپارتمان ارائه می‌شود — دپارتمان‌های دیگر (و تیکت‌های بدون دپارتمان) هرگز آن را نمی‌بینند.",
+      departmentBadgeTitle: "محدود به دپارتمان: {name}",
       fileFormTitle: "بارگذاری فایل دانش",
       fileAccepted:
         "پذیرفته‌شده: .txt و .md (متن آزاد، تکه‌تکه می‌شود)، .csv با سرستون question,answer (هر ردیف یک پرسش‌وپاسخ می‌شود — CSV دیگر متن در نظر گرفته می‌شود)، .json با آرایه‌ای از اشیاء {question, answer}. حداکثر ۲ مگابایت؛ از هر فایل ۴۰۰ ردیف/قطعهٔ اول embed می‌شود.",

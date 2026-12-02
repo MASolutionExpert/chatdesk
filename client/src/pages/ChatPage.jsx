@@ -3267,6 +3267,11 @@ export default function ChatPage({ user, setUser, isDark, setIsDark, toggleTheme
   const canDeleteMessageForEveryone = useCallback(
     (message) => {
       if (String(activeChat?.type || "").toLowerCase() === "saved") return false;
+      // Owner exception (2.0.2-dev.2): the system owner can delete ANY
+      // message of ANY type — the channel "admins only" rule is a
+      // channel-level feature, never a gag on the instance owner (the
+      // server enforces the same bypass).
+      if (String(user?.role || "").toLowerCase() === "owner") return true;
       if (isActiveChannelChat && !canCurrentUserEditGroup) return false;
       // Configurable permission system (1.7.0): deleting ANY message needs
       // the scope's delete_any permission; deleting one's own message needs

@@ -619,10 +619,20 @@ function registerChatRoutes(app, deps) {
     //   user↔user and staff↔staff remain messenger flows ("find user by ID").
     //   Existing legacy cross-boundary threads are left untouched (no data
     //   migration); they can no longer be (re)opened through this endpoint.
+    //
+    //   OWNER EXCEPTION (field demand, 2.0.2-dev.2): the instance owner owns
+    //   the whole system — they may open a messenger (direct) chat with ANY
+    //   account, customers and operators alike, from either side of the
+    //   boundary. The rule protects CUSTOMERS from bypassing ticket routing
+    //   toward OPERATORS; it was never meant to gag the system owner. An
+    //   operator↔customer DM stays refused.
     const STAFF_ROLES = ["operator", "owner"];
-    const fromIsStaff = STAFF_ROLES.includes(String(fromUser.role || "").toLowerCase());
-    const toIsStaff = STAFF_ROLES.includes(String(toUser.role || "").toLowerCase());
-    if (fromIsStaff !== toIsStaff) {
+    const fromRole = String(fromUser.role || "").toLowerCase();
+    const toRole = String(toUser.role || "").toLowerCase();
+    const fromIsStaff = STAFF_ROLES.includes(fromRole);
+    const toIsStaff = STAFF_ROLES.includes(toRole);
+    const boundaryLifted = fromRole === "owner" || toRole === "owner";
+    if (fromIsStaff !== toIsStaff && !boundaryLifted) {
       return res.status(403).json({
         error:
           "Direct messages between customers and support staff are not allowed. Please open a support ticket instead: pick a department and send a support request.",

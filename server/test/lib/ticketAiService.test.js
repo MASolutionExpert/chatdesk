@@ -77,6 +77,10 @@ function makeDeps(overrides = {}) {
           n: knowledge.filter((k) => !k.embedder || k.embedder !== tag).length,
         };
       }
+      // Review S7: how many knowledge rows are department-scoped.
+      if (/department_id IS NOT NULL/.test(sql)) {
+        return { n: knowledge.filter((k) => k.department_id != null).length };
+      }
       // Daily AI reply cap (dev.8): count the assistant's messages posted
       // today for this chat — mirrors the production COUNT query on
       // chat_messages (params: chatId, aiUserId, dayStart).
@@ -95,10 +99,21 @@ function makeDeps(overrides = {}) {
       if (/FROM ai_knowledge/.test(sql)) {
         let rows = knowledge.map((k) => ({ ...k, embedding: JSON.stringify(k.embedding) }));
         // retrieve() filters comparable rows in SQL: ONE embedder (builtin)
-        // since 2.0.0-dev.9 — provider-era rows are never fetched.
-        if (/WHERE embedder = \?$/.test(sql.trim())) {
+        // since 2.0.0-dev.9 — provider-era rows are never fetched. Migration
+        // 056 (review S7): the department scope law applies in SQL too —
+        // a department-less ticket sees GLOBAL rows only; a ticket of
+        // department X sees (global ∪ X).
+        if (/WHERE embedder = \?/.test(sql)) {
           const tag = String(params[0]);
           rows = rows.filter((r) => r.embedder === tag);
+          if (/department_id IS NULL OR department_id = \?/.test(sql)) {
+            const deptId = Number(params[1]);
+            rows = rows.filter(
+              (r) => r.department_id == null || Number(r.department_id) === deptId,
+            );
+          } else if (/department_id IS NULL/.test(sql)) {
+            rows = rows.filter((r) => r.department_id == null);
+          }
         } else if (/WHERE id IN \(/.test(sql)) {
           const ids = new Set(params.map(String));
           rows = rows.filter((r) => ids.has(String(r.id)));
@@ -119,7 +134,13 @@ function makeDeps(overrides = {}) {
           chunk_index: params[6],
           embedding: JSON.parse(params[7] || "[]"),
           embedder: params[9] ?? null,
+          department_id: params[10] ?? null,
         });
+        return 1;
+      }
+      if (/UPDATE ai_knowledge SET department_id/.test(sql)) {
+        const row = knowledge.find((k) => k.id === params[1]);
+        if (row) row.department_id = params[0] ?? null;
         return 1;
       }
       if (/UPDATE ai_knowledge SET question/.test(sql)) {
@@ -229,7 +250,10 @@ function makeDeps(overrides = {}) {
       username: "bob",
       nickname: "Bob",
     }),
-    getDepartmentById: async () => ({ id: 7, name: "Support" }),
+    getDepartmentById: async (id) => {
+      const numeric = Number(id);
+      return numeric === 7 || numeric === 9 ? { id: numeric, name: "Support" } : null;
+    },
     listChatMembers: async () => [
       { id: "customer-1", username: "alice" },
       { id: "op-1", username: "bob" },
@@ -2773,5 +2797,291 @@ describe("ticket AI review fixes — the v2.0.1 security hardening follows up", 
     const stored = JSON.parse(kv.get("ticket_ai_config"));
     expect(stored.cragEnabled).toBe(false);
     expect(stored.dailyLimitTimezone).toBe("Asia/Tehran");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Migration 056 / review S7 — department-scoped knowledge retrieval.
+//
+// The scope law: a ticket of department X retrieves (GLOBAL ∪ X); a ticket
+// with NO department retrieves (GLOBAL) only. A Billing-tagged entry can
+// never leak into a Technical (or department-less) ticket — not through the
+// legacy tiers, not through the CRAG corrective rewrite rounds.
+// ─────────────────────────────────────────────────────────────────────────────
+describe("ticket AI service — department-scoped knowledge (review S7)", () => {
+  test("ingestQaPair stores the department tag; an unknown department is a 400", async () => {
+    const { svc, knowledge } = await configuredService();
+    const created = await svc.ingestQaPair({
+      question: "refund question",
+      answer: "refund answer",
+      departmentId: 7,
+    });
+    expect(created.departmentId).toBe(7);
+    expect(knowledge[0].department_id).toBe(7);
+    const item = await svc.getKnowledgeItem(created.id);
+    expect(item.departmentId).toBe(7);
+
+    await expect(
+      svc.ingestQaPair({ question: "q", answer: "a", departmentId: 9999 }),
+    ).rejects.toMatchObject({ status: 400, code: "unknown_department" });
+    await expect(
+      svc.ingestQaPair({ question: "q", answer: "a", departmentId: "abc" }),
+    ).rejects.toMatchObject({ status: 400, code: "invalid_department" });
+    // absent / empty → global
+    const globalEntry = await svc.ingestQaPair({ question: "g q", answer: "g a" });
+    expect(globalEntry.departmentId).toBeNull();
+  });
+
+  test("ingestFile carries the department tag onto every chunk", async () => {
+    const { svc, knowledge } = await configuredService();
+    const result = await svc.ingestFile({
+      filename: "billing-faq.txt",
+      buffer: Buffer.from("Billing works 8 to 14. Invoices are sent monthly."),
+      mimeType: "text/plain",
+      departmentId: "7",
+    });
+    expect(result.inserted).toBeGreaterThan(0);
+    for (const row of knowledge) {
+      expect(row.department_id).toBe(7);
+    }
+  });
+
+  test("updateKnowledgeItem re-tags independently of the text (absent key keeps it)", async () => {
+    const { svc, knowledge } = await configuredService();
+    const created = await svc.ingestQaPair({
+      question: "tag me",
+      answer: "tag answer",
+      departmentId: 7,
+    });
+    // Text-only edit keeps the tag.
+    await svc.updateKnowledgeItem(created.id, { question: "tag me 2" });
+    expect(knowledge.find((k) => k.id === created.id).department_id).toBe(7);
+    // Explicit null clears it back to global.
+    await svc.updateKnowledgeItem(created.id, { departmentId: null });
+    expect(knowledge.find((k) => k.id === created.id).department_id).toBeNull();
+    // Re-tagging to another department works.
+    await svc.updateKnowledgeItem(created.id, { departmentId: 7 });
+    expect(knowledge.find((k) => k.id === created.id).department_id).toBe(7);
+    // An unknown department fails loudly.
+    await expect(
+      svc.updateKnowledgeItem(created.id, { departmentId: 4242 }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  test("a department ticket retrieves global ∪ its own entries — never another department's", async () => {
+    const { svc } = await configuredService();
+    await svc.ingestQaPair({ question: "invoice refund rules global", answer: "14 days global" });
+    await svc.ingestQaPair({
+      question: "billing refund invoice",
+      answer: "billing answer",
+      departmentId: 7,
+    });
+    await svc.ingestQaPair({
+      question: "technical refund invoice",
+      answer: "technical answer",
+      departmentId: 9,
+    });
+
+    // The ticket's department (7): global + billing, NOT technical.
+    const forBilling = await svc.dryRun("how do refunds work for my invoice?", {
+      departmentId: 7,
+    });
+    const billingQuestions = forBilling.sources.map((s) => s.question);
+    expect(billingQuestions).toContain("billing refund invoice");
+    expect(billingQuestions).toContain("invoice refund rules global");
+    expect(billingQuestions).not.toContain("technical refund invoice");
+
+    // A department-9 ticket sees technical + global, not billing.
+    const forTechnical = await svc.dryRun("how do refunds work for my invoice?", {
+      departmentId: 9,
+    });
+    const technicalQuestions = forTechnical.sources.map((s) => s.question);
+    expect(technicalQuestions).toContain("technical refund invoice");
+    expect(technicalQuestions).not.toContain("billing refund invoice");
+
+    // A department-less ticket sees GLOBAL only.
+    const forPlain = await svc.dryRun("how do refunds work for my invoice?");
+    const plainQuestions = forPlain.sources.map((s) => s.question);
+    expect(plainQuestions).toContain("invoice refund rules global");
+    expect(plainQuestions).not.toContain("billing refund invoice");
+    expect(plainQuestions).not.toContain("technical refund invoice");
+  });
+
+  test("the live customer turn is scoped by the ticket's department", async () => {
+    const { svc, calls } = await configuredService({
+      fetchOpts: {
+        reply: (body) =>
+          body.messages
+            ?.map((m) => m.content || "")
+            .join("\n")
+            .includes("billing answer")
+            ? "billing answer"
+            : "Here is the answer from the support team.",
+      },
+    });
+    await svc.ingestQaPair({
+      question: "billing refund invoice",
+      answer: "billing answer",
+      departmentId: 7,
+    });
+    await svc.ingestQaPair({
+      question: "technical refund invoice",
+      answer: "technical answer",
+      departmentId: 9,
+    });
+    const result = await svc.onCustomerMessage({
+      chatId: "chat-1",
+      user: { id: "customer-1", username: "alice", role: "user" },
+      text: "my invoice refund",
+    });
+    expect(result.handled).toBe(true);
+    expect(result.reason).toBe("answered");
+    // The ticket fixture is department 7: the billing entry reaches the
+    // model, the technical entry never leaves the table.
+    const aiMessage = calls.messages.at(-1);
+    expect(aiMessage.body).toContain("billing");
+    expect(aiMessage.body).not.toContain("technical");
+  });
+
+  test("knowledgeStats reports the department-scoped row count", async () => {
+    const { svc } = await configuredService();
+    await svc.ingestQaPair({ question: "g", answer: "g" });
+    await svc.ingestQaPair({ question: "d", answer: "d", departmentId: 7 });
+    const stats = await svc.knowledgeStats();
+    expect(stats.departmentRows).toBe(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Review S12 — the BYOK key is encrypted at rest.
+//
+// The provider key used to sit as PLAINTEXT inside the ticket_ai_config JSON
+// in app_settings — a SQL dump, backup or support query read it straight off
+// the row. It is now stored as AES-256-GCM ciphertext under the deployment's
+// STORAGE_ENCRYPTION_KEY (lib/secretVault.js), decrypted transparently on
+// load; legacy plaintext keeps working and is re-encrypted on the next save.
+// ─────────────────────────────────────────────────────────────────────────────
+describe("ticket AI service — BYOK key encryption at rest (review S12)", () => {
+  test("saveConfig stores the key as vault ciphertext; loadConfig decrypts transparently", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, kv } = makeDeps();
+    const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+    const prevKey = process.env.STORAGE_ENCRYPTION_KEY;
+    process.env.STORAGE_ENCRYPTION_KEY = "vault-test-master-key";
+    try {
+      await svc.saveConfig({
+        enabled: true,
+        apiBaseUrl: "https://llm.example/v1",
+        apiKey: "sk-super-secret-1234",
+        chatModel: "test-chat",
+      });
+      const stored = JSON.parse(kv.get("ticket_ai_config"));
+      // The settings row must NOT carry the plaintext key…
+      expect(stored.apiKey).not.toContain("sk-super-secret-1234");
+      // …but the vault ciphertext in the documented shape.
+      expect(stored.apiKey).toMatch(/^enc-v1:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/);
+      // Transparent roundtrip: a fresh service instance reads the plaintext.
+      const svc2 = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+      const cfg = await svc2.loadConfig();
+      expect(cfg.apiKey).toBe("sk-super-secret-1234");
+      // The masked admin view still never returns the raw key.
+      const masked = svc2.maskConfig(cfg);
+      expect(masked.apiKey).toBe("");
+      expect(masked.hasApiKey).toBe(true);
+      expect(masked.providerReady).toBe(true);
+      expect(masked.apiKeyHint).toBe("••••1234");
+    } finally {
+      if (prevKey === undefined) delete process.env.STORAGE_ENCRYPTION_KEY;
+      else process.env.STORAGE_ENCRYPTION_KEY = prevKey;
+    }
+  });
+
+  test("legacy plaintext configs keep working and are re-encrypted on the next save", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, kv } = makeDeps();
+    const prevKey = process.env.STORAGE_ENCRYPTION_KEY;
+    process.env.STORAGE_ENCRYPTION_KEY = "vault-test-master-key";
+    try {
+      // A pre-S12 deployment's stored config: plaintext key.
+      kv.set(
+        "ticket_ai_config",
+        JSON.stringify({
+          enabled: true,
+          apiBaseUrl: "https://llm.example/v1",
+          apiKey: "sk-legacy-plain-5678",
+          chatModel: "test-chat",
+        }),
+      );
+      const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+      const cfg = await svc.loadConfig();
+      expect(cfg.apiKey).toBe("sk-legacy-plain-5678");
+      // Any config save re-encrypts it.
+      await svc.saveConfig({ similarityThreshold: 0.3 });
+      const stored = JSON.parse(kv.get("ticket_ai_config"));
+      expect(stored.apiKey).toMatch(/^enc-v1:/);
+      expect(stored.apiKey).not.toContain("sk-legacy-plain-5678");
+      const cfg2 = await (async () => {
+        const svc2 = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+        return svc2.loadConfig();
+      })();
+      expect(cfg2.apiKey).toBe("sk-legacy-plain-5678");
+    } finally {
+      if (prevKey === undefined) delete process.env.STORAGE_ENCRYPTION_KEY;
+      else process.env.STORAGE_ENCRYPTION_KEY = prevKey;
+    }
+  });
+
+  test("without a master key the key is stored plaintext (pre-S12 behavior, never broken)", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, kv } = makeDeps();
+    const prevKey = process.env.STORAGE_ENCRYPTION_KEY;
+    delete process.env.STORAGE_ENCRYPTION_KEY;
+    try {
+      const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+      await svc.saveConfig({
+        enabled: true,
+        apiBaseUrl: "https://llm.example/v1",
+        apiKey: "sk-no-key-9999",
+        chatModel: "test-chat",
+      });
+      const stored = JSON.parse(kv.get("ticket_ai_config"));
+      expect(stored.apiKey).toBe("sk-no-key-9999");
+      const cfg = await svc.loadConfig();
+      expect(cfg.apiKey).toBe("sk-no-key-9999");
+    } finally {
+      if (prevKey === undefined) delete process.env.STORAGE_ENCRYPTION_KEY;
+      else process.env.STORAGE_ENCRYPTION_KEY = prevKey;
+    }
+  });
+
+  test("a corrupted vault value degrades to an empty key — loudly, not silently", async () => {
+    const { createTicketAiService } = await import("../../lib/ticketAi.js");
+    const { deps, kv } = makeDeps();
+    const prevKey = process.env.STORAGE_ENCRYPTION_KEY;
+    process.env.STORAGE_ENCRYPTION_KEY = "vault-test-master-key";
+    try {
+      // The prefix says vault, the payload is garbage: the key is gone.
+      // (Simulates a value written under a DIFFERENT master key.)
+      const { encryptSecretText } = await import("../../lib/secretVault.js");
+      process.env.STORAGE_ENCRYPTION_KEY = "other-deployment-key";
+      const foreign = encryptSecretText("sk-foreign-0000");
+      process.env.STORAGE_ENCRYPTION_KEY = "vault-test-master-key";
+      kv.set(
+        "ticket_ai_config",
+        JSON.stringify({
+          enabled: true,
+          apiBaseUrl: "https://llm.example/v1",
+          apiKey: foreign,
+          chatModel: "test-chat",
+        }),
+      );
+      const svc = createTicketAiService({ ...deps, fetchImpl: makeFetch() });
+      const cfg = await svc.loadConfig();
+      expect(cfg.apiKey).toBe("");
+      expect(svc.maskConfig(cfg).providerReady).toBe(false);
+    } finally {
+      if (prevKey === undefined) delete process.env.STORAGE_ENCRYPTION_KEY;
+      else process.env.STORAGE_ENCRYPTION_KEY = prevKey;
+    }
   });
 });
