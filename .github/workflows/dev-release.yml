@@ -2,22 +2,27 @@ name: Dev prerelease
 
 # Test channel automation — the nightly counterpart of promote-stable.yml.
 #
-# BUILD GATE: this workflow no longer runs on `push`. It runs on
-# `workflow_run` AFTER the Build workflow completes, and only publishes when
-# that Build run was GREEN on a push to dev. This is the fix for the race
-# where dev-release ran in parallel with Build and published images from a
-# red tree (e.g. 2.0.0-dev.9, published while Build was failing). docker.yml
-# fires on the release this workflow creates, so dev images are therefore
-# always built from a tree that passed the full Build suite.
+# BUILD GATE (the fix for the 2.0.0-dev.9 race): dev images used to be
+# published from red trees because this workflow ran in PARALLEL with Build.
+# It now publishes only after the Build run of the exact dev commit is GREEN:
 #
-# workflow_run mechanics (why the SHA plumbing looks the way it does):
-#   - workflow_run always evaluates the version of THIS file on the repo's
-#     default branch, and the triggering event is the Build run started by
-#     the dev push. `github.event.workflow_run.head_sha` is the SHA of that
-#     dev push. `github.sha` in a workflow_run context is NOT the dev head
-#     (it points at the default branch), so every step must use DEV_SHA.
-#   - Build also runs on main and on PRs, so jobs additionally require
-#     `head_branch == 'dev'`.
+#   - `workflow_run` trigger: fires after Build completes; gated on
+#     `conclusion == 'success'` + `head_branch == 'dev'`. NOTE: workflow_run
+#     always evaluates THIS file from the repo's DEFAULT branch (main), so
+#     this path only becomes live once the file reaches main via promotion.
+#   - `push` trigger: fires immediately on every dev push (workflow files
+#     for push events come from the PUSHED ref). Its first step WAITS for
+#     the Build run of the pushed commit and requires a green conclusion —
+#     the same gate, without the workflow_run limitation.
+#
+# Both paths converge on the same body below; the release creation is
+# idempotent (skips when the release exists), so after a promotion both
+# paths may run and only one publishes.
+#
+# SHA plumbing: in a workflow_run event `github.sha` points at the DEFAULT
+# branch, never at the dev head — DEV_SHA is therefore
+# `workflow_run.head_sha` on that path and `github.sha` on push, and every
+# step (checkout, release target) uses DEV_SHA.
 #
 # Every push to dev that carries a FRESH dev version (VERSION = X.Y.Z-dev.N,
 # with the CHANGELOG section documenting it — both enforced by
@@ -34,31 +39,70 @@ permissions:
   contents: write
 
 on:
+  push:
+    branches: [dev]
   workflow_run:
     workflows: [Build]
     types: [completed]
 
 concurrency:
-  group: dev-release-${{ github.event.workflow_run.head_branch }}
+  group: dev-release-${{ github.event_name == 'push' && github.ref_name || github.event.workflow_run.head_branch }}
   cancel-in-progress: false
 
 jobs:
   prerelease:
     name: Publish dev prerelease
     runs-on: ubuntu-latest
-    # Only publish after a green Build run of a push to dev (Build also runs
-    # on main and PRs — those must never publish dev prereleases).
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'dev'
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'dev')
     env:
-      DEV_SHA: ${{ github.event.workflow_run.head_sha }}
+      DEV_SHA: ${{ github.event_name == 'push' && github.sha || github.event.workflow_run.head_sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # Check out the exact dev commit that triggered Build — NOT
-          # github.sha, which in a workflow_run event is the default branch.
+          # Check out the exact dev commit being released — NOT github.sha,
+          # which in a workflow_run event is the default branch.
           ref: ${{ env.DEV_SHA }}
           fetch-depth: 0
           token: ${{ secrets.RELEASE_TOKEN }}
+
+      - name: Build gate — wait for the Build run of this commit and require green
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          # The push path fires in PARALLEL with Build, so it polls until the
+          # Build run of DEV_SHA completes (workflow_run path: already
+          # completed, the first poll succeeds immediately). A red (or
+          # still-red-after-the-budget) Build publishes NOTHING — docker.yml
+          # only fires on the release this workflow creates, so dev images
+          # can no longer be built from a broken tree.
+          BUDGET_SECONDS=2400
+          waited=0
+          while :; do
+            ROW="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$DEV_SHA&per_page=40" \
+              --jq '[.workflow_runs[] | select(.name == "Build")][0] | (.status // "none") + " " + (.conclusion // "-")' \
+              2>/dev/null || echo "none -")"
+            STATUS="${ROW%% *}"
+            CONCLUSION="${ROW#* }"
+            case "$STATUS" in
+              completed)
+                if [ "$CONCLUSION" != "success" ]; then
+                  echo "::error::Build run for $DEV_SHA concluded '$CONCLUSION' — dev prerelease NOT published."
+                  exit 1
+                fi
+                echo "Build run for $DEV_SHA is green — proceeding."
+                break
+                ;;
+            esac
+            if [ "$waited" -ge "$BUDGET_SECONDS" ]; then
+              echo "::error::Build run for $DEV_SHA did not complete within ${BUDGET_SECONDS}s — dev prerelease NOT published."
+              exit 1
+            fi
+            sleep 30
+            waited=$((waited + 30))
+          done
 
       - name: Verify release-sync gate
         # VERSION, installer header and CHANGELOG must agree before anything
