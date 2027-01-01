@@ -25,8 +25,8 @@
     "docs:preview": "vitepress preview docs"
   },
   "devDependencies": {
-    "concurrently": "^10.0.5",
-    "railway": "^3.16.0",
+    "concurrently": "^10.1.0",
+    "railway": "^3.26.0",
     "vitepress": "^1.6.4"
   },
   "engines": {
